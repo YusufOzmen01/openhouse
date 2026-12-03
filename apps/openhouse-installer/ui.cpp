@@ -1,4 +1,5 @@
 #include "ui.hpp"
+#include "base_wireless.hpp"
 #include "common/i18n.hpp"
 #include "common/ui_language.hpp"
 #include "common/ui_name_fonts.hpp"
@@ -29,6 +30,7 @@
 #include "common/ui_scale.hpp"
 #include "common/ui_theme.hpp"
 #include "lh/github.hpp"
+#include "lh/telemetry.hpp"
 #include "lh/version.hpp"
 
 namespace openhouse::installer {
@@ -904,6 +906,7 @@ void Ui::ShowForTest(const std::string& page) {
   else if (page == "wireless") Go(Page::RadioWireless);
   else if (page == "wired") Go(Page::RadioWired);
   else if (page == "base") Go(Page::BaseStation);
+  else if (page == "base-wireless") { testOnly_ = true; Go(Page::BaseWireless); }
   else if (page == "restore") Go(Page::RestoreMenu);
   else if (page.rfind("page:", 0) == 0) {   // any page by number, except the one that downloads and installs
     testOnly_ = true;
@@ -919,6 +922,9 @@ void Ui::ShowForTest(const std::string& page) {
 
 void Ui::Go(Page page) {
   baseDrives_.Stop();
+#ifdef _WIN32
+  baseWirelessTelemetry_.reset();
+#endif
   dongleSeen_.Stop();
   wired_.Stop();
   wireless_.Stop();
@@ -936,6 +942,14 @@ void Ui::Go(Page page) {
     case Page::RestoreBase:
       baseStep_ = BaseStep::Warning;
       confirmed10_ = false;
+      break;
+    case Page::BaseWireless:
+      baseWirelessSerial_[0] = '\0';
+      confirmed10_ = false;
+#ifdef _WIN32
+      baseWirelessManual_ = false;
+      if (const int port = lh::telemetry::PortFromEnvironment(); port > 0) baseWirelessTelemetry_.emplace(port);
+#endif
       break;
     case Page::Dongle: dongleStep_ = DongleStep::Board; break;
     case Page::RadioWired:
@@ -1001,6 +1015,7 @@ void Ui::Draw(float width, float height) {
     case Page::Uninstall: InstallPage(false); break;
     case Page::FlashMenu: FlashMenu(); break;
     case Page::BaseStation: BaseStationPage(false); break;
+    case Page::BaseWireless: BaseWirelessPage(); break;
     case Page::DoormanMenu: DoormanMenu(); break;
     case Page::Dongle: DonglePage(); break;
     case Page::RadioMenu: RadioMenu(); break;
@@ -1490,11 +1505,19 @@ void Ui::FlashMenu() {
   Title(TR("Install or Update Firmware"));
   ImGui::Dummy(ImVec2(0, ImGui::GetFontSize()));
   Prompt(TR("What do you want to flash?"));
-  switch (Tiles({{Icon::BaseStation, TR("1.0 Base Stations"), TR("Flashes lhbs to your 1.0 base stations")},
-                 {Icon::Wireless, TR("Doorman"), TR("Flashes your dongle or your devices")}})) {
-    case 0: Go(Page::BaseStation); break;
-    case 1: Go(Page::DoormanMenu); break;
-  }
+  std::vector<TileSpec> choices{
+      {Icon::BaseStation, TR("1.0 Base Stations"), TR("Flashes lhbs to your 1.0 base stations over USB")},
+      {Icon::Dongle, TR("Doorman"), TR("Flashes your dongle or your devices")}};
+#ifdef _WIN32
+  choices.insert(choices.begin() + 1,
+                 {Icon::BaseStationWireless, TR("Wireless Base Station Update"), TR("Updates a 1.0 base station through a VIVE Link Box")});
+#endif
+  const int choice = Tiles(choices);
+  if (choice == 0) Go(Page::BaseStation);
+#ifdef _WIN32
+  else if (choice == 1) Go(Page::BaseWireless);
+#endif
+  else if (choice == int(choices.size()) - 1) Go(Page::DoormanMenu);
   Back(Page::Home);
 }
 
@@ -1653,6 +1676,110 @@ void Ui::RestoreMenu() {
 }
 
 // ---- 1.0 base station ----
+
+#ifdef _WIN32
+void Ui::BaseWirelessTarget() {
+  std::map<std::string, std::string> detected;
+  if (baseWirelessTelemetry_) {
+    baseWirelessTelemetry_->Poll(Now());
+    if (baseWirelessTelemetry_->Connected() && baseWirelessTelemetry_->HaveState())
+      for (const auto& base : baseWirelessTelemetry_->Current().bases) {
+        if (!base.seen || base.lh2) continue;
+        const std::string serial = BaseWirelessSerial(base.serial);
+        if (!serial.empty()) detected.try_emplace("LHB-" + serial, base.channel);
+      }
+  }
+
+  if (!baseWirelessManual_ && baseWirelessSerial_[0] && !detected.contains(baseWirelessSerial_)) {
+    // A selection from an earlier telemetry connection may no longer be available.
+    baseWirelessSerial_[0] = '\0';
+    confirmed10_ = false;
+  }
+  if (!detected.empty()) {
+    const auto current = detected.find(baseWirelessSerial_);
+    const char* preview = baseWirelessManual_ ? TR("Enter serial number manually") :
+                          current == detected.end() ? TR("Select a base station") : current->first.c_str();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 25);
+    if (ImGui::BeginCombo(TR("Detected base stations"), preview)) {
+      for (const auto& [serial, channel] : detected) {
+        const std::string label = channel.empty() ? serial : lh::i18n::Fmt(TR("%s (channel %s)"), serial.c_str(), channel.c_str());
+        if (ImGui::Selectable(label.c_str(), !baseWirelessManual_ && serial == baseWirelessSerial_)) {
+          std::snprintf(baseWirelessSerial_, sizeof baseWirelessSerial_, "%s", serial.c_str());
+          baseWirelessManual_ = false;
+          confirmed10_ = false;
+        }
+      }
+      if (ImGui::Selectable(TR("Enter serial number manually"), baseWirelessManual_)) {
+        baseWirelessSerial_[0] = '\0';
+        baseWirelessManual_ = true;
+        confirmed10_ = false;
+      }
+      ImGui::EndCombo();
+    }
+  }
+  if (detected.empty() || baseWirelessManual_) {
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
+    if (ImGui::InputText(TR("Base station serial number"), baseWirelessSerial_, sizeof baseWirelessSerial_)) {
+      baseWirelessManual_ = true;
+      confirmed10_ = false;
+    }
+    Wrapped(TR("Enter the eight-digit serial number from the base station label."));
+  }
+}
+#endif
+
+void Ui::BaseWirelessPage() {
+  Title(TR("Wireless Base Station Update"));
+  if (job_.Running()) { ProgressBar(job_); return; }
+  if (job_.Finished()) {
+    if (job_.Ok()) {
+      ImGui::TextColored(kGood, TR("The HTC service confirmed the update."));
+      Wrapped(TR("Wait for the base station to finish restarting, then check tracking in SteamVR."));
+    } else {
+      ImGui::PushStyleColor(ImGuiCol_Text, kBad);
+      Wrapped(job_.Error().c_str());
+      ImGui::PopStyleColor();
+    }
+    Back(Page::FlashMenu);
+    return;
+  }
+
+  Warning(TR("ONLY for Lighthouse 1.0 base stations!"),
+          TR("Connect a powered VIVE Link Box to this PC by USB. The base station needs HTC Bluetooth firmware 2.11."));
+  Wrapped(TR("The selected base station may stop tracking during the update. Keep it powered until the update finishes."));
+  ImGui::Spacing();
+  if (BaseWirelessService(steamvr_.root).empty()) {
+    ImGui::TextColored(kBad, TR("SteamVR's HTC Bluetooth service was not found."));
+    if (BigButton(TR("Choose SteamVR folder"))) askSteamVR_ = true;
+    Back(Page::FlashMenu);
+    return;
+  }
+  const fs::path image = OurBaseStationImage();
+  if (image.empty()) {
+    ImGui::TextColored(kBad, TR("lhbs firmware not found in the firmwares folder"));
+    Back(Page::FlashMenu);
+    return;
+  }
+  ImGui::Text(TR("Firmware: %s"), Utf8(image.filename()).c_str());
+#ifdef _WIN32
+  BaseWirelessTarget();
+#endif
+  const std::string serial = BaseWirelessSerial(baseWirelessSerial_);
+  ImGui::Checkbox(TR("This is a Lighthouse 1.0 base station"), &confirmed10_);
+  ImGui::BeginDisabled(!confirmed10_ || serial.empty() || testOnly_);
+  if (BigButton(TR("Update over Bluetooth"))) {
+    job_.Start([root = steamvr_.root, serial, image](Job& j) {
+      std::string bytes;
+      if (!ReadFile(image, &bytes)) { j.Fail(lh::i18n::Fmt(TR("couldn't read %s"), Utf8(image).c_str())); return false; }
+      j.Status(0.f, TR("Connecting to the HTC Bluetooth service..."));
+      const auto error = UpdateBaseWireless(root, serial, bytes, [&](float progress) { j.Status(progress, TR("Writing")); });
+      if (!error.empty()) { j.Fail(error); return false; }
+      return true;
+    }, false);
+  }
+  ImGui::EndDisabled();
+  Back(Page::FlashMenu);
+}
 
 void Ui::BaseStationPage(bool restore) {
   Title(restore ? TR("Restore 1.0 Base Station Firmware") : TR("Flash 1.0 Lighthouse (lhbs) Firmware"));

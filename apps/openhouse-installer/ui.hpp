@@ -19,6 +19,11 @@
 #include "driver_install.hpp"
 #include "radio.hpp"
 
+#ifdef _WIN32
+#include <optional>
+#include "telemetry_client.hpp"
+#endif
+
 namespace openhouse::installer {
 
 // One piece of long work, on its own thread.
@@ -136,7 +141,7 @@ class Ui {
   enum class Page {
     Home, Install, Uninstall, FlashMenu, BaseStation, DoormanMenu, Dongle, RadioMenu, RadioWired, RadioWireless,
     RestoreMenu, RestoreBase, RestoreRadioMenu, RestoreRadio, RestoreRadioWireless, DeviceType,
-    DongleUpdatePick, DongleUpdate, Tools, SelfUpdate
+    DongleUpdatePick, DongleUpdate, Tools, SelfUpdate, BaseWireless
   };
   void Go(Page page);
   void Header();
@@ -156,6 +161,10 @@ class Ui {
   void RadioMenu();
   void RestoreMenu();
   void BaseStationPage(bool restore);
+  void BaseWirelessPage();
+#ifdef _WIN32
+  void BaseWirelessTarget();
+#endif
   void DonglePage();
   void RadioWiredPage(bool restore);
   void RadioWirelessPage(bool restore);
@@ -205,6 +214,11 @@ class Ui {
   Watcher<std::vector<Drive>> baseDrives_;
   Drive baseDrive_;
   bool sawUnplug_ = false;
+  char baseWirelessSerial_[13] = {};
+#ifdef _WIN32
+  bool baseWirelessManual_ = false;
+  std::optional<viewer::TelemetryClient> baseWirelessTelemetry_;
+#endif
 
   // Dongle flow
   enum class DongleStep { Board, Other, IndexWarning, Detect, Flashing, Done } dongleStep_ = DongleStep::Board;

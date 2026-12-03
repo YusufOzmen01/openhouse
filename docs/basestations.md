@@ -26,6 +26,12 @@ lhbs is a custom open source firmware for HTC 1.0 basestations. It implements th
 
 A 1.0 base station can't be bricked this way and **Restore Firmware > 1.0 Base Stations** restores the original firmware.
 
+#### Windows Bluetooth update
+
+With a powered HTC VIVE Link Box connected to your PC by USB and a 1.0 base station running HTC Bluetooth firmware **2.11**, open **Install or Update Firmware > Wireless Base Station Update**. Select a 1.0 base station that OpenHouse is tracking, or enter the eight-digit serial printed on its label. Confirm the hardware version and start the update. The installer uses the HTC Bluetooth service that ships with SteamVR to update one base station at a time.
+
+Keep the base station powered until the result appears. After success, wait for tracking to return before updating another station. The result comes from the HTC service. For a byte-for-byte check or to recover a station that will no longer start, use the USB instructions above.
+
 ### Setting the channels
 Press the button on the back of the base station to change its channel. With lhbs, it goes `A` -> `b` -> `c` -> `1` -> `2` -> `3` -> `4` and back to `A`. The channel is saved, so you only need to do this once.
 

@@ -71,7 +71,8 @@ enum class Icon {
   Repeater,  // a dongle with two radio arcs on each side
   Plug,      // a USB plug on its cable
   Charger,   // a wall charger: prongs, body and a USB port
-  Timing     // a stopwatch: ring, crown, one hand
+  Timing,    // a stopwatch: ring, crown, one hand
+  BaseStationWireless
 };
 
 inline void Arc(ImDrawList* dl, ImVec2 c, float r, float a0, float a1, ImU32 col, float th) {
@@ -147,6 +148,10 @@ inline void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col) {
     case Icon::BaseStation:
       dl->AddRect(P(-0.75f, -0.75f), P(0.75f, 0.75f), col, h * 0.35f, 0, th);
       dl->AddCircleFilled(P(0, -0.45f), h * 0.1f, col, 16);  // status light
+      break;
+    case Icon::BaseStationWireless:
+      DrawIcon(dl, Icon::BaseStation, P(-0.22f, 0.32f), s * 0.76f, col);
+      DrawIcon(dl, Icon::Wireless, P(0.44f, -0.53f), s * 0.52f, col);
       break;
     case Icon::Wireless: {
       const ImVec2 o = P(0, 0.62f);

@@ -5,6 +5,50 @@ msgstr ""
 "X-Language-Name: 日本語\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+#: apps/openhouse-installer/base_wireless.cpp:134
+#: apps/openhouse-installer/ui.cpp:1706
+msgid "Enter the eight-digit serial number from the base station label."
+msgstr "本体ラベルに記載された8桁のシリアル番号を入力してください。"
+
+#: apps/openhouse-installer/base_wireless.cpp:137
+#: apps/openhouse-installer/ui.cpp:1692
+msgid "SteamVR's HTC Bluetooth service was not found."
+msgstr "SteamVR の HTC Bluetooth サービスが見つかりません。"
+
+#: apps/openhouse-installer/base_wireless.cpp:163
+msgid "A wireless base station update is already running."
+msgstr "ベースステーションの無線更新がすでに実行中です。"
+
+#: apps/openhouse-installer/base_wireless.cpp:145
+msgid "Can't connect to the HTC Bluetooth service. Check that the VIVE Link Box is powered and connected by USB."
+msgstr "HTC Bluetooth サービスに接続できません。VIVE リンクボックスの電源と USB 接続を確認してください。"
+
+#: apps/openhouse-installer/base_wireless.cpp:148
+msgid "Base station unavailable or not running HTC Bluetooth firmware 2.11. Check the serial number and power."
+msgstr "ベースステーションに接続できないか、HTC Bluetooth ファームウェアが 2.11 ではありません。シリアル番号と電源を確認してください。"
+
+#: apps/openhouse-installer/base_wireless.cpp:152
+#: apps/openhouse-installer/base_wireless.cpp:154
+#: apps/openhouse-installer/base_wireless.cpp:159
+msgid "Couldn't prepare the firmware file."
+msgstr "ファームウェアファイルを準備できませんでした。"
+
+#: apps/openhouse-installer/base_wireless.cpp:162
+msgid "The HTC Bluetooth service is busy or disconnected."
+msgstr "HTC Bluetooth サービスは使用中か、接続が切れています。"
+
+#: apps/openhouse-installer/base_wireless.cpp:165
+msgid "The update result is unknown. Keep the base station powered, wait for it to restart, and check tracking before retrying."
+msgstr "更新結果を確認できませんでした。電源を入れたまま再起動を待ち、トラッキングを確認してから再試行してください。"
+
+#: apps/openhouse-installer/base_wireless.cpp:179
+msgid "The HTC service reported a failed update. Check the base station. Use USB recovery if it no longer starts."
+msgstr "HTC サービスが更新失敗を報告しました。ベースステーションを確認し、起動しない場合は USB で復旧してください。"
+
+#: apps/openhouse-installer/base_wireless.cpp:183
+msgid "Wireless base station updates are available on Windows."
+msgstr "ベースステーションの無線更新は Windows で利用できます。"
+
 #: apps/openhouse-installer/ui.cpp:112
 msgid "GND"
 msgstr "GND"
@@ -524,9 +568,9 @@ msgstr "書き込む機器を選択してください"
 msgid "1.0 Base Stations"
 msgstr "ベースステーション 1.0"
 
-#: apps/openhouse-installer/ui.cpp:1493
-msgid "Flashes lhbs to your 1.0 base stations"
-msgstr "ベースステーション 1.0 に lhbs を書き込む"
+#: apps/openhouse-installer/ui.cpp:1501
+msgid "Flashes lhbs to your 1.0 base stations over USB"
+msgstr "USB 経由で 1.0 ベースステーションに lhbs を書き込む"
 
 #: apps/openhouse-installer/ui.cpp:1494
 msgid "Doorman"
@@ -535,6 +579,15 @@ msgstr "Doorman"
 #: apps/openhouse-installer/ui.cpp:1494
 msgid "Flashes your dongle or your devices"
 msgstr "ドングルやデバイスに書き込む"
+
+#: apps/openhouse-installer/ui.cpp:1503
+#: apps/openhouse-installer/ui.cpp:1672
+msgid "Wireless Base Station Update"
+msgstr "ベースステーションの無線更新"
+
+#: apps/openhouse-installer/ui.cpp:1503
+msgid "Updates a 1.0 base station through a VIVE Link Box"
+msgstr "VIVE リンクボックス経由で 1.0 ベースステーションを更新"
 
 #: apps/openhouse-installer/ui.cpp:1505
 msgid "Plug the device in with a USB cable."
@@ -654,6 +707,78 @@ msgstr "Valve Index"
 msgid "Puts SteamVR's radio firmware back"
 msgstr "SteamVR の無線ファームウェアに戻す"
 
+#: apps/openhouse-installer/ui.cpp:1700
+#: apps/openhouse-installer/ui.cpp:1712
+msgid "Enter serial number manually"
+msgstr "シリアル番号を手入力"
+
+#: apps/openhouse-installer/ui.cpp:1701
+msgid "Select a base station"
+msgstr "ベースステーションを選択"
+
+#: apps/openhouse-installer/ui.cpp:1703
+msgid "Detected base stations"
+msgstr "検出済みのベースステーション"
+
+#: apps/openhouse-installer/ui.cpp:1705
+#, c-format
+msgid "%s (channel %s)"
+msgstr "%s（チャンネル %s）"
+
+#: apps/openhouse-installer/ui.cpp:1705
+msgid "Base station serial number"
+msgstr "ベースステーションのシリアル番号"
+
+#: apps/openhouse-installer/ui.cpp:1676
+msgid "The HTC service confirmed the update."
+msgstr "HTC サービスが更新の完了を確認しました。"
+
+#: apps/openhouse-installer/ui.cpp:1677
+msgid "Wait for the base station to finish restarting, then check tracking in SteamVR."
+msgstr "ベースステーションの再起動を待ち、SteamVR でトラッキングを確認してください。"
+
+#: apps/openhouse-installer/ui.cpp:1666
+msgid "ONLY for Lighthouse 1.0 base stations!"
+msgstr "Lighthouse 1.0 ベースステーション専用です！"
+
+#: apps/openhouse-installer/ui.cpp:1688
+msgid "Connect a powered VIVE Link Box to this PC by USB. The base station needs HTC Bluetooth firmware 2.11."
+msgstr "VIVE リンクボックスに電源をつなぎ、USB でこの PC に接続してください。ベースステーションには HTC Bluetooth ファームウェア 2.11 が必要です。"
+
+#: apps/openhouse-installer/ui.cpp:1689
+msgid "The selected base station may stop tracking during the update. Keep it powered until the update finishes."
+msgstr "更新中は選んだベースステーションでトラッキングできなくなることがあります。更新が終わるまで電源を切らないでください。"
+
+#: apps/openhouse-installer/ui.cpp:1676
+msgid "lhbs firmware not found in the firmwares folder"
+msgstr "firmwares フォルダーに lhbs ファームウェアがありません"
+
+#: apps/openhouse-installer/ui.cpp:1715
+#, c-format
+msgid "Firmware: %s"
+msgstr "ファームウェア：%s"
+
+#: apps/openhouse-installer/ui.cpp:1680
+msgid "This is a Lighthouse 1.0 base station"
+msgstr "Lighthouse 1.0 ベースステーションであることを確認しました"
+
+#: apps/openhouse-installer/ui.cpp:1710
+msgid "Update over Bluetooth"
+msgstr "Bluetooth で更新"
+
+#: apps/openhouse-installer/ui.cpp:1685
+#, c-format
+msgid "couldn't read %s"
+msgstr "%s を読み取れませんでした"
+
+#: apps/openhouse-installer/ui.cpp:1714
+msgid "Connecting to the HTC Bluetooth service..."
+msgstr "HTC Bluetooth サービスに接続しています…"
+
+#: apps/openhouse-installer/ui.cpp:1731
+msgid "Writing"
+msgstr "書き込み中"
+
 #: apps/openhouse-installer/ui.cpp:1658
 msgid "Restore 1.0 Base Station Firmware"
 msgstr "ベースステーション 1.0 のファームウェアを復元"
@@ -669,10 +794,6 @@ msgstr "Lighthouse 1.0 に lhbs を書き込む"
 msgid "Flash Again"
 msgstr "再度書き込む"
 
-#: apps/openhouse-installer/ui.cpp:1666
-msgid "ONLY for Lighthouse 1.0 base stations!"
-msgstr "Lighthouse 1.0 ベースステーション専用です！"
-
 #: apps/openhouse-installer/ui.cpp:1667
 msgid ""
 "This firmware is only for 1.0 base stations (the ones that came with the original HTC Vive).\n"
@@ -683,25 +804,12 @@ msgstr "このファームウェアは初代 HTC Vive に付属したベース�
 msgid "SteamVR's base station firmware not found"
 msgstr "SteamVR のベースステーション用ファームウェアが見つかりません"
 
-#: apps/openhouse-installer/ui.cpp:1676
-msgid "lhbs firmware not found in the firmwares folder"
-msgstr "firmwares フォルダーに lhbs ファームウェアがありません"
-
-#: apps/openhouse-installer/ui.cpp:1680
-msgid "This is a Lighthouse 1.0 base station"
-msgstr "Lighthouse 1.0 ベースステーションであることを確認しました"
-
 #: apps/openhouse-installer/ui.cpp:1682
 #: apps/openhouse-installer/ui.cpp:2007
 #: apps/openhouse-installer/ui.cpp:2207
 #: apps/openhouse-installer/ui.cpp:2791
 msgid "Continue"
 msgstr "続行"
-
-#: apps/openhouse-installer/ui.cpp:1685
-#, c-format
-msgid "couldn't read %s"
-msgstr "%s を読み取れませんでした"
 
 #: apps/openhouse-installer/ui.cpp:1706
 #: apps/openhouse-installer/ui.cpp:1753
@@ -726,20 +834,11 @@ msgstr "ベースステーションの接続待ち…"
 msgid "Base station found (%s)"
 msgstr "ベースステーションを検出（%s）"
 
-#: apps/openhouse-installer/ui.cpp:1715
-#, c-format
-msgid "Firmware: %s"
-msgstr "ファームウェア：%s"
-
 #: apps/openhouse-installer/ui.cpp:1717
 #: apps/openhouse-installer/ui.cpp:2377
 #: apps/openhouse-installer/ui.cpp:2490
 msgid "Flash"
 msgstr "書き込む"
-
-#: apps/openhouse-installer/ui.cpp:1731
-msgid "Writing"
-msgstr "書き込み中"
 
 #: apps/openhouse-installer/ui.cpp:1752
 msgid "Verifying:"

@@ -410,7 +410,7 @@ if(LH_BUILD_VIEWER)
     # linked in (GLFW statically with LH_STATIC_GLFW), and on Linux the C++ runtime too.
     add_executable(openhouse-installer WIN32 apps/openhouse-installer/main.cpp apps/openhouse-installer/ui.cpp
                    apps/openhouse-installer/system.cpp apps/openhouse-installer/driver_install.cpp
-                   apps/openhouse-installer/drives.cpp apps/openhouse-installer/radio.cpp
+                   apps/openhouse-installer/drives.cpp apps/openhouse-installer/radio.cpp apps/openhouse-installer/base_wireless.cpp
                    apps/openhouse-installer/device_type.cpp apps/openhouse-installer/self_update.cpp apps/openhouse-installer/shortcuts.cpp
                    src/common/nordic_dfu.cpp)
     target_include_directories(openhouse-installer PRIVATE include src apps/openhouse-overlay)
@@ -422,7 +422,8 @@ if(LH_BUILD_VIEWER)
     target_include_directories(openhouse-installer PRIVATE "${CMAKE_BINARY_DIR}/generated")
     target_link_libraries(openhouse-installer PRIVATE lh_i18n lh_imgui ${LH_HIDAPI_TARGET} nlohmann_json::nlohmann_json ZLIB::ZLIB)
     if(WIN32)
-      target_link_libraries(openhouse-installer PRIVATE shell32 ole32 uuid setupapi cfgmgr32 winhttp)
+      target_sources(openhouse-installer PRIVATE apps/openhouse-overlay/telemetry_client.cpp)
+      target_link_libraries(openhouse-installer PRIVATE lh_common shell32 ole32 uuid setupapi cfgmgr32 winhttp)
     else()
       target_link_options(openhouse-installer PRIVATE -static-libstdc++ -static-libgcc)
     endif()
