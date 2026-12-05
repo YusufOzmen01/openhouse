@@ -538,9 +538,9 @@ class Device : public ITrackedDeviceServerDriver {
   void SetAutoHand(int role) {
     if (role == autoHand_ || !Active()) return;
     autoHand_ = role;
-    VRProperties()->SetInt32Property(container_, Prop_ControllerRoleHint_Int32,
-                                     role ? role : int(TrackedControllerRole_Invalid));
-    VRServerDriverHost()->VendorSpecificEvent(id_, VREvent_TrackedDeviceRoleChanged, {}, 0);
+    // The hint outlives a dropout (#160): SteamVR rebinds on reconnect, before the hand is
+    // decided again, and ignores a role-change event from a driver (outside its range).
+    if (role) VRProperties()->SetInt32Property(container_, Prop_ControllerRoleHint_Int32, role);
     if (role) Log(info_.serial + ": " + (role == TrackedControllerRole_LeftHand ? "left" : "right") + " hand");
   }
   std::string StringProperty(ETrackedDeviceProperty prop) const {
