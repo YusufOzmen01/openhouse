@@ -310,6 +310,11 @@ class Dfu {
   // The response to op: its payload. False (and *error) on a timeout or a failure result.
   bool Request(const std::vector<uint8_t>& msg, std::vector<uint8_t>* payload, double timeout, std::string* error) {
     if (!Send(msg)) { *error = "the dongle went away"; return false; }
+    return Wait(msg[0], payload, timeout, error);
+  }
+
+  // Reads until the response to op arrives, without sending anything.
+  bool Wait(uint8_t op, std::vector<uint8_t>* payload, double timeout, std::string* error) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
     std::vector<uint8_t> frame;
     bool esc = false;
@@ -320,7 +325,7 @@ class Dfu {
       for (long i = 0; i < n; ++i) {
         const uint8_t b = buf[i];
         if (b == 0xC0) {
-          if (frame.size() >= 3 && frame[0] == kResponse && frame[1] == msg[0]) {
+          if (frame.size() >= 3 && frame[0] == kResponse && frame[1] == op) {
             if (frame[2] != 0x01) {
               *error = "the bootloader said: " + ResultText(frame[2], frame.size() > 3 ? frame[3] : 0);
               return false;
@@ -345,8 +350,9 @@ class Dfu {
   }
 
   // Sends one object (init packet: type 1, firmware: type 2) in pieces of at most maxObject bytes.
-  bool SendObject(uint8_t type, const std::vector<uint8_t>& data, size_t chunk, const std::function<void(float)>& progress,
-                  std::string* error) {
+  // paced: PRN is 1, so the bootloader sends a CRC receipt after every write; wait for it before the next one.
+  bool SendObject(uint8_t type, const std::vector<uint8_t>& data, size_t chunk, bool paced,
+                  const std::function<void(float)>& progress, std::string* error) {
     std::vector<uint8_t> p;
     if (!Request({kSelect, type}, &p, 2.0, error)) return false;
     if (p.size() < 12) { *error = "short select reply"; return false; }
@@ -363,6 +369,10 @@ class Dfu {
         const size_t n = std::min(chunk, size - k);
         w.insert(w.end(), data.begin() + long(off + k), data.begin() + long(off + k + n));
         if (!Send(w)) { *error = "the dongle went away"; return false; }
+        if (paced) {
+          if (!Wait(kCrc, &p, 5.0, error)) return false;
+          if (p.size() < 4 || Get32(p.data()) != off + k + n) { *error = "the transfer got corrupted, try again"; return false; }
+        }
       }
       crc = Crc32(data.data() + off, size, crc);
       if (!Request({kCrc}, &p, 5.0, error)) return false;
@@ -657,13 +667,16 @@ bool Flash(const std::string& portName, const Image& image, const std::function<
   for (int i = 0; i < 6 && !alive; ++i) alive = dfu.Request({kPing, uint8_t(i + 1)}, nullptr, 0.5, error);
   if (!alive) { *error = "the bootloader on " + portName + " didn't answer"; return false; }
   error->clear();
-  if (!dfu.Request({kSetPrn, 0, 0}, nullptr, 2.0, error)) return false;
+  // Valve's radio sits behind a WCH hub on NekoVR boards that wedges on unpaced 1 KB writes: pace with PRN 1.
+  const bool paced = initPacket != nullptr;
+  if (!dfu.Request({kSetPrn, uint8_t(paced ? 1 : 0), 0}, nullptr, 2.0, error)) return false;
   std::vector<uint8_t> p;
   if (!dfu.Request({kMtu}, &p, 2.0, error)) return false;
   const size_t mtu = p.size() >= 2 ? size_t(p[0] | p[1] << 8) : 64;
-  const size_t chunk = std::max<size_t>(16, (mtu - 1) / 2 - 1);  // room for SLIP escaping and the opcode
-  if (!dfu.SendObject(1, initPacket ? *initPacket : InitPacket(image.data), chunk, nullptr, error)) return false;
-  return dfu.SendObject(2, image.data, chunk, progress, error);
+  size_t chunk = std::max<size_t>(16, (mtu - 1) / 2 - 1);  // room for SLIP escaping and the opcode
+  if (paced) chunk = std::min<size_t>(chunk, 256);
+  if (!dfu.SendObject(1, initPacket ? *initPacket : InitPacket(image.data), chunk, paced, nullptr, error)) return false;
+  return dfu.SendObject(2, image.data, chunk, paced, progress, error);
 }
 
 // ---- Valve ----
