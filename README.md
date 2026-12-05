@@ -76,7 +76,7 @@ In any way, thanks to every contributor and user, along with people that did wor
 
 | Device | Status |
 |---|---|
-| HTC Vive, Valve Index, Bigscreen Beyond 1/2/2e, Pimax Headsets | Supported, with the note of Pimax headsets only being tested with the Sboy3 driver or via Monado under Linux. Stock Pimax driver is not fully tested |
+| HTC Vive, Valve Index, Bigscreen Beyond 1/2/2e, Pimax Headsets | Supported, with the note of Pimax headsets only being tested with the Sboy3 driver or via Monado under Linux. The stock Pimax driver (Pimax Play) does not work: it blocks openhouse from loading in SteamVR. Use the Sboy3 driver instead. |
 | Valve Index Controllers (Knuckles) and Vive Controllers (2016 and Pro) | Supported |
 | HTC Vive 1.0/2.0/3.0 Trackers | Supported |
 | Tundra Trackers | Supported |
