@@ -21,8 +21,8 @@ msgstr "예"
 
 #: apps/doorman-dongle-manager/ui.cpp:130
 #: apps/openhouse-installer/ui.cpp:1098
-#: apps/openhouse-installer/ui.cpp:2182
-#: apps/openhouse-installer/ui.cpp:2768
+#: apps/openhouse-installer/ui.cpp:2184
+#: apps/openhouse-installer/ui.cpp:2770
 msgid "Cancel"
 msgstr "취소"
 
@@ -35,7 +35,7 @@ msgstr "비어 있음"
 
 #: apps/doorman-dongle-manager/ui.cpp:387
 #: apps/openhouse-installer/ui.cpp:702
-#: apps/openhouse-installer/ui.cpp:2714
+#: apps/openhouse-installer/ui.cpp:2716
 #: apps/openhouse-updater/ui.cpp:207
 msgid "Doorman Dongle"
 msgstr "Doorman 동글"
@@ -62,13 +62,13 @@ msgstr "정보"
 
 #: apps/doorman-dongle-manager/ui.cpp:692
 #: apps/doorman-dongle-manager/ui.cpp:891
-#: apps/openhouse-installer/ui.cpp:2656
+#: apps/openhouse-installer/ui.cpp:2658
 msgid "Slot"
 msgstr "슬롯"
 
 #: apps/doorman-dongle-manager/ui.cpp:693
 #: apps/doorman-dongle-manager/ui.cpp:893
-#: apps/openhouse-installer/ui.cpp:2657
+#: apps/openhouse-installer/ui.cpp:2659
 #: apps/openhouse-overlay/ui.cpp:598
 msgid "Device"
 msgstr "기기"
@@ -106,8 +106,8 @@ msgstr "꺼짐"
 
 #: apps/doorman-dongle-manager/ui.cpp:767
 #: apps/doorman-dongle-manager/ui.cpp:2801
-#: apps/openhouse-installer/ui.cpp:2654
-#: apps/openhouse-installer/ui.cpp:2678
+#: apps/openhouse-installer/ui.cpp:2656
+#: apps/openhouse-installer/ui.cpp:2680
 #, c-format
 msgid "Slot %d"
 msgstr "슬롯 %d"
@@ -179,8 +179,8 @@ msgstr "%s 실패: %s"
 
 #: apps/doorman-dongle-manager/ui.cpp:3408
 #: apps/openhouse-installer/ui.cpp:1581
-#: apps/openhouse-installer/ui.cpp:2654
-#: apps/openhouse-installer/ui.cpp:2714
+#: apps/openhouse-installer/ui.cpp:2656
+#: apps/openhouse-installer/ui.cpp:2716
 msgid "Dongle"
 msgstr "동글"
 
@@ -211,9 +211,9 @@ msgid "Update available"
 msgstr "업데이트 있음"
 
 #: apps/openhouse-installer/ui.cpp:1211
-#: apps/openhouse-installer/ui.cpp:2569
-#: apps/openhouse-installer/ui.cpp:2700
-#: apps/openhouse-installer/ui.cpp:2713
+#: apps/openhouse-installer/ui.cpp:2571
+#: apps/openhouse-installer/ui.cpp:2702
+#: apps/openhouse-installer/ui.cpp:2715
 msgid "Up to date"
 msgstr "최신 버전"
 
@@ -254,53 +254,53 @@ msgstr "무선"
 msgid "Kuroshin"
 msgstr "Kuroshin"
 
-#: apps/openhouse-installer/ui.cpp:2495
+#: apps/openhouse-installer/ui.cpp:2497
 #: apps/openhouse-updater/ui.cpp:522
 msgid "Select the dongle"
 msgstr "동글을 선택하세요"
 
-#: apps/openhouse-installer/ui.cpp:2512
+#: apps/openhouse-installer/ui.cpp:2514
 #: apps/openhouse-updater/ui.cpp:490
 msgid "No Doorman Dongles plugged in"
 msgstr "연결된 Doorman 동글이 없습니다"
 
-#: apps/openhouse-installer/ui.cpp:2512
+#: apps/openhouse-installer/ui.cpp:2514
 #: apps/openhouse-updater/ui.cpp:490
 msgid "Looking for dongles..."
 msgstr "동글을 찾는 중..."
 
-#: apps/openhouse-installer/ui.cpp:2556
-#: apps/openhouse-installer/ui.cpp:2571
-#: apps/openhouse-installer/ui.cpp:2595
+#: apps/openhouse-installer/ui.cpp:2558
+#: apps/openhouse-installer/ui.cpp:2573
+#: apps/openhouse-installer/ui.cpp:2597
 #: apps/openhouse-updater/ui.cpp:628
 msgid "Updating"
 msgstr "업데이트 중"
 
-#: apps/openhouse-installer/ui.cpp:2579
-#: apps/openhouse-installer/ui.cpp:2600
-#: apps/openhouse-installer/ui.cpp:2607
+#: apps/openhouse-installer/ui.cpp:2581
+#: apps/openhouse-installer/ui.cpp:2602
+#: apps/openhouse-installer/ui.cpp:2609
 #: apps/openhouse-updater/ui.cpp:632
 msgid "Updated"
 msgstr "업데이트됨"
 
-#: apps/openhouse-installer/ui.cpp:2658
+#: apps/openhouse-installer/ui.cpp:2660
 #: apps/openhouse-overlay/ui.cpp:600
 #: apps/openhouse-overlay/ui.cpp:728
 msgid "State"
 msgstr "상태"
 
-#: apps/openhouse-installer/ui.cpp:2681
+#: apps/openhouse-installer/ui.cpp:2683
 #: apps/openhouse-updater/ui.cpp:237
 msgid "Paired device"
 msgstr "페어링된 기기"
 
-#: apps/openhouse-installer/ui.cpp:2691
+#: apps/openhouse-installer/ui.cpp:2693
 #: apps/openhouse-updater/ui.cpp:636
 msgid "Off, up to date"
 msgstr "꺼짐, 최신 버전"
 
-#: apps/openhouse-installer/ui.cpp:2756
-#: apps/openhouse-installer/ui.cpp:2759
+#: apps/openhouse-installer/ui.cpp:2758
+#: apps/openhouse-installer/ui.cpp:2761
 #: apps/openhouse-updater/ui.cpp:498
 #: apps/openhouse-updater/ui.cpp:501
 msgid "Devices off"

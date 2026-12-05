@@ -2091,7 +2091,7 @@ void Ui::DonglePage() {
         ImGui::TextColored(kWarn, TR("Only for the Valve Index. Don't use it on any other headset"));
         if (!indexRestoreOnly_)
         {
-          ImGui::TextColored(kWarn, TR("You can restore it from Restore Firmware"));
+          ImGui::TextColored(kWarn, TR("Restore Firmware puts SteamVR's firmware on it"));
         }
         ImGui::Spacing();
         if (steamvr_.root.empty()) {
@@ -2133,7 +2133,7 @@ void Ui::DonglePage() {
                 return true;
               }
             }
-            j.Fail(TR("the radio didn't come back, power cycle the headset"));
+            j.Fail(TR("the radio didn't come back: unplug it (or power cycle the headset) and plug it back in"));
             return false;
           };
           openPopup = true;
@@ -2164,11 +2164,13 @@ void Ui::DonglePage() {
         if (ImGui::BeginPopupModal(TR("Flash the Index?"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
           const float fs = ImGui::GetFontSize();
           ImGui::PushTextWrapPos(fs * 30);
-          ImGui::TextColored(kWarn, TR("This is only for the Valve Index, not for any other headset."));
-          if (indexRestore_)
+          if (indexRestore_) {
+            ImGui::TextUnformatted(TR("On a radio that didn't come from a Valve Index (such as a NekoVR receiver), this puts Valve's firmware on, not the maker's."));
             ImGui::TextUnformatted(TR("The radio gets SteamVR's firmware back. If it's interrupted, just do it again. Continue?"));
-          else {
+          } else {
+            ImGui::TextColored(kWarn, TR("This is only for the Valve Index, not for any other headset."));
             ImGui::TextColored(kBad, TR("Don't use it on other headsets: it can brick them"));
+            ImGui::TextUnformatted(TR("On a radio that didn't come from a Valve Index (such as a NekoVR receiver), the maker's firmware can't be put back afterwards: Restore puts Valve's on."));
             ImGui::TextUnformatted(TR("SteamVR can't turn base stations on and off through the headset afterwards."));
             ImGui::TextUnformatted(TR("If it's interrupted, just flash it again. Continue?"));
           }
@@ -2581,7 +2583,7 @@ void Ui::StartDongleUpdate(const std::vector<DongleSlot>& slots) {
         error = TR("it didn't come back with the new firmware");
       }
       j.Log("Radio: " + error);
-      set(-1, 3, TR("Failed. Power cycle the headset and try again from Install or Update Firmware > Doorman > Valve Index"));
+      set(-1, 3, TR("Failed. Unplug the radio (or power cycle the headset), plug it back in and try again from Install or Update Firmware > Doorman > Valve Index"));
       j.Fail(TR("the radio wasn't updated"));
       return false;
     }

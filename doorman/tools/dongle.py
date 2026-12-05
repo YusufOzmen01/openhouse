@@ -29,15 +29,15 @@ VID, PID = 0x6767, 0x0727
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "..", "dongle-fw", "build")
 
-def dongles():
+def dongles(prefix="Doorman "):
     for d in hid.enumerate(VID, PID):
-        if (d.get("product_string") or "").startswith("Doorman Dongle") and d.get("interface_number", 0) <= 0: yield d
+        if (d.get("product_string") or "").startswith(prefix) and d.get("interface_number", 0) <= 0: yield d
 
-def open_dev(want=None):
+def open_dev(want=None, prefix="Doorman "):
     want = os.environ.get("DONGLE", "") if want is None else want   # with several: part of a name or serial
-    for d in dongles():
+    for d in sorted(dongles(prefix), key=lambda d: not d["product_string"].startswith("Doorman Dongle")):   # real dongles before the Index radio
         if want in d["product_string"] or want in (d.get("serial_number") or ""): return hid.Device(path=d["path"])
-    sys.exit(f"dongle app not found (6767:0727 'Doorman Dongle'{' ' + want if want else ''})")
+    sys.exit(f"dongle app not found (6767:0727 '{prefix}…'{' ' + want if want else ''})")
 
 _seq = 0
 def cmd(h, c, args=b"", timeout=1000):
@@ -94,7 +94,7 @@ def flash(arg):
     if not os.path.exists(path): sys.exit(f"{path} missing: run make in doorman/dongle-fw")
     drive = (find_uf2_drives() or [None])[0]
     if not drive:
-        h = open_dev(); cmd(h, 0x10); h.close()
+        h = open_dev(prefix="Doorman Dongle"); cmd(h, 0x10); h.close()
         print("dongle -> UF2 bootloader ...")
         drive = wait_drive()
         if not drive: sys.exit("UF2 drive did not appear (double-tap reset puts it there by hand)")
@@ -106,7 +106,7 @@ def flash(arg):
         pass   # the drive disappears when the bootloader restarts into the app
     t = time.time()
     while time.time() - t < 15:
-        if any((d.get("product_string") or "").startswith("Doorman ") for d in hid.enumerate(VID, PID)):
+        if any((d.get("product_string") or "").startswith("Doorman Dongle") for d in hid.enumerate(VID, PID)):
             time.sleep(0.3); info(); return
         time.sleep(0.3)
     sys.exit("app did not come back within 15 s (check with bootinfo / dmesg)")
@@ -195,7 +195,7 @@ def board_name(board_id, softdevice):
 def bank_update(folder):
     """Self-update of a two-bank board (dongle-fw/src/banks.h): no bootloader, no reset pin."""
     import zlib
-    h = open_dev()
+    h = open_dev(prefix="Doorman Dongle")
     st, d = cmd(h, 0x01)
     if d[59] not in (1, 2): sys.exit("older firmware without banks: update it through its bootloader (flash)")
     running = "a" if d[59] == 1 else "b"
@@ -217,7 +217,7 @@ def bank_update(folder):
     for _ in range(50):
         time.sleep(0.2)
         try:
-            h = open_dev(); st, d = cmd(h, 0x01)
+            h = open_dev(prefix="Doorman Dongle"); st, d = cmd(h, 0x01)
             print(f"back: fw {d[4] | d[5] << 8:#06x} in bank {'A' if d[59] == 1 else 'B'}"); return
         except (SystemExit, TimeoutError, OSError, hid.HIDException):
             pass
@@ -385,7 +385,7 @@ def main():
     elif c == "reset": cmd(open_dev(), 0x12)
     elif c == "crash-clear": cmd(open_dev(), 0x14)
     elif c == "crash-test": cmd(open_dev(), 0x13, bytes([int(a[1])]))
-    elif c == "dfu": cmd(open_dev(), 0x10); print("drive:", wait_drive())
+    elif c == "dfu": cmd(open_dev(prefix="Doorman Dongle"), 0x10); print("drive:", wait_drive())
     elif c == "bootinfo":
         d = wait_drive(3)
         print(open(os.path.join(d, "INFO_UF2.TXT")).read() if d else "no UF2 drive mounted")

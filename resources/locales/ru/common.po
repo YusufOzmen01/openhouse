@@ -13,8 +13,8 @@ msgstr "Да"
 
 #: apps/doorman-dongle-manager/ui.cpp:130
 #: apps/openhouse-installer/ui.cpp:1098
-#: apps/openhouse-installer/ui.cpp:2182
-#: apps/openhouse-installer/ui.cpp:2768
+#: apps/openhouse-installer/ui.cpp:2184
+#: apps/openhouse-installer/ui.cpp:2770
 msgid "Cancel"
 msgstr "Отмена"
 
@@ -27,7 +27,7 @@ msgstr "Пусто"
 
 #: apps/doorman-dongle-manager/ui.cpp:387
 #: apps/openhouse-installer/ui.cpp:702
-#: apps/openhouse-installer/ui.cpp:2714
+#: apps/openhouse-installer/ui.cpp:2716
 #: apps/openhouse-updater/ui.cpp:207
 msgid "Doorman Dongle"
 msgstr "Донгл Doorman"
@@ -54,13 +54,13 @@ msgstr "О программе"
 
 #: apps/doorman-dongle-manager/ui.cpp:692
 #: apps/doorman-dongle-manager/ui.cpp:891
-#: apps/openhouse-installer/ui.cpp:2656
+#: apps/openhouse-installer/ui.cpp:2658
 msgid "Slot"
 msgstr "Слот"
 
 #: apps/doorman-dongle-manager/ui.cpp:693
 #: apps/doorman-dongle-manager/ui.cpp:893
-#: apps/openhouse-installer/ui.cpp:2657
+#: apps/openhouse-installer/ui.cpp:2659
 #: apps/openhouse-overlay/ui.cpp:598
 msgid "Device"
 msgstr "Устройство"
@@ -98,8 +98,8 @@ msgstr "Выключено"
 
 #: apps/doorman-dongle-manager/ui.cpp:767
 #: apps/doorman-dongle-manager/ui.cpp:2801
-#: apps/openhouse-installer/ui.cpp:2654
-#: apps/openhouse-installer/ui.cpp:2678
+#: apps/openhouse-installer/ui.cpp:2656
+#: apps/openhouse-installer/ui.cpp:2680
 #, c-format
 msgid "Slot %d"
 msgstr "Слот %d"
@@ -171,8 +171,8 @@ msgstr "%s — ошибка: %s"
 
 #: apps/doorman-dongle-manager/ui.cpp:3408
 #: apps/openhouse-installer/ui.cpp:1581
-#: apps/openhouse-installer/ui.cpp:2654
-#: apps/openhouse-installer/ui.cpp:2714
+#: apps/openhouse-installer/ui.cpp:2656
+#: apps/openhouse-installer/ui.cpp:2716
 msgid "Dongle"
 msgstr "Донгл"
 
@@ -203,9 +203,9 @@ msgid "Update available"
 msgstr "Доступно обновление"
 
 #: apps/openhouse-installer/ui.cpp:1211
-#: apps/openhouse-installer/ui.cpp:2569
-#: apps/openhouse-installer/ui.cpp:2700
-#: apps/openhouse-installer/ui.cpp:2713
+#: apps/openhouse-installer/ui.cpp:2571
+#: apps/openhouse-installer/ui.cpp:2702
+#: apps/openhouse-installer/ui.cpp:2715
 msgid "Up to date"
 msgstr "Последняя версия"
 
@@ -246,53 +246,53 @@ msgstr "Беспроводное подключение"
 msgid "Kuroshin"
 msgstr "Kuroshin"
 
-#: apps/openhouse-installer/ui.cpp:2495
+#: apps/openhouse-installer/ui.cpp:2497
 #: apps/openhouse-updater/ui.cpp:522
 msgid "Select the dongle"
 msgstr "Выберите донгл"
 
-#: apps/openhouse-installer/ui.cpp:2512
+#: apps/openhouse-installer/ui.cpp:2514
 #: apps/openhouse-updater/ui.cpp:490
 msgid "No Doorman Dongles plugged in"
 msgstr "Донглы Doorman не подключены"
 
-#: apps/openhouse-installer/ui.cpp:2512
+#: apps/openhouse-installer/ui.cpp:2514
 #: apps/openhouse-updater/ui.cpp:490
 msgid "Looking for dongles..."
 msgstr "Поиск донглов…"
 
-#: apps/openhouse-installer/ui.cpp:2556
-#: apps/openhouse-installer/ui.cpp:2571
-#: apps/openhouse-installer/ui.cpp:2595
+#: apps/openhouse-installer/ui.cpp:2558
+#: apps/openhouse-installer/ui.cpp:2573
+#: apps/openhouse-installer/ui.cpp:2597
 #: apps/openhouse-updater/ui.cpp:628
 msgid "Updating"
 msgstr "Обновление"
 
-#: apps/openhouse-installer/ui.cpp:2579
-#: apps/openhouse-installer/ui.cpp:2600
-#: apps/openhouse-installer/ui.cpp:2607
+#: apps/openhouse-installer/ui.cpp:2581
+#: apps/openhouse-installer/ui.cpp:2602
+#: apps/openhouse-installer/ui.cpp:2609
 #: apps/openhouse-updater/ui.cpp:632
 msgid "Updated"
 msgstr "Обновлено"
 
-#: apps/openhouse-installer/ui.cpp:2658
+#: apps/openhouse-installer/ui.cpp:2660
 #: apps/openhouse-overlay/ui.cpp:600
 #: apps/openhouse-overlay/ui.cpp:728
 msgid "State"
 msgstr "Состояние"
 
-#: apps/openhouse-installer/ui.cpp:2681
+#: apps/openhouse-installer/ui.cpp:2683
 #: apps/openhouse-updater/ui.cpp:237
 msgid "Paired device"
 msgstr "Сопряжённое устройство"
 
-#: apps/openhouse-installer/ui.cpp:2691
+#: apps/openhouse-installer/ui.cpp:2693
 #: apps/openhouse-updater/ui.cpp:636
 msgid "Off, up to date"
 msgstr "Выключено, версия актуальна"
 
-#: apps/openhouse-installer/ui.cpp:2756
-#: apps/openhouse-installer/ui.cpp:2759
+#: apps/openhouse-installer/ui.cpp:2758
+#: apps/openhouse-installer/ui.cpp:2761
 #: apps/openhouse-updater/ui.cpp:498
 #: apps/openhouse-updater/ui.cpp:501
 msgid "Devices off"

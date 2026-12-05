@@ -68,7 +68,8 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
 
 * Product string names the board: "Doorman Dongle Pro Micro" (sd/nosd UF2), "Doorman Dongle Holyiot",
   "Doorman Dongle PCA10059". Host code (driver, dongle manager, `dongle.py`) matches the
-  "Doorman Dongle" prefix.
+  "Doorman " prefix, so the Index radio's Doorman build ("Doorman Valve Index Radio") is found too;
+  `dongle.py`'s firmware-rewriting commands (flash, dfu, bank-update) take only "Doorman Dongle".
 * Commands also work over the control endpoint: a feature SET_REPORT carries the command (as the OUT
   report does), a feature GET_REPORT on interface 0 returns the last reply. Kept on purpose: a dongle
   whose interrupt endpoints don't get through (seen behind one USB hub: control worked, interrupt

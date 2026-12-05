@@ -990,7 +990,7 @@ bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& ent
     }
     if (port.empty()) {
       *error = "the radio didn't come up in its bootloader" + (g_dfuWhy.empty() ? "" : " (" + g_dfuWhy + ")") +
-               ", power cycle the headset and try again";
+               ", unplug it (or power cycle the headset), plug it back in and try again";
       return false;
     }
     Sleep(500);   // let the port settle
