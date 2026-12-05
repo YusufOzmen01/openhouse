@@ -6,7 +6,7 @@
 // what the dongles measure. Each dongle reports its loss per channel (cmd 0x27) and switches bad
 // channels off itself; a dongle left with fewer good channels than it hops on (4) takes a good
 // spare from the dongle with the most and gives back its worst. Homes keep their size (the
-// firmware's minimum: 8 before 0x0030, 5 from it).
+// firmware's minimum: 8 before 0x0030, 5 before 0x003A, 4 from it).
 //
 // Users may also configure a global blacklist or per-dongle blacklist/whitelist
 // (lh::DoormanChannelPolicy, persisted in settings.json "doormanChannels"). Excluded channels are
@@ -27,7 +27,9 @@
 namespace lh::usb {
 
 constexpr int kDoormanChannels = 16;
-constexpr int kDoormanMinHomeChannels = 5;   // firmware HOME_MIN_SIZE (cmd 0x36, fw 0x0030+)
+constexpr int kDoormanMinHomeChannels = 4;   // firmware HOME_MIN_SIZE (cmd 0x36, fw 0x003A+)
+// The smallest home a dongle with firmware `fw` takes (cmd 0x36 from 0x002F).
+inline int DoormanMinHomeChannels(int fw) { return fw < 0x0030 ? 8 : fw < 0x003A ? 5 : kDoormanMinHomeChannels; }
 
 inline int DoormanHopFreqMHz(int k) { return 2404 + 5 * k; }
 inline int DoormanPopcount(uint16_t mask) {
@@ -37,9 +39,9 @@ inline int DoormanPopcount(uint16_t mask) {
 }
 
 // The starting split for `count` dongles, in serial order. One: all 16. Two: the lower and upper
-// 8. Three: 5 + 5 + 6 in blocks. More: the three-way split again, shared.
-std::vector<uint16_t> DoormanHomes(int count);
-constexpr int kDoormanHomesMax = 3;   // more dongles than this share channels: the driver warns
+// 8. Three: 5 + 5 + 6 in blocks. More: the three-way split again, shared; with `four` (opt-in,
+// DoormanChannelPolicy::fourWaySplit) four get 4 each and more share that split.
+std::vector<uint16_t> DoormanHomes(int count, bool four);
 
 class DoormanHomePlanner {
  public:
@@ -55,6 +57,10 @@ class DoormanHomePlanner {
   // next Homes() call.
   void SetPolicy(const DoormanChannelPolicy& policy);
   const DoormanChannelPolicy& Policy() const { return policy_; }
+  // The smallest home it hands out, and how many dongles get homes of their own (more share and the
+  // driver warns): 4 and 4 with the four-way split, 5 and 3 without.
+  int MinHome() const { return policy_.fourWaySplit ? kDoormanMinHomeChannels : 5; }
+  int HomesMax() const { return policy_.fourWaySplit ? 4 : 3; }
 
   // Each dongle's home now, for `dongles` (serials, in the order homes are handed out). A new set
   // of dongles or a policy change replans from scratch.

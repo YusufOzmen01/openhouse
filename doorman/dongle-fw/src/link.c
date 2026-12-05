@@ -1167,9 +1167,9 @@ static void join_beacon(void)
    under 8 %, every bad channel is also clearly bad, so the floor is then HOME_MIN. All 16: CH_MIN_ON as before. */
 #define HOME_KEEP   4
 #define HOME_MIN    3
-/* The smallest home cmd 0x36 takes: 5, so three dongles split the 16 channels (5 + 5 + 6) and each still
-   has one spare over the 4 it keeps on. 8 before 0x0030. */
-#define HOME_MIN_SIZE 5
+/* The smallest home cmd 0x36 takes: 4, so four dongles split the 16 channels (4 each, all kept on; a clearly
+   bad one may still go down to HOME_MIN). 5 before 0x003A, 8 before 0x0030. */
+#define HOME_MIN_SIZE 4
 /* Dynamic adaptive-hopping tuning (cmd 0x30, RAM only, fw 0x0034+). Defaults match the compile-time
    constants above; ch_min_on == 0 keeps the built-in floor rule (CH_MIN_ON on 0xFFFF, HOME_KEEP/HOME_MIN
    inside a home). */
@@ -2658,7 +2658,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     const uint16_t h = (uint16_t)(in[2] | in[3] << 8);
     int hn = 0;
     for (int k = 0; k < DML_NHOP; k++) hn += (h >> k) & 1;
-    if (h && hn < HOME_MIN_SIZE) { *st = 2; return 1; }     /* fewer than 5 channels: refused, nothing changed */
+    if (h && hn < HOME_MIN_SIZE) { *st = 2; return 1; }     /* fewer than 4 channels: refused, nothing changed */
     if (h && h != home) { home = h; home_set = 1; }         /* taken at the next cycle start; the same home again: nothing */
     int keep, least; home_floors(&keep, &least);
     d[0] = (uint8_t)home; d[1] = (uint8_t)(home >> 8); d[2] = (uint8_t)mask; d[3] = (uint8_t)(mask >> 8);

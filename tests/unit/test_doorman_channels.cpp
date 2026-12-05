@@ -37,6 +37,7 @@ TEST(DoormanChannelSettings, PolicyJsonRoundTripAndCleanup) {
   p.tuning.everywherePct = 28;
   p.tuning.lowerQuartile = true;
   p.tuning.lockManual = true;
+  p.fourWaySplit = true;
 
   nlohmann::json settings = {{"positionSmoothingMs", 60}};
   WritePolicy(settings, p);

@@ -152,7 +152,7 @@ class DoormanDongle {
   // dongles side by side don't share a channel: 0xFFFF all 16. Sent once its firmware is known,
   // and again on every open (a dongle keeps it until it's unplugged). Any thread.
   void SetHome(uint16_t mask) { wantHome_ = mask; }
-  // Its firmware takes a home of `channels` (0x002F+; fewer than 8 needs 0x0030+). False until it
+  // Its firmware takes a home of `channels` (0x002F+, at least DoormanMinHomeChannels). False until it
   // says its firmware. Any thread.
   bool TakesHome(int channels) const;
   // Adaptive-hopping thresholds (cmd 0x30, firmware 0x0034+, RAM only). Sent once firmware is known

@@ -452,8 +452,7 @@ bool DoormanDongle::TakeChannels(ChannelReport* out) {
 }
 
 bool DoormanDongle::TakesHome(int channels) const {
-  const int fw = firmware_;
-  return fw >= 0x0030 || (fw >= 0x002F && channels >= 8);
+  return firmware_ >= 0x002F && channels >= DoormanMinHomeChannels(firmware_);
 }
 
 void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) {

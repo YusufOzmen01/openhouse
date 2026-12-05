@@ -1172,7 +1172,7 @@ void Dongle::SetHome(uint16_t mask, Done done) {
       if (done) done(true, "Channel mask applied");
     } else if (done) {
       done(false, !ok ? TR("the dongle didn't answer")
-                      : r.status == 2 ? "home needs at least 5 channels (8 before fw 0x0030)"
+                      : r.status == 2 ? "home needs at least 4 channels (5 before fw 0x003A, 8 before 0x0030)"
                                       : "this dongle firmware doesn't support home channels");
     }
   });

@@ -38,8 +38,8 @@ Source of truth: `doorman/common/doorman_link.h` (air format, constants) and
     hopping on the old one, so while a slot misses polls the dongle polls it where that rule puts it,
     from what it sent in the device's last two answered POLLs (in turn with the cycle's own channel,
     within 1 s). Without it, such a device was lost for up to ~1 s, or rejoined. Cmd 0x32.
-  * Home (cmd 0x36, RAM only, default all 16): the channels a dongle may hop on, at least 5 (8
-    before 0x0030); bit k
+  * Home (cmd 0x36, RAM only, default all 16): the channels a dongle may hop on, at least 4
+    (5 before 0x003A, 8 before 0x0030); bit k
     is hop channel k, 2404 + 5k MHz (0x00FF = 2404-2439 MHz, 0xFF00 = 2444-2479 MHz).
     Every dongle steps through its channels in the same order, so two dongles side by side whose
     cycles drift slowly against each other sit on the same channel for many cycles in a row and
@@ -62,7 +62,7 @@ Source of truth: `doorman/common/doorman_link.h` (air format, constants) and
     its home, so pick homes from channels that are clean where the dongles are (`dongle.py scan`,
     then `dongle.py channels` for the loss per channel once it runs).
     The driver sets homes itself (src/transport/usb/doorman_homes.cpp): only dongles carrying a device
-    share the channels out (one: all 16, two: 8 + 8, three: 5 + 5 + 6), and from their 0x27 reports a
+    share the channels out (one: all 16, two: 8 + 8, three: 5 + 5 + 6, four: 4 each), and from their 0x27 reports a
     dongle left with fewer than 4 good channels takes a good spare from the one with the most, giving
     back its worst (one swap per 30 s at most). Told again on every open.
 * Reliability:
@@ -287,7 +287,7 @@ and `doorman_link.py`. Older two-interface firmware isn't supported.
 | 0x33 | rejoin `[slot]`: the slot is not polled (for 1.5 s at most), so its radio rejoins (status 2: not paired). The host sends it when a connected device has sent nothing for 6 s |
 | 0x34 | set a slot's name `[slot][len][UTF-8, up to 59 B]`, len 0 clears (status 2: not paired or too long). Kept in flash with the pairings; forgetting or re-pairing the slot clears it |
 | 0x35 | a slot's name `[slot]` -> `[len][UTF-8]` |
-| 0x36 | home (fw 0x002F+) `[lo][hi]` (0 only reads; 0xFFFF = all 16, the default; fewer than 5 channels, 8 before 0x0030: status 2, nothing changed): home u16, mask in use u16, channels kept on, fewest for a clearly bad channel. RAM only: a replug or restart clears it. Older firmware: status 1 |
+| 0x36 | home (fw 0x002F+) `[lo][hi]` (0 only reads; 0xFFFF = all 16, the default; fewer than 4 channels (5 before 0x003A, 8 before 0x0030): status 2, nothing changed): home u16, mask in use u16, channels kept on, fewest for a clearly bad channel. RAM only: a replug or restart clears it. Older firmware: status 1 |
 | 0x38 | radio versions (fw 0x002C+) -> `[n][u32 LE per slot]`: each paired device's radio as it last answered `0xF0 'X'`, kept in flash (0 unknown) |
 | 0x39 | set a slot's remembered radio version (fw 0x002D+) `[slot][u32 LE]` -> `[slot]`: the installer, after updating a device it then turns off. A committed radio update (`0xF0 '['` status 0 on its way up) clears it to unknown |
 | 0x29 | live `[first]` (6 slots per reply, as 0x25): per slot `[used\|active<<1][rssi last rx][rssi last tx][min][max][channel][ms since reply u32]`. Min/max reset on read |

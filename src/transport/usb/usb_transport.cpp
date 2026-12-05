@@ -791,15 +791,15 @@ void UsbTransport::PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDon
   auto idleHomeFor = [&](const std::string& serial) -> uint16_t {
     const auto it = policy.dongles.find(serial);
     if (it != policy.dongles.end()) {
-      if (it->second.mode == DoormanChannelPolicy::Mode::Whitelist && DoormanPopcount(it->second.mask) >= kDoormanMinHomeChannels)
+      if (it->second.mode == DoormanChannelPolicy::Mode::Whitelist && DoormanPopcount(it->second.mask) >= homePlanner_.MinHome())
         return it->second.mask;
       if (it->second.mode == DoormanChannelPolicy::Mode::Blacklist) {
         const uint16_t m = uint16_t(0xFFFFu & ~it->second.mask);
-        if (DoormanPopcount(m) >= kDoormanMinHomeChannels) return m;
+        if (DoormanPopcount(m) >= homePlanner_.MinHome()) return m;
       }
     }
     const uint16_t g = uint16_t(0xFFFFu & ~policy.globalBlacklist);
-    return DoormanPopcount(g) >= kDoormanMinHomeChannels ? g : uint16_t(0xFFFF);
+    return DoormanPopcount(g) >= homePlanner_.MinHome() ? g : uint16_t(0xFFFF);
   };
   std::vector<DoormanDongle*> open;   // in serial order (doorman_ is kept sorted): the same split every time
   std::vector<std::string> serials;
@@ -825,9 +825,9 @@ void UsbTransport::PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDon
   for (size_t i = 0; i < open.size(); ++i) open[i]->SetHome(homes[i]);
   if (int(open.size()) != homesPlannedFor_) {
     homesPlannedFor_ = int(open.size());
-    if (open.size() > size_t(kDoormanHomesMax))
+    if (open.size() > size_t(homePlanner_.HomesMax()))
       Log(LogLevel::Warn, "%d Doorman Dongles: more than %d share radio channels, expect more lost packets\n",
-          int(open.size()), kDoormanHomesMax);
+          int(open.size()), homePlanner_.HomesMax());
     else if (open.size() > 1)
       Log(LogLevel::Info, "%d Doorman Dongles: radio channels split between them\n", int(open.size()));
   }

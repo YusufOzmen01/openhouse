@@ -13,22 +13,22 @@ bool IsDefaultPolicy(const DoormanChannelPolicy& p) {
   return true;
 }
 
-// Split the set bits of `pool` (must have >= kDoormanMinHomeChannels bits) into `count` contiguous
-// blocks. Disjoint when `count * kDoormanMinHomeChannels <= popcount(pool)`; otherwise staggered
-// overlapping blocks of size kDoormanMinHomeChannels strictly within `pool`.
-std::vector<uint16_t> SplitPool(uint16_t pool, int count) {
+// Split the set bits of `pool` (must have >= minHome bits) into `count` contiguous blocks. Disjoint
+// when `count * minHome <= popcount(pool)`; otherwise staggered overlapping blocks of size minHome
+// strictly within `pool`.
+std::vector<uint16_t> SplitPool(uint16_t pool, int count, int minHome) {
   std::vector<uint16_t> out(size_t(count), 0);
   if (count <= 0) return out;
   std::vector<int> bits;
   for (int k = 0; k < kDoormanChannels; ++k)
     if ((pool >> k) & 1) bits.push_back(k);
   const int n = int(bits.size());
-  if (n < kDoormanMinHomeChannels) return DoormanHomes(count);
+  if (n < minHome) return DoormanHomes(count, minHome <= 4);
   if (count == 1) {
     out[0] = pool;
     return out;
   }
-  if (n >= count * kDoormanMinHomeChannels) {
+  if (n >= count * minHome) {
     const int base = n / count;
     const int rem = n % count;
     int pos = 0;
@@ -41,12 +41,12 @@ std::vector<uint16_t> SplitPool(uint16_t pool, int count) {
     }
     return out;
   }
-  // Fewer clean channels than 5 * count: stay strictly inside `pool` with staggered 5-channel blocks.
-  const int span = n - kDoormanMinHomeChannels;
+  // Fewer clean channels than minHome * count: stay strictly inside `pool` with staggered minHome-channel blocks.
+  const int span = n - minHome;
   for (int i = 0; i < count; ++i) {
     const int start = count > 1 ? (i * span) / (count - 1) : 0;
     uint16_t m = 0;
-    for (int j = 0; j < kDoormanMinHomeChannels; ++j) m = uint16_t(m | (1u << bits[size_t(start + j)]));
+    for (int j = 0; j < minHome; ++j) m = uint16_t(m | (1u << bits[size_t(start + j)]));
     out[size_t(i)] = m;
   }
   return out;
@@ -54,16 +54,19 @@ std::vector<uint16_t> SplitPool(uint16_t pool, int count) {
 
 }  // namespace
 
-std::vector<uint16_t> DoormanHomes(int count) {
-  static constexpr uint16_t kTwo[] = {0x00FF, 0xFF00}, kThree[] = {0x001F, 0x03E0, 0xFC00};
+std::vector<uint16_t> DoormanHomes(int count, bool four) {
+  static constexpr uint16_t kTwo[] = {0x00FF, 0xFF00}, kThree[] = {0x001F, 0x03E0, 0xFC00},
+                            kFour[] = {0x000F, 0x00F0, 0x0F00, 0xF000};
   std::vector<uint16_t> homes;
-  for (int i = 0; i < count; ++i) homes.push_back(count == 1 ? 0xFFFF : count == 2 ? kTwo[i] : kThree[i % 3]);
+  for (int i = 0; i < count; ++i)
+    homes.push_back(count == 1 ? 0xFFFF : count == 2 ? kTwo[i] : count == 3 || !four ? kThree[i % 3] : kFour[i % 4]);
   return homes;
 }
 
 void DoormanHomePlanner::SetPolicy(const DoormanChannelPolicy& policy) {
   if (policy == policy_) return;
-  const bool homeChanged = policy.globalBlacklist != policy_.globalBlacklist || policy.dongles != policy_.dongles;
+  const bool homeChanged = policy.globalBlacklist != policy_.globalBlacklist || policy.dongles != policy_.dongles ||
+                           policy.fourWaySplit != policy_.fourWaySplit;
   policy_ = policy;
   if (homeChanged) policyDirty_ = true;
 }
@@ -74,7 +77,7 @@ void DoormanHomePlanner::PlanFresh(const std::vector<std::string>& dongles) {
   if (dongles.empty()) return;
 
   if (IsDefaultPolicy(policy_)) {
-    const auto homes = DoormanHomes(int(dongles.size()));
+    const auto homes = DoormanHomes(int(dongles.size()), policy_.fourWaySplit);
     for (size_t i = 0; i < dongles.size(); ++i) {
       Dongle& d = dongles_[dongles[i]];
       d.home = homes[i];
@@ -85,9 +88,11 @@ void DoormanHomePlanner::PlanFresh(const std::vector<std::string>& dongles) {
   }
 
   const uint16_t globalAllowed = uint16_t(0xFFFFu & ~policy_.globalBlacklist);
-  const uint16_t fallbackGlobal = DoormanPopcount(globalAllowed) >= kDoormanMinHomeChannels ? globalAllowed : uint16_t(0xFFFF);
+  const int minHome = MinHome();
+  const std::string fewer = "fewer than " + std::to_string(minHome) + " channels";
+  const uint16_t fallbackGlobal = DoormanPopcount(globalAllowed) >= minHome ? globalAllowed : uint16_t(0xFFFF);
   if (globalAllowed != fallbackGlobal)
-    change_ = "global channel blacklist leaves fewer than 5 channels; ignoring it";
+    change_ = "global channel blacklist leaves " + fewer + "; ignoring it";
 
   uint16_t pinnedUnion = 0;
   std::vector<std::string> unpinned;
@@ -95,22 +100,22 @@ void DoormanHomePlanner::PlanFresh(const std::vector<std::string>& dongles) {
     Dongle& d = dongles_[serial];
     const auto it = policy_.dongles.find(serial);
     if (it != policy_.dongles.end() && it->second.mode == DoormanChannelPolicy::Mode::Whitelist) {
-      if (DoormanPopcount(it->second.mask) >= kDoormanMinHomeChannels) {
+      if (DoormanPopcount(it->second.mask) >= minHome) {
         d.home = it->second.mask;
         d.allowed = it->second.mask;
         d.pinned = true;
         pinnedUnion = uint16_t(pinnedUnion | d.home);
         continue;
       }
-      change_ = serial + " channel whitelist has fewer than 5 channels; using automatic split";
+      change_ = serial + " channel whitelist has " + fewer + "; using automatic split";
     }
     if (it != policy_.dongles.end() && it->second.mode == DoormanChannelPolicy::Mode::Blacklist) {
       const uint16_t m = uint16_t(0xFFFFu & ~it->second.mask);
-      if (DoormanPopcount(m) >= kDoormanMinHomeChannels) {
+      if (DoormanPopcount(m) >= minHome) {
         d.allowed = m;
       } else {
         d.allowed = fallbackGlobal;
-        change_ = serial + " channel blacklist leaves fewer than 5 channels; ignoring it";
+        change_ = serial + " channel blacklist leaves " + fewer + "; ignoring it";
       }
     } else {
       d.allowed = fallbackGlobal;
@@ -129,8 +134,8 @@ void DoormanHomePlanner::PlanFresh(const std::vector<std::string>& dongles) {
     // Prefer channels not already pinned by whitelisted dongles when enough remain.
     const uint16_t freePool = uint16_t(firstAllowed & ~pinnedUnion);
     const uint16_t pool =
-        DoormanPopcount(freePool) >= int(unpinned.size()) * kDoormanMinHomeChannels ? freePool : firstAllowed;
-    const auto homes = SplitPool(pool, int(unpinned.size()));
+        DoormanPopcount(freePool) >= int(unpinned.size()) * minHome ? freePool : firstAllowed;
+    const auto homes = SplitPool(pool, int(unpinned.size()), minHome);
     for (size_t i = 0; i < unpinned.size(); ++i) dongles_[unpinned[i]].home = homes[i];
     return;
   }
@@ -147,7 +152,7 @@ void DoormanHomePlanner::PlanFresh(const std::vector<std::string>& dongles) {
   for (int k = 0; k < kDoormanChannels; ++k)
     if ((pinnedUnion >> k) & 1) used[size_t(k)] = 1;
 
-  // Pass 1: give each unpinned dongle at least kDoormanMinHomeChannels from its allowed set,
+  // Pass 1: give each unpinned dongle at least minHome from its allowed set,
   // preferring unused channels and channels wanted by the fewest other unpinned dongles.
   for (size_t pos = 0; pos < idx.size(); ++pos) {
     Dongle& d = dongles_[unpinned[idx[pos]]];
@@ -165,7 +170,7 @@ void DoormanHomePlanner::PlanFresh(const std::vector<std::string>& dongles) {
       if (da != db) return da < db;
       return a < b;
     });
-    for (int j = 0; j < kDoormanMinHomeChannels && j < int(cand.size()); ++j) {
+    for (int j = 0; j < minHome && j < int(cand.size()); ++j) {
       const int k = cand[size_t(j)];
       d.home = uint16_t(d.home | (1u << k));
       used[size_t(k)]++;
@@ -198,11 +203,11 @@ std::vector<uint16_t> DoormanHomePlanner::Homes(const std::vector<std::string>& 
     PlanFresh(dongles);
     changedAt_ = now;
     if (wasDirty && change_.empty() && !dongles.empty())
-      change_ = IsDefaultPolicy(policy_) ? "channel policy reset to automatic" : "channel policy applied";
+      change_ = IsDefaultPolicy(policy_) && !policy_.fourWaySplit ? "channel policy reset to automatic" : "channel policy applied";
   } else if (dongles.size() >= 2 && now - changedAt_ >= kSwapEvery) {
     int unpinnedCount = 0;
     for (const auto& s : order_) unpinnedCount += !dongles_[s].pinned;
-    if (unpinnedCount >= 2 && unpinnedCount <= kDoormanHomesMax) Rebalance(now);
+    if (unpinnedCount >= 2 && unpinnedCount <= HomesMax()) Rebalance(now);
   }
   std::vector<uint16_t> out;
   for (const auto& s : order_) out.push_back(dongles_[s].home);
@@ -279,9 +284,10 @@ void DoormanHomePlanner::Rebalance(double now) {
     if (border) gift = k;
   }
   if (gift < 0) return;
-  // the donor keeps kKeep good ones and its home a valid size without it
+  // the donor keeps kKeep good ones and 5+ channels even with the split on: the planner doesn't know firmware,
+  // and a pre-0x003A dongle would refuse a 4-channel home and hop on all 16
   const bool giftGood = std::find(donor->good.begin(), donor->good.end(), gift) != donor->good.end();
-  if (int(donor->good.size()) - (giftGood ? 1 : 0) < kKeep || DoormanPopcount(donor->d->home) - 1 < kDoormanMinHomeChannels) return;
+  if (int(donor->good.size()) - (giftGood ? 1 : 0) < kKeep || DoormanPopcount(donor->d->home) - 1 < 5) return;
   needy->d->home = uint16_t(needy->d->home | (1u << gift));
   donor->d->home = uint16_t(donor->d->home & ~(1u << gift));
   // What the donor knew about it stays with it unmeasured: a fresh look.

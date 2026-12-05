@@ -1010,9 +1010,9 @@ void Ui::ApplyChannelPolicy(const std::string& note) {
     const std::vector<uint16_t> homes = planner.Homes(serials, now_);
     for (size_t i = 0; i < dongles.size(); ++i) {
       const auto snap = dongles[i]->Snapshot();
-      const int minCh = (snap.firmware > 0 && snap.firmware < 0x0030) ? 8 : lh::doorman_channels::kMinHomeChannels;
-      if (snap.firmware >= 0x002F && lh::doorman_channels::Popcount16(homes[i]) >= minCh)
-        dongles[i]->SetHome(homes[i], nullptr);
+      // Same rule as DoormanDongle::TakesHome: a home below the firmware minimum falls back to all 16.
+      if (snap.firmware >= 0x002F)
+        dongles[i]->SetHome(lh::doorman_channels::Popcount16(homes[i]) >= lh::usb::DoormanMinHomeChannels(snap.firmware) ? homes[i] : uint16_t(0xFFFF), nullptr);
       if (snap.firmware >= 0x0034) dongles[i]->SetHopTuning(channelPolicy_.tuning, nullptr);
     }
   }
@@ -1507,6 +1507,35 @@ void Ui::Channels(const DongleState& d) {
     }
   }
 
+  // Four-way split (driver side, saved in settings.json): for receivers with 4+ radios side by side.
+  ImGui::Spacing();
+  ImGui::SeparatorText(TR("Several dongles side by side"));
+  if (ImGui::Checkbox(TR("Split channels four ways (4 channels each instead of 3 shared blocks)"), &channelPolicy_.fourWaySplit))
+    ApplyChannelPolicy(channelPolicy_.fourWaySplit ? TR("Four-way channel split on") : TR("Three-way channel split restored"));
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    ImGui::SetTooltip("%s", TR("For a receiver with 4 or more radios carrying devices (NekoVR and similar). Each radio gets 4 "
+                               "channels of its own, but has no spare to drop when Wi-Fi hits one. Needs dongle firmware 0x003A; "
+                               "older dongles keep all 16 channels until updated."));
+  if (channelPolicy_.fourWaySplit && d.firmware > 0 && d.firmware < 0x003A)
+    ImGui::TextColored(kOff, TR("Firmware 0x%04X can't take a 4-channel share: update it in the openhouse installer"), d.firmware);
+  if (channelPolicy_.fourWaySplit) {
+    bool blocked = channelPolicy_.globalBlacklist != 0;
+    for (const auto& [serial, rule] : channelPolicy_.dongles)
+      // Any whitelist pins that dongle to its own mask (even all 16), so it overlaps the others.
+      blocked |= rule.mode == lh::DoormanChannelPolicy::Mode::Whitelist ||
+                 (rule.mode == lh::DoormanChannelPolicy::Mode::Blacklist && rule.mask != 0);
+    if (blocked) {
+      ImGui::TextColored(kWarn, TR("Blocked channels make the radios share again"));
+      ImGui::SameLine();
+      // Clears every dongle's rule, including unplugged ones that have no page of their own.
+      if (ImGui::Button(TR("Allow all channels on every dongle"))) {
+        channelPolicy_.globalBlacklist = 0;
+        channelPolicy_.dongles.clear();
+        ApplyChannelPolicy(TR("Allowed all 16 channels on every dongle"));
+      }
+    }
+  }
+
   // Firmware adaptive-hopping threshold tuning (cmd 0x30, fw 0x0034+, RAM-only, no reflashing needed after fw 0x0034)
   ImGui::Spacing();
   ImGui::SeparatorText(TR("Firmware adaptive-hopping thresholds"));
@@ -1595,11 +1624,15 @@ void Ui::Channels(const DongleState& d) {
     if (ImGui::GetContentRegionMax().x - (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x) >=
         autoPickWidth + ImGui::GetStyle().ItemSpacing.x)
       ImGui::SameLine();
+    ImGui::BeginDisabled(channelPolicy_.fourWaySplit);
     if (TintButton(autoPickLabel, kGood, autoPickWidth)) {
       const uint16_t picked = lh::doorman_channels::PickCleanChannelsFromRf(hopRf, std::max(minCh, 6));
       const int nPicked = lh::doorman_channels::Popcount16(picked);
       setAllowedMask(picked, lh::i18n::Fmt(TR("Picked %d cleanest channels from RF scan (%d blocked)"), nPicked, kHops - nPicked));
     }
+    ImGui::EndDisabled();
+    if (channelPolicy_.fourWaySplit && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("%s", TR("Off while 'Split channels four ways' is on: blocking channels makes the radios share again"));
   }
 
   if (scanning) {
