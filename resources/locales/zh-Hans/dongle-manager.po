@@ -58,17 +58,9 @@ msgstr "接收器正在重启"
 msgid "Dongle in update mode"
 msgstr "接收器已进入更新模式"
 
-#: apps/doorman-dongle-manager/dongle.cpp:1246
-msgid "the dongle didn't start the update"
-msgstr "接收器未开始更新"
-
 #: apps/doorman-dongle-manager/dongle.cpp:1250
 msgid "writing failed"
 msgstr "写入失败"
-
-#: apps/doorman-dongle-manager/dongle.cpp:1253
-msgid "the new firmware didn't check out"
-msgstr "新固件校验失败"
 
 #: apps/doorman-dongle-manager/dongle.cpp:1254
 msgid "Done: the dongle restarts with the new firmware"

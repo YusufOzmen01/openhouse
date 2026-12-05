@@ -1,5 +1,6 @@
 #include "radio.hpp"
 #include "common/dongle_bank.hpp"
+#include "common/i18n.hpp"
 #include "common/nordic_dfu.hpp"
 
 #include <hidapi/hidapi.h>
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 
 namespace openhouse::installer {
 namespace {
@@ -358,11 +360,11 @@ std::string Signature(const std::string& img) {
 
 bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
   DoormanDongle d(device.donglePath);
-  if (!d.Ok()) { *error = "couldn't open the Doorman Dongle (close SteamVR and doorman-dongle-manager)"; return false; }
+  if (!d.Ok()) { *error = TR("couldn't open the Doorman Dongle (close SteamVR and doorman-dongle-manager)"); return false; }
   const int slot = device.slot;
   progress(0, "Opening the radio's update area");
   std::string r = AirRequest(d, slot, 'Y', "");
-  if (r.empty() || r[2]) { *error = "the device didn't answer (is it on and connected?)"; return false; }
+  if (r.empty() || r[2]) { *error = TR("the device didn't answer (is it on and connected?)"); return false; }
   std::string pad = image.data;
   pad.resize((pad.size() + 3) & ~size_t(3), '\xFF');
   constexpr size_t kBlock = 48;
@@ -374,12 +376,12 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
     r = AirRequest(d, slot, 'Z', payload + block, [&](const std::string& fr) {
       return fr.size() >= 7 && (fr[2] != 0 || Rd32(reinterpret_cast<const uint8_t*>(fr.data()) + 3) == end);
     });
-    if (r.empty() || r[2]) { *error = "sending the firmware failed at byte " + std::to_string(off) + " (the device's signal may be weak)"; return false; }
+    if (r.empty() || r[2]) { *error = lh::i18n::Fmt(TR("sending the firmware failed at byte %zu (the device's signal may be weak)"), off); return false; }
     progress(float(off + block.size()) / float(pad.size()), "Sending the firmware");
   }
   progress(1, "Checking it on the device");
   r = AirRequest(d, slot, '[', Signature(image.data));
-  if (r.empty() || r[2]) { *error = "the device's check of the firmware failed; its current radio firmware stays"; return false; }
+  if (r.empty() || r[2]) { *error = TR("the device's check of the firmware failed; its current radio firmware stays"); return false; }
   // It's turned off now and can't say its new version: the dongle is told (firmware 0x002D+).
   uint8_t set[5] = {uint8_t(slot)};
   std::memcpy(set + 1, &image.version, 4);
@@ -395,7 +397,7 @@ bool FlashDoorman(const WirelessDevice& device, const RadioImage& image, const P
 // 0x98 [n][block] write, 0x99 [signature] commit, then 0x94 status.
 bool FlashWatchman(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
   hid_device* dev = hid_open_path(device.donglePath.c_str());
-  if (!dev) { *error = "couldn't open the dongle (close SteamVR first)"; return false; }
+  if (!dev) { *error = TR("couldn't open the dongle (close SteamVR first)"); return false; }
   auto cmd = [&](uint8_t op, const std::string& data) {
     unsigned char pkt[64] = {0xff, op, uint8_t(data.size())};
     std::memcpy(pkt + 3, data.data(), std::min<size_t>(data.size(), 61));
@@ -424,7 +426,7 @@ bool FlashWatchman(const WirelessDevice& device, const RadioImage& image, const 
   }
   if (!ok) {
     hid_close(dev);
-    *error = "the device didn't confirm the firmware; its current radio firmware stays";
+    *error = TR("the device didn't confirm the firmware; its current radio firmware stays");
     return false;
   }
   progress(1, "Turning the device off");
@@ -568,7 +570,7 @@ std::vector<StockModel> StockModels(const fs::path& steamvr) {
 
 bool LoadRadioImage(const fs::path& file, RadioImage* image, std::string* error) {
   std::string m;
-  if (!ReadFile(file, &m) || m.size() < 0x40) { *error = "the firmware file is missing (" + Utf8(file.filename()) + ")"; return false; }
+  if (!ReadFile(file, &m) || m.size() < 0x40) { *error = lh::i18n::Fmt(TR("the firmware file is missing (%s)"), Utf8(file.filename()).c_str()); return false; }
   const uint8_t* p = reinterpret_cast<const uint8_t*>(m.data());
   const uint32_t sp = Rd32(p), reset = Rd32(p + 4);
   // nRF52 radios (Valve): app at 0x1000, length at +0x1C, version at +0x24; the nRF51 (HTC
@@ -583,7 +585,7 @@ bool LoadRadioImage(const fs::path& file, RadioImage* image, std::string* error)
     image->version = Rd32(p + l.version);
     return true;
   }
-  *error = Utf8(file.filename()) + " isn't a radio firmware image";
+  *error = lh::i18n::Fmt(TR("%s isn't a radio firmware image"), Utf8(file.filename()).c_str());
   return false;
 }
 
@@ -635,7 +637,7 @@ fs::path WatchmanUpdateTool(const fs::path& steamvr) {
 bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::path& image, const Progress& progress, std::string* error) {
   const fs::path tool = WatchmanUpdateTool(steamvr);
   std::error_code ec;
-  if (!fs::exists(tool, ec)) { *error = "SteamVR's firmware updater isn't there (" + Utf8(tool) + ")"; return false; }
+  if (!fs::exists(tool, ec)) { *error = lh::i18n::Fmt(TR("SteamVR's firmware updater isn't there (%s)"), Utf8(tool).c_str()); return false; }
   std::vector<std::string> args{Utf8(tool)};
   if (device.model.family == RadioFamily::Newer) {
     args.insert(args.end(), {"-s", device.serial, "--target=nrf52", Utf8(image)});
@@ -653,7 +655,7 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
         for (int i = 0; i < 100 && !HidPresent(kValve, kWandBootloader); ++i) Sleep(100);
       }
       if (!HidPresent(kValve, kWandBootloader)) {
-        *error = "the controller didn't restart into its bootloader; unplug it, plug it back in and try again";
+        *error = TR("the controller didn't restart into its bootloader; unplug it, plug it back in and try again");
         return false;
       }
       Sleep(1000);  // let Windows finish setting it up
@@ -664,7 +666,7 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
     // so only one may be plugged in (the installer checks).
     args.insert(args.end(), {"-rnt", Utf8(image)});
   } else {
-    *error = "this device's radio can't be flashed here";
+    *error = TR("this device's radio can't be flashed here");
     return false;
   }
   progress(0, "Starting SteamVR's firmware updater");
@@ -682,7 +684,7 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
     progress(fraction, line);
   });
   if (rc != 0) {
-    *error = rc < 0 ? "couldn't start SteamVR's firmware updater" : "SteamVR's firmware updater failed: " + last;
+    *error = rc < 0 ? std::string(TR("couldn't start SteamVR's firmware updater")) : lh::i18n::Fmt(TR("SteamVR's firmware updater failed: %s"), last.c_str());
     return false;
   }
   progress(1, "Done");
@@ -791,7 +793,7 @@ void PowerOffDevice(const WirelessDevice& device) {
 }
 
 bool FlashWireless(const WirelessDevice& device, const RadioImage& image, const Progress& progress, std::string* error) {
-  if (device.model.family != image.family) { *error = "this firmware is for another kind of device"; return false; }
+  if (device.model.family != image.family) { *error = TR("this firmware is for another kind of device"); return false; }
   return device.route == Route::Doorman ? FlashDoorman(device, image, progress, error) : FlashWatchman(device, image, progress, error);
 }
 
@@ -803,6 +805,7 @@ std::vector<DoormanDongleInfo> FindDoormanDongles() {
     DoormanDongleInfo o;
     o.serial = Narrow(d->serial_number);
     o.path = d->path;
+    o.product = Narrow(d->product_string);
     DoormanDongle dev(o.path);
     uint8_t r[62];
     if (dev.Ok() && dev.Command(0x01, nullptr, 0, r) && std::memcmp(r + 1, "OHDG", 4) == 0) {
@@ -822,19 +825,19 @@ bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const st
                 std::string* error) {
   namespace bank = lh::dongle_bank;
   DoormanDongle dev(d.path);
-  if (!dev.Ok()) { *error = "couldn't open the dongle, close SteamVR and doorman-dongle-manager"; return false; }
+  if (!dev.Ok()) { *error = TR("couldn't open the dongle, close SteamVR and doorman-dongle-manager"); return false; }
   image.resize((image.size() + 3) & ~size_t(3), 0xFF);
   const uint32_t size = uint32_t(image.size()), crc = bank::Crc32(image);
   uint8_t args[62];
   std::memcpy(args, &size, 4); std::memcpy(args + 4, &crc, 4);
-  if (!dev.Command(bank::kBegin, args, 8, nullptr, 15000)) { *error = "the dongle didn't start the update"; return false; }  // erases first
+  if (!dev.Command(bank::kBegin, args, 8, nullptr, 15000)) { *error = TR("the dongle didn't start the update"); return false; }  // erases first
   for (uint32_t off = 0; off < size; off += bank::kChunk) {
     const uint8_t n = uint8_t(std::min<uint32_t>(bank::kChunk, size - off));
     std::memcpy(args, &off, 4); args[4] = n; std::memcpy(args + 5, image.data() + off, n);
-    if (!dev.Command(bank::kWrite, args, 5u + n, nullptr, 1000)) { *error = "writing the firmware failed"; return false; }
+    if (!dev.Command(bank::kWrite, args, 5u + n, nullptr, 1000)) { *error = TR("writing the firmware failed"); return false; }
     if (progress) progress(float(off + n) / float(size));
   }
-  if (!dev.Command(bank::kCommit, nullptr, 0, nullptr, 2000)) { *error = "the new firmware didn't check out"; return false; }
+  if (!dev.Command(bank::kCommit, nullptr, 0, nullptr, 2000)) { *error = TR("the new firmware didn't check out"); return false; }
   return true;
 }
 
@@ -867,9 +870,9 @@ std::string Upper(std::string s) {
   for (auto& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
   return s;
 }
-// "CEE3A511F0-RYB": the chip part, the same in the application and the bootloader.
-std::string Chip(const std::string& serial) { return Upper(serial.substr(0, serial.find('-'))); }
 }  // namespace
+
+std::string Chip(const std::string& serial) { return Upper(serial.substr(0, serial.find('-'))); }
 
 std::vector<std::string> FindIndexRadios() {
   std::vector<std::string> out;
@@ -942,7 +945,82 @@ bool TriggerIndexRadioDfu(const std::string& serial) {
   return sent || opened > 0;
 }
 
-bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& enterDfu, const std::string& imagePath,
+std::vector<NekoVrRadio> FindNekoVrRadios() {
+  std::vector<std::string> bootloaders;
+  for (const auto& p : lh::dfu::FindValveBootloaders()) bootloaders.push_back(p.serial);
+  return FindNekoVrRadios(FindIndexRadios(), bootloaders, FindDoormanDongles());
+}
+
+std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock, const std::vector<std::string>& bootloaders,
+                                          const std::vector<DoormanDongleInfo>& dongles) {
+  std::vector<NekoVrRadio> out;
+  const auto add = [&](uint16_t vid, uint16_t pid, NekoVrRadio r) {
+    r.port = lh::dfu::NekoVrHubPort(vid, pid, r.serial, &r.hub);
+    if (r.port) out.push_back(r);
+  };
+  // NekoVR's app names itself "<chip>-<port>YX", Valve's Index app (Restore's) "<chip>-RYB". Any other 28DE:2102 (Valve's
+  // own dongles, a headset's "-LYX") isn't a NekoVR radio.
+  // A NekoVR radio's Valve bootloader is "<chip>-RYB" too (nekovr.md), so a 28DE:2104 needs it as well.
+  // shortcut: assumes no other Valve dongle app or bootloader names itself "-RYB"; upgrade if one is seen behind a WCH hub.
+  for (const auto& s : stock) {
+    const bool neko = s.size() >= 4 && s[s.size() - 4] == '-' && std::isdigit(static_cast<unsigned char>(s[s.size() - 3])) &&
+                      s.compare(s.size() - 2, 2, "YX") == 0;
+    const bool valve = s.size() >= 4 && s.compare(s.size() - 4, 4, "-RYB") == 0;
+    if (!neko && !valve) continue;
+    NekoVrRadio r;
+    r.serial = s;
+    r.state = neko ? NekoVrRadio::State::NekoVr : NekoVrRadio::State::Valve;
+    add(kValve, kWatchmanV2, r);
+  }
+  for (const auto& serial : bootloaders) {
+    if (serial.size() < 4 || serial.compare(serial.size() - 4, 4, "-RYB") != 0) continue;
+    NekoVrRadio r;
+    r.serial = serial;
+    r.state = NekoVrRadio::State::Bootloader;
+    add(kValve, 0x2104, r);
+  }
+  for (const auto& d : dongles) {
+    // 1A86:8091 is also WCH's generic CH334 hub: another board's dongle isn't a radio. One that didn't answer (no
+    // firmware read) is an Index build by its product string. (Board 0 can't say it: that's also the UF2 board's id.)
+    const bool busy = d.firmware == 0 && d.product == "Doorman Valve Index Radio";
+    if (!d.IndexRadio() && !busy) continue;
+    NekoVrRadio r;
+    r.serial = d.serial;
+    r.state = busy ? NekoVrRadio::State::Busy : NekoVrRadio::State::Doorman;
+    r.dongle = d;
+    add(kDoormanVid, kDoormanPid, r);
+  }
+  // Both hubs are generic WCH parts too: a receiver has 4 or 7 radios behind one, a headset at most 2 (Index, Beyond,
+  // Pimax). 3 still holds while one radio of a 4-radio receiver is away restarting.
+  // One entry per hub port: the three scans can catch a radio in two states. The later list wins (a bootloader or
+  // Doorman over the app it just left).
+  std::reverse(out.begin(), out.end());
+  std::set<std::pair<std::string, int>> taken;
+  std::erase_if(out, [&](const NekoVrRadio& r) { return !taken.insert({r.hub, r.port}).second; });
+  // Remembered once it passes, with every serial seen behind it: one scan sees a receiver short while it enumerates or
+  // a radio restarts (a headset never reaches 3). Hub ids follow the USB port, so it stays a receiver only while a radio
+  // behind it has a serial seen there before (one radio changes at a time; another hub in that port shares none).
+  // Shared by the watcher and job threads.
+  static std::mutex lock;
+  static std::map<std::string, std::set<std::string>> receivers;   // hub instance id -> serials seen behind it
+  std::map<std::string, std::set<std::string>> perHub;
+  for (const auto& r : out) perHub[r.hub].insert(r.serial);
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    std::erase_if(receivers, [&](const auto& known) {
+      const auto it = perHub.find(known.first);
+      return it == perHub.end() ||
+             std::none_of(it->second.begin(), it->second.end(), [&](const std::string& s) { return known.second.count(s) > 0; });
+    });
+    for (const auto& [hub, serials] : perHub)
+      if (receivers.count(hub) || serials.size() >= 3) receivers[hub].insert(serials.begin(), serials.end());
+    std::erase_if(out, [&](const NekoVrRadio& r) { return !receivers.count(r.hub); });
+  }
+  std::sort(out.begin(), out.end(), [](const NekoVrRadio& a, const NekoVrRadio& b) { return std::tie(a.hub, a.port) < std::tie(b.hub, b.port); });
+  return out;
+}
+
+bool FlashIndexRadio(const std::string& radio, const EnterDfu& enterDfu, bool restore, const std::string& imagePath,
                      const std::string& package, const Progress& progress, std::string* error) {
   namespace dfu = lh::dfu;
   // The reference init packet and the stock application: the package's application entry (manifest.json).
@@ -955,61 +1033,81 @@ bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& ent
       binName = j.at("manifest").at("application").at("bin_file").get<std::string>();
     } catch (...) {}
   }
-  // The application image, linked for 0x26000: ours, or ("" path) the stock one.
+  // The application image, linked for 0x26000: ours (none there: nothing is touched), or for a restore the stock one.
   dfu::Image image;
   image.base = kIndexAppBase;
-  if (imagePath.empty()) {
-    if (!dfu::ReadZipEntry(package, binName, &image.data)) { *error = "SteamVR's Index radio package wasn't found"; return false; }
+  if (restore) {
+    if (!dfu::ReadZipEntry(package, binName, &image.data)) { *error = TR("SteamVR's Index radio package wasn't found"); return false; }
   } else {
     std::ifstream in(std::filesystem::path(std::u8string(imagePath.begin(), imagePath.end())), std::ios::binary);
     image.data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    if (image.data.size() < 1024) { *error = "firmware not found in the firmwares folder"; return false; }
+    if (image.data.size() < 1024) { *error = TR("firmware not found in the firmwares folder"); return false; }
   }
   image.data.resize((image.data.size() + 3) & ~size_t(3), 0xFF);
-  if (package.empty() || !dfu::ReadZipEntry(package, datName, &dat)) { *error = "SteamVR's Index radio package wasn't found"; return false; }
+  if (package.empty() || !dfu::ReadZipEntry(package, datName, &dat)) { *error = TR("SteamVR's Index radio package wasn't found"); return false; }
 
+  std::string serial = radio;   // enterDfu may name the bootloader
   const auto before = dfu::FindValveBootloaders();
+  // Any new bootloader, but never one on a NekoVR receiver's hub (the 3-radio set the Index page leaves out): a headset
+  // image there would erase NekoVR's firmware for good. Taken once enterDfu named none.
+  std::set<std::string> receivers;
   const auto match = [&](const dfu::ValvePort& p) {
     if (!serial.empty()) return Chip(p.serial) == Chip(serial);
+    std::string hub;
+    if (lh::dfu::NekoVrHubPort(0x28DE, 0x2104, p.serial, &hub) && receivers.count(hub)) return false;
     return std::none_of(before.begin(), before.end(), [&](const dfu::ValvePort& b) { return b.port == p.port; });
   };
   std::string port;
   for (const auto& p : before)
     if (!serial.empty() && match(p)) port = p.port;   // already in its bootloader
+  // %s in the errors below: TriggerIndexRadioDfu's English diagnostic, " (in use)", or nothing.
+  const auto detail = [] { return g_dfuWhy.empty() ? std::string() : " (" + g_dfuWhy + ")"; };
   if (port.empty()) {
     progress(0, "Restarting the radio into its bootloader");
     g_dfuWhy.clear();
-    if (!enterDfu()) {
-      *error = "couldn't reach the radio" + (g_dfuWhy.empty() ? "" : " (" + g_dfuWhy + ")") + ", close SteamVR and try again";
+    std::string why;
+    if (!enterDfu(serial, &why)) {
+      *error = !why.empty() ? why : lh::i18n::Fmt(TR("couldn't reach the radio%s, close SteamVR and try again"), detail().c_str());
       return false;
     }
+    if (serial.empty())
+      for (const auto& r : FindNekoVrRadios()) receivers.insert(r.hub);
     for (int i = 0; i < 60 && port.empty(); ++i) {
       Sleep(250);
       for (const auto& p : dfu::FindValveBootloaders())
         if (match(p)) port = p.port;
     }
     if (port.empty()) {
-      *error = "the radio didn't come up in its bootloader" + (g_dfuWhy.empty() ? "" : " (" + g_dfuWhy + ")") +
-               ", power cycle the headset and try again";
+      *error = lh::i18n::Fmt(TR("the radio didn't come up in its bootloader%s, unplug it (or power cycle the headset), plug it back in and try again"),
+                             detail().c_str());
       return false;
     }
     Sleep(500);   // let the port settle
   }
   // Only an Index radio: its bootloader's application starts at 0x26000 and the reference is Valve's radio.
+  // A "no answer" failure while still enumerated: its USB wedged (NekoVR's hub), it didn't go away. Others keep their text.
+  const auto wedged = [&] {
+    const auto ports = dfu::FindValveBootloaders();
+    const bool noAnswer = *error == "the dongle went away" || *error == "the bootloader didn't answer" ||
+                          *error == "the bootloader on " + port + " didn't answer";
+    if (noAnswer && std::any_of(ports.begin(), ports.end(), [&](const dfu::ValvePort& p) { return p.port == port; }))
+      *error = TR("the radio stopped answering: unplug it (or power cycle the headset), plug it back in, then try again");
+  };
   uint32_t version = 0, appBase = 0, hw = 0;
-  if (!dfu::ValveBootloaderInfo(port, &version, &appBase, error)) { dfu::ValveBootloaderExit(port); return false; }
+  if (!dfu::ValveBootloaderInfo(port, &version, &appBase, error)) { wedged(); dfu::ValveBootloaderExit(port); return false; }
   std::vector<uint8_t> packet;
   if (!dfu::ValveInitPacket(dat, version, image.data, &packet, &hw, error)) { dfu::ValveBootloaderExit(port); return false; }
   if (appBase != kIndexAppBase || hw != kIndexHw) {
     dfu::ValveBootloaderExit(port);
-    char text[128];
-    std::snprintf(text, sizeof text, "this isn't an Index radio (application at 0x%X, hardware 0x%X), nothing was written", appBase, hw);
-    *error = text;
+    *error = lh::i18n::Fmt(TR("this isn't an Index radio (application at 0x%X, hardware 0x%X), nothing was written"), unsigned(appBase), unsigned(hw));
     return false;
   }
   // The version it holds: the bootloader takes the same or newer.
   progress(0, "Flashing");
-  if (!dfu::Flash(port, image, [&](float f) { progress(f, "Flashing"); }, error, &packet)) return false;
+  if (!dfu::Flash(port, image, [&](float f) { progress(f, "Flashing"); }, error, &packet)) {
+    wedged();
+    return false;
+  }
   return true;
 }
 

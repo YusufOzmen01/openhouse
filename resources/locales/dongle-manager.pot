@@ -55,16 +55,8 @@ msgstr ""
 msgid "Dongle in update mode"
 msgstr ""
 
-#: apps/doorman-dongle-manager/dongle.cpp:1246
-msgid "the dongle didn't start the update"
-msgstr ""
-
 #: apps/doorman-dongle-manager/dongle.cpp:1250
 msgid "writing failed"
-msgstr ""
-
-#: apps/doorman-dongle-manager/dongle.cpp:1253
-msgid "the new firmware didn't check out"
 msgstr ""
 
 #: apps/doorman-dongle-manager/dongle.cpp:1254

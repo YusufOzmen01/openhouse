@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common/doorman_boards.hpp"
+#include "common/nordic_dfu.hpp"
 #include "common/slimevr_flash.hpp"
 
 namespace {
@@ -268,6 +269,21 @@ TEST(SlimeVrFlashTest, HasVerificationIdentityRejectsMissingIdentityBeforeWrite)
 
   // Valve Index radio conversion is exempt because its identity changes on conversion.
   EXPECT_TRUE(HasVerificationIdentity("", "", *idx, &err));
+}
+
+TEST(NekoVrHubTest, PortFromTheReceiverHubOnly) {
+  using lh::dfu::ParseNekoVrHubPort;
+  // Windows: the hub's instance id, the radio's location path.
+  EXPECT_EQ(ParseNekoVrHubPort("USB\\VID_1A86&PID_8091\\5&2A3B1C&0&3", "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(2)#USB(3)"), 3);
+  EXPECT_EQ(ParseNekoVrHubPort("usb\\vid_1a86&pid_809e\\5&1&0&2", "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(2)#USB(7)"), 7);
+  // Linux: the parent's idVendor:idProduct, the radio's sysfs dir (dots in the PCI part don't count).
+  EXPECT_EQ(ParseNekoVrHubPort("1a86:8091", "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.4"), 4);
+  EXPECT_EQ(ParseNekoVrHubPort("1a86:809e", "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.1/1-2.1.6"), 6);
+  // Any other parent: not a NekoVR radio.
+  EXPECT_EQ(ParseNekoVrHubPort("USB\\VID_05E3&PID_0610\\5&1&0&2", "PCIROOT(0)#USBROOT(0)#USB(2)#USB(3)"), 0);
+  EXPECT_EQ(ParseNekoVrHubPort("1d6b:0002", "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2"), 0);
+  EXPECT_EQ(ParseNekoVrHubPort("1a86:8091", "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2"), 0);
+  EXPECT_EQ(ParseNekoVrHubPort("1a86:8091", ""), 0);
 }
 
 }  // namespace

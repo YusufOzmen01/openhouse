@@ -39,7 +39,7 @@ def collect():
     entries = {}   # (ctx, id) -> {plural, refs}
     for base in SOURCES:
         for dirpath, dirs, files in os.walk(ROOT / base):
-            dirs[:] = [d for d in dirs if d not in SKIP]
+            dirs[:] = sorted(d for d in dirs if d not in SKIP)
             for f in sorted(files):
                 if not f.endswith(('.cpp', '.hpp', '.h')):
                     continue

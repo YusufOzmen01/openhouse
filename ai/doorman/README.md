@@ -94,6 +94,8 @@ SteamVR and our tools compare them):
 * `radio-fw.md`: radio firmware internals, the stock updater protocol, every update route
   (USB, air) with what was verified, and the hard-won lessons.
 * `host.md`: the openhouse side (transport, receivers, SteamVR pairing, telemetry, tools).
+* `nekovr.md`: NekoVR multi-radio receivers: hardware, the Doorman flash and installer tests, safety.
+  `nekovr-todo.md`: the fixes and features it calls for.
 
 ## Rules that keep devices recoverable
 

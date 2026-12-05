@@ -96,6 +96,7 @@ bool FlashWireless(const WirelessDevice& device, const RadioImage& image, const 
 // ---- Doorman Dongles ----
 struct DoormanDongleInfo {
   std::string serial, path;
+  std::string product;           // USB product string ("Doorman Valve Index Radio": the Index build), known without asking it
   uint16_t firmware = 0;
   bool softDeviceBuild = false;  // running the "_sd" build
   int board = 0;                 // 0 UF2 (Pro Micro style), 1 Holyiot 21017, 2 PCA10059, 3 Kuroshin (Nordic DFU),
@@ -136,12 +137,33 @@ std::vector<std::string> FindIndexRadios();               // stock radios' USB s
 std::string PickIndexRadio(const std::vector<std::string>& serials);   // the one to flash ("" none)
 // SteamVR's newest Index radio package (its signed init packet is the reference), "" none.
 std::string IndexRadioPackage(const std::string& steamvrRoot);
-// Flashes Doorman onto an Index radio (image "": SteamVR's stock radio firmware out of the package,
-// for a restore; either way signed at the version the bootloader holds). enterDfu puts it in Valve's bootloader (a stock radio: the
-// HID request; ours: cmd 0x10); serial: its USB serial, "" to take the bootloader that appears.
-bool FlashIndexRadio(const std::string& serial, const std::function<bool()>& enterDfu, const std::string& image,
-                     const std::string& package, const Progress& progress, std::string* error);
+// "CEE3A511F0-RYB": the chip part (uppercase), the same in the application and the bootloader.
+std::string Chip(const std::string& serial);
+// Flashes Doorman (image) onto an Index radio, or with restore SteamVR's stock radio firmware out of the package (image
+// unused); either way signed at the version the bootloader holds. A missing image fails before the radio is touched.
+// enterDfu puts it in Valve's bootloader (a stock radio: the HID request; ours: cmd 0x10), after everything is loaded; it
+// may set the bootloader's serial when it knows it (a NekoVR radio: the one on its hub port), and why when it fails
+// (shown instead of the generic error). serial: its USB serial, "" to take the bootloader that appears.
+using EnterDfu = std::function<bool(std::string& serial, std::string* why)>;
+bool FlashIndexRadio(const std::string& serial, const EnterDfu& enterDfu, bool restore,
+                     const std::string& image, const std::string& package, const Progress& progress, std::string* error);
 bool TriggerIndexRadioDfu(const std::string& serial);    // a stock radio into its bootloader
+
+// ---- NekoVR receivers: Valve radios (nRF52840, Valve's bootloader) behind one hub, port = radio number ----
+struct NekoVrRadio {
+  // Whose firmware it runs. Busy: an Index-build Doorman radio that didn't answer (SteamVR or the dongle manager holds
+  // it): it counts toward its receiver, but can't be flashed until it answers.
+  enum class State { NekoVr, Valve, Bootloader, Doorman, Busy } state = State::NekoVr;
+  std::string hub;          // the receiver's hub: radios group by it
+  int port = 0;             // its hub port: the radio's number
+  std::string serial;       // its USB serial: Valve's (28DE:2102 or 2104, flashed by it) or the Doorman dongle's
+  DoormanDongleInfo dongle; // Doorman: its firmware, and how it restarts into the bootloader
+};
+// By receiver, then radio. A hub that once had 3 radios stays a receiver with fewer (radios restarting, still enumerating).
+std::vector<NekoVrRadio> FindNekoVrRadios();
+// The same out of scans already made: FindIndexRadios(), the Valve bootloaders' serials, FindDoormanDongles().
+std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock, const std::vector<std::string>& bootloaders,
+                                          const std::vector<DoormanDongleInfo>& dongles);
 
 // A banked dongle writes `image` (the firmware for the bank it isn't running) and restarts into it.
 bool BankUpdate(const DoormanDongleInfo& d, std::vector<uint8_t> image, const std::function<void(float)>& progress,

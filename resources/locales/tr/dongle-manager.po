@@ -57,17 +57,9 @@ msgstr "Dongle yeniden başlıyor"
 msgid "Dongle in update mode"
 msgstr "Dongle güncelleme modunda"
 
-#: apps/doorman-dongle-manager/dongle.cpp:1246
-msgid "the dongle didn't start the update"
-msgstr "Dongle güncellemeyi başlatmadı"
-
 #: apps/doorman-dongle-manager/dongle.cpp:1250
 msgid "writing failed"
 msgstr "Yazılamadı"
-
-#: apps/doorman-dongle-manager/dongle.cpp:1253
-msgid "the new firmware didn't check out"
-msgstr "Yeni firmware doğrulanamadı"
 
 #: apps/doorman-dongle-manager/dongle.cpp:1254
 msgid "Done: the dongle restarts with the new firmware"
