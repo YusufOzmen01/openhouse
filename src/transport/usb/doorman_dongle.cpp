@@ -312,6 +312,7 @@ bool DoormanDongle::TakeOpened() {
   devs_ = std::exchange(openedDevs_, {});
   dev_ = devs_[0];
   writeDev_ = std::exchange(openedWriteDev_, nullptr);
+  controlOut_ = false; controlOutLogged_ = false;
   if (writeDev_) StartWriter();
   {
     std::lock_guard lock(mutex_);
@@ -342,6 +343,16 @@ bool DoormanDongle::TakeOpened() {
 
 bool g_doormanInlineIo = false;
 
+// A radio's interrupt OUT endpoint can stop taking reports while its control pipe and IN endpoints still work
+// (a NekoVR radio on 0x003E, hours in): every write timed out, so it was closed and reopened every 3.5 s and its
+// devices dropped. A report that fails goes again as a SET_REPORT on the control pipe, as do the later ones.
+bool DoormanDongle::Write(hid_device_* d, const std::array<uint8_t, 65>& buf) {
+  if (!controlOut_ && hid_write(d, buf.data(), buf.size()) >= 0) return true;
+  if (hid_send_output_report(d, buf.data(), buf.size()) < 0) return false;
+  controlOut_ = true;
+  return true;
+}
+
 void DoormanDongle::StartWriter() {
   writerStop_ = false;
   writeFailed_ = false;
@@ -355,7 +366,7 @@ void DoormanDongle::StartWriter() {
         buf = writes_.front();
         writes_.pop_front();
       }
-      if (hid_write(writeDev_, buf.data(), buf.size()) < 0) { writeFailed_ = true; return; }
+      if (!Write(writeDev_, buf)) { writeFailed_ = true; return; }
     }
   });
 }
@@ -433,7 +444,7 @@ void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
       writes_.push_back(buf);
     }
     writeCv_.notify_one();
-  } else if (hid_write(dev_, buf.data(), buf.size()) < 0) {
+  } else if (!Write(dev_, buf)) {
     Drop();
   }
 }
@@ -463,7 +474,16 @@ void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) 
 
 void DoormanDongle::Pump(double now) {
   if (!dev_ && !TakeOpened()) return;   // the transport opens it again when it's listed again
-  if (writeFailed_) { Drop(); return; }   // unplugged: the writer saw it first
+  if (writeFailed_) {   // unplugged: the writer saw it first
+    log_(LogLevel::Info, "Doorman Dongle " + serial_ + ": a write failed on both the interrupt and the control pipe");
+    Drop();
+    return;
+  }
+  if (controlOut_ && !controlOutLogged_) {
+    controlOutLogged_ = true;
+    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": its interrupt OUT endpoint stopped taking reports; commands go "
+                         "over the control pipe now (replugging it brings the endpoint back)");
+  }
   for (int i = 0; i < slotCount_; ++i) RunRadioUpdate(i, now);
   if (watchChannels_ && firmware_ >= 0x002F && now >= nextChannels_) {
     nextChannels_ = now + 2.0;   // the dongle's own round

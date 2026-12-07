@@ -75,6 +75,15 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
   report does), a feature GET_REPORT on interface 0 returns the last reply. Kept on purpose: a dongle
   whose interrupt endpoints don't get through (seen behind one USB hub: control worked, interrupt
   transfers were never scheduled) can still be read and sent to DFU.
+  On Windows the feature reports fail ("read error"): the report descriptor has no Feature item, so the
+  HID class refuses them. An output SET_REPORT on the control pipe (`hid_send_output_report`,
+  HidD_SetOutputReport) does reach `handle()` there; the reply comes on interrupt IN.
+* Interrupt OUT stuck (xpc, 2026-12-06, NekoVR radio on 0x003E, ~3 h up): IN, control and the CPU fine,
+  usb_rx only counting control commands. TinyUSB's state matched a healthy radio's (EP1 OUT busy/started,
+  no data_received, DMA free, queue empty), so no event was lost: the USBD never reported the host's
+  next OUT packet. Device or host side is not settled (needs a bus analyzer or a device-side
+  re-enable test). The driver now resends a failed write and all later ones over the control pipe
+  (`DoormanDongle::Write`) and logs it once; replugging brings the endpoint back.
 * 0x7E: USB controller state (usb_rx/tx, EPSTATUS, EPDATASTATUS, EPIN/OUTEN, USBADDR, SIZE.EPOUT1-4,
   mounted, safe mode, FICR part/variant, HFCLKSTAT).
 * Hang detector: SysTick (highest priority) checks a heartbeat stamped by the main loop and

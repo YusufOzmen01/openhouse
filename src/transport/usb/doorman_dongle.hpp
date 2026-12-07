@@ -320,6 +320,9 @@ class DoormanDongle {
   std::deque<std::array<uint8_t, 65>> writes_;
   bool writerStop_ = false;
   std::atomic<bool> writeFailed_{false};
+  std::atomic<bool> controlOut_{false};   // interrupt OUT failed on this handle: writes go over the control pipe
+  bool controlOutLogged_ = false;
+  bool Write(hid_device_* d, const std::array<uint8_t, 65>& buf);
   void StartWriter();
   void StopWriter();
   // Opening runs on a thread of its own too: hid_open_path takes as long as the system does (half a

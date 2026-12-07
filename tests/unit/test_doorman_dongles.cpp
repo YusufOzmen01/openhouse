@@ -39,6 +39,8 @@ struct Handle {
   std::deque<std::vector<uint8_t>> input;
   std::vector<std::vector<uint8_t>> written;
   bool gone = false, closed = false;
+  bool outStuck = false;   // its interrupt OUT takes nothing (writes time out); the control pipe still works
+  size_t controlWrites = 0;
 };
 // Every fake call holds this: a dongle's open and writes can run on threads of their own.
 std::recursive_mutex m;
@@ -187,7 +189,16 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
 int HID_API_CALL hid_write(hid_device* d, const unsigned char* data, size_t n) {
   std::lock_guard lock(fake::m);
   auto* h = reinterpret_cast<fake::Handle*>(d);
+  if (h->gone || h->outStuck) return -1;
+  h->written.emplace_back(data, data + n);
+  if (fake::onWrite) fake::onWrite(*h, h->written.back());
+  return int(n);
+}
+int HID_API_CALL hid_send_output_report(hid_device* d, const unsigned char* data, size_t n) {
+  std::lock_guard lock(fake::m);
+  auto* h = reinterpret_cast<fake::Handle*>(d);
   if (h->gone) return -1;
+  h->controlWrites++;
   h->written.emplace_back(data, data + n);
   if (fake::onWrite) fake::onWrite(*h, h->written.back());
   return int(n);
@@ -997,6 +1008,27 @@ TEST_F(Doorman, ChannelPolicyAppliesLiveAndSingleDonglePollsChannels) {
   transport->SetDoormanChannelPolicy(policy);
   Step();
   EXPECT_EQ(LastHome("A0"), 0xFC00);
+}
+
+// A radio whose interrupt OUT stopped taking reports (control and IN still working) stays open with its devices:
+// its commands go over the control pipe. Closed, it was reopened every 3.5 s and its devices dropped.
+TEST_F(Doorman, StuckInterruptOutFallsBackToTheControlPipe) {
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 0, kA1, 0b1);
+  ASSERT_EQ(sink.attached, (std::vector<std::string>{Serial(kA1)}));
+  fake::Open("A0")->outStuck = true;
+  const size_t before = fake::Open("A0")->written.size();
+  for (int i = 0; i < 5; ++i) Step();
+  EXPECT_GT(fake::Open("A0")->controlWrites, 0u);
+  EXPECT_GT(fake::Open("A0")->written.size(), before);
+  EXPECT_TRUE(sink.detached.empty());
+  EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA closed"), 0u);
+  EXPECT_EQ(sink.CountContaining("interrupt OUT endpoint stopped taking reports"), 1u);
+
+  fake::Unplug("A");   // both pipes fail: closed as before
+  Step();
+  EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA closed"), 1u);
 }
 
 TEST_F(Doorman, UnplugOneOfTwoKeepsTheOtherAndReplugReopensIt) {
