@@ -160,7 +160,9 @@ int HID_API_CALL hid_send_feature_report(hid_device* d, const unsigned char* dat
     --fake::featureHanging;
   }
   if (h->gone) return -1;
+  h->controlWrites++;
   h->written.emplace_back(data, data + n);
+  if (fake::onWrite) fake::onWrite(*h, h->written.back());
   return int(n);
 }
 int HID_API_CALL hid_get_feature_report(hid_device*, unsigned char*, size_t) { return -1; }
@@ -175,12 +177,13 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
   auto r = h->input.front();
   h->input.pop_front();
   // A queued live reply (0x29) answers the last request for its first page: it carries that request's seq.
-  // (A fake firmware's reply already carries its request's.)
+  // (A fake firmware's reply already carries its request's.) Requests go out on the newest handle: the writer's, if any.
+  const auto& sent = fake::Open(h->path)->written;
   const auto asked = [&](uint8_t seq) {
-    return std::any_of(h->written.begin(), h->written.end(), [&](const auto& w) { return w.size() > 3 && w[1] == 0x29 && w[2] == seq; });
+    return std::any_of(sent.begin(), sent.end(), [&](const auto& w) { return w.size() > 3 && w[1] == 0x29 && w[2] == seq; });
   };
   if (r.size() > 1 && r[0] == 0x29 && !(fake::onWrite && asked(r[1])))
-    for (auto w = h->written.rbegin(); w != h->written.rend(); ++w)
+    for (auto w = sent.rbegin(); w != sent.rend(); ++w)
       if (w->size() > 3 && (*w)[1] == 0x29 && (*w)[3] == 0) { r[1] = (*w)[2]; break; }
   const size_t count = std::min(n, r.size());
   std::memcpy(data, r.data(), count);
@@ -1011,7 +1014,8 @@ TEST_F(Doorman, ChannelPolicyAppliesLiveAndSingleDonglePollsChannels) {
 }
 
 // A radio whose interrupt OUT stopped taking reports (control and IN still working) stays open with its devices:
-// its commands go over the control pipe. Closed, it was reopened every 3.5 s and its devices dropped.
+// its commands go over the control pipe (a feature SET_REPORT here, an output one on Windows: both fakes count it).
+// Closed, it was reopened every 3.5 s and its devices dropped.
 TEST_F(Doorman, StuckInterruptOutFallsBackToTheControlPipe) {
   Plug("A", L"TESTA");
   Step();
@@ -1554,6 +1558,33 @@ TEST_F(Doorman, ADongleOpensWhenNoThreadCanBeStartedForItsOpen) {
   lh::usb::g_doormanNoOpenThread = false;
   std::lock_guard lock(fake::m);
   for (const auto& h : fake::handles) EXPECT_TRUE(h->closed) << h->path;
+}
+
+// The stuck interrupt OUT as in the driver: the writer thread makes the switch, the reader's pass logs it once.
+// When the control pipe fails too, the writer's failure closes the dongle with its own line (a full unplug is
+// seen first by the reads, so only the writer's handle fails here).
+TEST_F(Doorman, StuckInterruptOutFallsBackToTheControlPipeOnTheWriterThread) {
+  lh::usb::g_doormanInlineIo = false;
+  Plug("A", L"TESTA");
+  ASSERT_TRUE(WaitFor([&] { Step(); return sink.Count("Doorman Dongle OHDG-TESTA opened") == 1; }));
+  fake::Handle* writer = fake::Open("A0");   // opened last; the reader's A0 is the first
+  fake::Handle* reader = nullptr;
+  { std::lock_guard lock(fake::m); for (auto& h : fake::handles) if (h->path == "A0" && !reader) reader = h.get(); }
+  ASSERT_TRUE(WaitFor([] { return Sent("A0", 0x29) > 0; }));
+  { std::lock_guard lock(fake::m); reader->input.push_back(Live(0b1)); }
+  Step();
+  { std::lock_guard lock(fake::m); reader->input.push_back(Ident(0, kA1)); }
+  ASSERT_TRUE(WaitFor([&] { Step(); return sink.attached == std::vector<std::string>{Serial(kA1)}; }));
+  { std::lock_guard lock(fake::m); writer->outStuck = true; }
+  EXPECT_TRUE(WaitFor([&] { Step(); std::lock_guard lock(fake::m); return writer->controlWrites > 2; }));
+  Step();
+  EXPECT_EQ(sink.CountContaining("interrupt OUT endpoint stopped taking reports"), 1u);
+  EXPECT_TRUE(sink.detached.empty());
+  EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA closed"), 0u);
+
+  { std::lock_guard lock(fake::m); writer->gone = true; }
+  EXPECT_TRUE(WaitFor([&] { Step(); return sink.Count("Doorman Dongle OHDG-TESTA closed") == 1; }));
+  EXPECT_EQ(sink.CountContaining("a write failed on both the interrupt and the control pipe"), 1u);
 }
 
 // A Watchman dongle that stopped answering (#149's case: two processes' device-info requests at

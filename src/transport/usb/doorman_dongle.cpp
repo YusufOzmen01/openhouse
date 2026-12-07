@@ -346,9 +346,17 @@ bool g_doormanInlineIo = false;
 // A radio's interrupt OUT endpoint can stop taking reports while its control pipe and IN endpoints still work
 // (a NekoVR radio on 0x003E, hours in): every write timed out, so it was closed and reopened every 3.5 s and its
 // devices dropped. A report that fails goes again as a SET_REPORT on the control pipe, as do the later ones.
+// Windows: an output SET_REPORT (a feature one fails there: no Feature item). Elsewhere a feature SET_REPORT:
+// Linux's output report tries interrupt OUT first and macOS's is the same call as hid_write.
+// shortcut: on Windows the timed-out hid_write stays queued (hidapi doesn't cancel it), so a recovered endpoint
+// still delivers it and the dongle may run that command twice; reopen the write handle on the switch if that matters.
 bool DoormanDongle::Write(hid_device_* d, const std::array<uint8_t, 65>& buf) {
   if (!controlOut_ && hid_write(d, buf.data(), buf.size()) >= 0) return true;
+#ifdef _WIN32
   if (hid_send_output_report(d, buf.data(), buf.size()) < 0) return false;
+#else
+  if (hid_send_feature_report(d, buf.data(), buf.size()) < 0) return false;
+#endif
   controlOut_ = true;
   return true;
 }

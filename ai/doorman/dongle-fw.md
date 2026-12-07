@@ -83,7 +83,13 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
   no data_received, DMA free, queue empty), so no event was lost: the USBD never reported the host's
   next OUT packet. Device or host side is not settled (needs a bus analyzer or a device-side
   re-enable test). The driver now resends a failed write and all later ones over the control pipe
-  (`DoormanDongle::Write`) and logs it once; replugging brings the endpoint back.
+  (`DoormanDongle::Write`) and logs it once; replugging brings the endpoint back. On Windows that is an
+  output SET_REPORT (`hid_send_output_report`; feature reports fail there, above); on Linux and macOS a
+  feature SET_REPORT (`hid_send_feature_report`), since there `hid_send_output_report` goes to interrupt OUT
+  (Linux's HIDIOCSOUTPUT falls back to SET_REPORT only with no OUT endpoint; macOS sets the same report as
+  `hid_write`). The firmware's `tud_hid_set_report_cb` ignores the report type. On Windows the timed-out
+  `hid_write` stays queued (hidapi 0.15 doesn't cancel it), so if the endpoint recovers the dongle may run
+  that one command twice.
 * 0x7E: USB controller state (usb_rx/tx, EPSTATUS, EPDATASTATUS, EPIN/OUTEN, USBADDR, SIZE.EPOUT1-4,
   mounted, safe mode, FICR part/variant, HFCLKSTAT).
 * Hang detector: SysTick (highest priority) checks a heartbeat stamped by the main loop and
