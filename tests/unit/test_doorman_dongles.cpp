@@ -41,6 +41,7 @@ struct Handle {
   bool gone = false, closed = false;
   bool outStuck = false;   // its interrupt OUT takes nothing (writes time out); the control pipe still works
   size_t controlWrites = 0;
+  std::vector<uint8_t> firstRejected, firstControl;   // the first report interrupt OUT refused, the control pipe took
 };
 // Every fake call holds this: a dongle's open and writes can run on threads of their own.
 std::recursive_mutex m;
@@ -160,7 +161,7 @@ int HID_API_CALL hid_send_feature_report(hid_device* d, const unsigned char* dat
     --fake::featureHanging;
   }
   if (h->gone) return -1;
-  h->controlWrites++;
+  if (!h->controlWrites++) h->firstControl.assign(data, data + n);
   h->written.emplace_back(data, data + n);
   if (fake::onWrite) fake::onWrite(*h, h->written.back());
   return int(n);
@@ -192,6 +193,7 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
 int HID_API_CALL hid_write(hid_device* d, const unsigned char* data, size_t n) {
   std::lock_guard lock(fake::m);
   auto* h = reinterpret_cast<fake::Handle*>(d);
+  if (h->outStuck && !h->gone && h->firstRejected.empty()) h->firstRejected.assign(data, data + n);
   if (h->gone || h->outStuck) return -1;
   h->written.emplace_back(data, data + n);
   if (fake::onWrite) fake::onWrite(*h, h->written.back());
@@ -201,7 +203,7 @@ int HID_API_CALL hid_send_output_report(hid_device* d, const unsigned char* data
   std::lock_guard lock(fake::m);
   auto* h = reinterpret_cast<fake::Handle*>(d);
   if (h->gone) return -1;
-  h->controlWrites++;
+  if (!h->controlWrites++) h->firstControl.assign(data, data + n);
   h->written.emplace_back(data, data + n);
   if (fake::onWrite) fake::onWrite(*h, h->written.back());
   return int(n);
@@ -1025,6 +1027,8 @@ TEST_F(Doorman, StuckInterruptOutFallsBackToTheControlPipe) {
   const size_t before = fake::Open("A0")->written.size();
   for (int i = 0; i < 5; ++i) Step();
   EXPECT_GT(fake::Open("A0")->controlWrites, 0u);
+  EXPECT_FALSE(fake::Open("A0")->firstRejected.empty());
+  EXPECT_EQ(fake::Open("A0")->firstControl, fake::Open("A0")->firstRejected);   // the refused command went again
   EXPECT_GT(fake::Open("A0")->written.size(), before);
   EXPECT_TRUE(sink.detached.empty());
   EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA closed"), 0u);

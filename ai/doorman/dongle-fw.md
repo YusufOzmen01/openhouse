@@ -92,7 +92,11 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
   5 s (usbhid `usb_interrupt_msg`, USB_CTRL_SET_TIMEOUT; hidapi's own timeout is 1 s on Windows), so the
   switch comes ~5 s after it and commands queue meanwhile. On Windows the timed-out `hid_write` stays queued
   until hid_close (hidapi 0.15 doesn't cancel it; its buffer, `outBuf_`, keeps that command), so if the
-  endpoint recovers the dongle may run that one command twice.
+  endpoint recovers the dongle may run that one command twice. `hid_send_output_report` has no timeout there
+  (a synchronous `HidD_SetOutputReport`), so if the control pipe stalls too the writer thread, and StopWriter/Drop
+  with it (shutdown too), waits until Windows or the device ends the transfer; unplugging ends it. Microsoft
+  documents HidD_SetXxx for setting state, not continuous output ("some devices ... will become
+  unresponsive"); the fallback sends every command that way on purpose, only once interrupt OUT has failed.
 * 0x7E: USB controller state (usb_rx/tx, EPSTATUS, EPDATASTATUS, EPIN/OUTEN, USBADDR, SIZE.EPOUT1-4,
   mounted, safe mode, FICR part/variant, HFCLKSTAT).
 * Hang detector: SysTick (highest priority) checks a heartbeat stamped by the main loop and
