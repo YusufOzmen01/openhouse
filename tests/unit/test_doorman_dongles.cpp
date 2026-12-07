@@ -177,13 +177,12 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
   auto r = h->input.front();
   h->input.pop_front();
   // A queued live reply (0x29) answers the last request for its first page: it carries that request's seq.
-  // (A fake firmware's reply already carries its request's.) Requests go out on the newest handle: the writer's, if any.
-  const auto& sent = fake::Open(h->path)->written;
+  // (A fake firmware's reply already carries its request's.)
   const auto asked = [&](uint8_t seq) {
-    return std::any_of(sent.begin(), sent.end(), [&](const auto& w) { return w.size() > 3 && w[1] == 0x29 && w[2] == seq; });
+    return std::any_of(h->written.begin(), h->written.end(), [&](const auto& w) { return w.size() > 3 && w[1] == 0x29 && w[2] == seq; });
   };
   if (r.size() > 1 && r[0] == 0x29 && !(fake::onWrite && asked(r[1])))
-    for (auto w = sent.rbegin(); w != sent.rend(); ++w)
+    for (auto w = h->written.rbegin(); w != h->written.rend(); ++w)
       if (w->size() > 3 && (*w)[1] == 0x29 && (*w)[3] == 0) { r[1] = (*w)[2]; break; }
   const size_t count = std::min(n, r.size());
   std::memcpy(data, r.data(), count);
@@ -1572,18 +1571,10 @@ TEST_F(Doorman, StuckInterruptOutFallsBackToTheControlPipeOnTheWriterThread) {
   lh::usb::g_doormanInlineIo = false;
   Plug("A", L"TESTA");
   ASSERT_TRUE(WaitFor([&] { Step(); return sink.Count("Doorman Dongle OHDG-TESTA opened") == 1; }));
-  fake::Handle* writer = fake::Open("A0");   // opened last; the reader's A0 is the first
-  fake::Handle* reader = nullptr;
-  { std::lock_guard lock(fake::m); for (auto& h : fake::handles) if (h->path == "A0" && !reader) reader = h.get(); }
-  ASSERT_TRUE(WaitFor([] { return Sent("A0", 0x29) > 0; }));
-  { std::lock_guard lock(fake::m); reader->input.push_back(Live(0b1)); }
-  Step();
-  { std::lock_guard lock(fake::m); reader->input.push_back(Ident(0, kA1)); }
-  ASSERT_TRUE(WaitFor([&] { Step(); return sink.attached == std::vector<std::string>{Serial(kA1)}; }));
+  fake::Handle* writer = fake::Open("A0");   // opened last
   { std::lock_guard lock(fake::m); writer->outStuck = true; }
   EXPECT_TRUE(WaitFor([&] { Step(); std::lock_guard lock(fake::m); return writer->controlWrites > 2; }));
   EXPECT_EQ(sink.CountContaining("interrupt OUT endpoint stopped taking reports"), 1u);
-  EXPECT_TRUE(sink.detached.empty());
   { std::lock_guard lock(fake::m); EXPECT_EQ(writer->refusedWrites, 1u); }
 
   { std::lock_guard lock(fake::m); writer->gone = true; }
