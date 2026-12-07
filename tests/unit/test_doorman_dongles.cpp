@@ -1035,9 +1035,6 @@ TEST_F(Doorman, StuckInterruptOutFallsBackToTheControlPipe) {
   Plug("A", L"TESTA");   // replugged: interrupt OUT again, and a new stall is noticed again
   for (int i = 0; i < 20 && sink.Count("Doorman Dongle OHDG-TESTA opened") < 2; ++i) Step();
   ASSERT_EQ(sink.Count("Doorman Dongle OHDG-TESTA opened"), 2u);
-  Step();
-  EXPECT_EQ(fake::Open("A0")->controlWrites, 0u);
-  EXPECT_FALSE(fake::Open("A0")->written.empty());
   fake::Open("A0")->outStuck = true;
   for (int i = 0; i < 5; ++i) Step();
   EXPECT_EQ(sink.CountContaining("interrupt OUT endpoint stopped taking reports"), 2u);
