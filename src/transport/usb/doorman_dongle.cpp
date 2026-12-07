@@ -312,7 +312,7 @@ bool DoormanDongle::TakeOpened() {
   devs_ = std::exchange(openedDevs_, {});
   dev_ = devs_[0];
   writeDev_ = std::exchange(openedWriteDev_, nullptr);
-  controlOut_ = false; controlOutLogged_ = false;
+  controlOut_ = false;
   if (writeDev_) StartWriter();
   {
     std::lock_guard lock(mutex_);
@@ -361,7 +361,11 @@ bool DoormanDongle::Write(hid_device_* d, const std::array<uint8_t, 65>& buf) {
 #else
   if (hid_send_feature_report(d, buf.data(), buf.size()) < 0) return false;
 #endif
-  controlOut_ = true;
+  if (!controlOut_) {
+    controlOut_ = true;
+    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": its interrupt OUT endpoint stopped taking reports; commands go "
+                         "over the control pipe now (replugging it brings the endpoint back)");
+  }
   return true;
 }
 
@@ -491,11 +495,6 @@ void DoormanDongle::Pump(double now) {
     log_(LogLevel::Info, "Doorman Dongle " + serial_ + ": a write failed on both the interrupt and the control pipe");
     Drop();
     return;
-  }
-  if (controlOut_ && !controlOutLogged_) {
-    controlOutLogged_ = true;
-    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": its interrupt OUT endpoint stopped taking reports; commands go "
-                         "over the control pipe now (replugging it brings the endpoint back)");
   }
   for (int i = 0; i < slotCount_; ++i) RunRadioUpdate(i, now);
   if (watchChannels_ && firmware_ >= 0x002F && now >= nextChannels_) {

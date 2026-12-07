@@ -320,8 +320,7 @@ class DoormanDongle {
   std::deque<std::array<uint8_t, 65>> writes_;
   bool writerStop_ = false;
   std::atomic<bool> writeFailed_{false};
-  std::atomic<bool> controlOut_{false};   // interrupt OUT failed on this handle: writes go over the control pipe
-  bool controlOutLogged_ = false;
+  bool controlOut_ = false;   // interrupt OUT failed on this handle: writes go over the control pipe (writing thread only)
   std::array<uint8_t, 65> outBuf_{};   // hid_write's buffer; one handle writes at a time (writer thread or inline)
   bool Write(hid_device_* d, const std::array<uint8_t, 65>& buf);
   void StartWriter();
