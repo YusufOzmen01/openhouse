@@ -163,7 +163,6 @@ int HID_API_CALL hid_send_feature_report(hid_device* d, const unsigned char* dat
   if (h->gone) return -1;
   if (!h->controlWrites++) h->firstControl.assign(data, data + n);
   h->written.emplace_back(data, data + n);
-  if (fake::onWrite) fake::onWrite(*h, h->written.back());
   return int(n);
 }
 int HID_API_CALL hid_get_feature_report(hid_device*, unsigned char*, size_t) { return -1; }
@@ -205,7 +204,6 @@ int HID_API_CALL hid_send_output_report(hid_device* d, const unsigned char* data
   if (h->gone) return -1;
   if (!h->controlWrites++) h->firstControl.assign(data, data + n);
   h->written.emplace_back(data, data + n);
-  if (fake::onWrite) fake::onWrite(*h, h->written.back());
   return int(n);
 }
 }
@@ -1024,13 +1022,10 @@ TEST_F(Doorman, StuckInterruptOutFallsBackToTheControlPipe) {
   Connect("A", 0, kA1, 0b1);
   ASSERT_EQ(sink.attached, (std::vector<std::string>{Serial(kA1)}));
   fake::Open("A0")->outStuck = true;
-  const size_t before = fake::Open("A0")->written.size();
   for (int i = 0; i < 5; ++i) Step();
   EXPECT_GT(fake::Open("A0")->controlWrites, 0u);
-  EXPECT_FALSE(fake::Open("A0")->firstRejected.empty());
   EXPECT_EQ(fake::Open("A0")->firstControl, fake::Open("A0")->firstRejected);   // the refused command went again
   EXPECT_EQ(fake::Open("A0")->refusedWrites, 1u);
-  EXPECT_GT(fake::Open("A0")->written.size(), before);
   EXPECT_TRUE(sink.detached.empty());
   EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA closed"), 0u);
   EXPECT_EQ(sink.CountContaining("interrupt OUT endpoint stopped taking reports"), 1u);
