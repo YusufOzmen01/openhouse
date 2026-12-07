@@ -348,10 +348,14 @@ bool g_doormanInlineIo = false;
 // devices dropped. A report that fails goes again as a SET_REPORT on the control pipe, as do the later ones.
 // Windows: an output SET_REPORT (a feature one fails there: no Feature item). Elsewhere a feature SET_REPORT:
 // Linux's output report tries interrupt OUT first and macOS's is the same call as hid_write.
-// shortcut: on Windows the timed-out hid_write stays queued (hidapi doesn't cancel it), so a recovered endpoint
-// still delivers it and the dongle may run that command twice; reopen the write handle on the switch if that matters.
+// shortcut: on Windows the timed-out hid_write stays queued until hid_close (hidapi doesn't cancel it), so a
+// recovered endpoint still delivers it and the dongle may run that one command twice; reopen the write handle on
+// the switch if that matters.
 bool DoormanDongle::Write(hid_device_* d, const std::array<uint8_t, 65>& buf) {
-  if (!controlOut_ && hid_write(d, buf.data(), buf.size()) >= 0) return true;
+  if (!controlOut_) {
+    outBuf_ = buf;   // the queued write reads it at transfer time: it must stay that command until hid_close
+    if (hid_write(d, outBuf_.data(), outBuf_.size()) >= 0) return true;
+  }
 #ifdef _WIN32
   if (hid_send_output_report(d, buf.data(), buf.size()) < 0) return false;
 #else
@@ -453,6 +457,7 @@ void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
     }
     writeCv_.notify_one();
   } else if (!Write(dev_, buf)) {
+    log_(LogLevel::Info, "Doorman Dongle " + serial_ + ": a write failed on both the interrupt and the control pipe");
     Drop();
   }
 }
