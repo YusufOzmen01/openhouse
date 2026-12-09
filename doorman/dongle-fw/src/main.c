@@ -235,13 +235,13 @@ static void reply_pop(void) {
     reply_count--;
 }
 
-static void reply_queue(const uint8_t *data, int scan, uint8_t first) {
+static void reply_queue(int scan, uint8_t first) {
     if (reply_count == REPLY_CAPACITY) {
         reply_pop();                                /* keep the newest replies on overflow */
         reply_overflows++;
     }
     struct hid_reply *entry = &replies[reply_index(reply_count++)];
-    memcpy(entry->data, data, sizeof entry->data);
+    memcpy(entry->data, reply, sizeof entry->data);
     entry->scan_pending = scan != 0;
     entry->scan_first = first;
     replies_queued++;
@@ -464,7 +464,7 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t id, hid_report_type_t t, const u
     uint8_t action = 0;
     if (!handle(buf, n, reply, &action)) return;
     const int scan = buf[0] == CMD_RADIO_RSSI_SCAN && reply[2] == ST_OK;
-    reply_queue(reply, scan, scan ? buf[2] : 0);
+    reply_queue(scan, scan ? buf[2] : 0);
     if (action) { pending_action = action; pending_arg = reply[3]; }
 }
 
@@ -568,16 +568,18 @@ int main(void) {
         remote_run();
         if (remote_reset_ms && (int32_t)(ms_ticks - remote_reset_ms) >= 0) NVIC_SystemReset();   /* the stub boots the new bank */
         /* A new assert: send CMD_STATS unasked (seq 0, which no host uses), at most once a second. Interrupt IN
-           still works when OUT is stuck, so the driver logs it. Never evicts a real reply. */
+           still works when OUT is stuck, so the driver logs it. Sent straight to an idle IN, never through replies[],
+           so it can't evict a real reply or hold up remote_run(); an unsent one is retried on a later pass. */
         static uint16_t asserts_told;
         static uint32_t told_ms;
-        if ((uint16_t)tu_asserts != asserts_told && tud_mounted() && reply_count < REPLY_CAPACITY && ms_ticks - told_ms >= 1000) {
+        if ((uint16_t)tu_asserts != asserts_told && tud_mounted() && !reply_count && tud_hid_n_ready(0) &&
+            ms_ticks - told_ms >= 1000) {
             const uint8_t q[2] = { CMD_STATS, 0 };
             uint8_t out[REPLY_SIZE], action = 0;
-            asserts_told = (uint16_t)tu_asserts; told_ms = ms_ticks;
+            const uint16_t asserts = (uint16_t)tu_asserts;
             handle(q, 2, out, &action);
             usb_rx--;                                   /* (not a host command) */
-            reply_queue(out, 0, 0);
+            if (tud_hid_n_report(0, 0, out, REPLY_SIZE)) { usb_tx++; asserts_told = asserts; told_ms = ms_ticks; }
         }
         if (pending_action && !reply_count) { uint8_t a = pending_action; pending_action = 0; do_action(a, pending_arg); }
         /* Repeater: relaying = solid (green); attached, nothing to relay = slow pulse (orange), or 1 s on and
