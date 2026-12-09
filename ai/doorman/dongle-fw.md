@@ -97,6 +97,21 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
 * Updating tinyusb: drop the change once the new version has #4164 (merged after 0.21.0); otherwise carry it
   over, or the wedge comes back with nothing in the diff to explain it.
 
+## TinyUSB's asserts are counted (0x0051)
+
+* `src/tusb_config.h` defines `TU_ASSERT` (TinyUSB's `tusb_verify.h` only defines it when it isn't), so a failed
+  assert counts and keeps its `__LINE__` instead of returning silently. It's app-side: no change to TinyUSB itself.
+  CMD_STATS (0x02) bytes 24-27 carry the count and the last line, and the dongle sends that reply unasked when the
+  count rises; the driver logs `usb: asserts N (last line L), ...`.
+* Line numbers are unique across the TinyUSB files built, so the line names the site. The ones that matter:
+  | line | file | meaning |
+  |---|---|---|
+  | 346 | `device/usbd.c` | `queue_event`: event queue full (16), an event dropped (tinyusb's task starved: see the gap in bytes 36-37) |
+  | 1322 | `device/usbd.c` | `usbd_edpt_xfer` on a busy endpoint |
+  | 402 | `class/hid/hid_device.c` | HID OUT not re-armed after a report |
+  | 439 | `portable/nordic/nrf5x/dcd_nrf5x.c` | a DMA started on an endpoint already started |
+* Updating TinyUSB: these lines move. Update this table with it (`grep -n TU_ASSERT` over the files in the Makefile).
+
 ## Kuroshin dongle (nRF52840, Nordic SDK open USB bootloader)
 
 * Runs the PCA10059 image. Pads: shorting pad 1 and pad 5 (RESET P0.18 and GND, the 5-pad row on the

@@ -276,7 +276,7 @@ and `doorman_link.py`. Older two-interface firmware isn't supported.
 | cmd | meaning |
 |---|---|
 | 0x01 | info: magic, fw version, variant (sd/nosd), WDT, app base, RESETREAS, uptime, device id, crash record, quick crashes, SoftDevice present |
-| 0x02 | USB counters: data bytes 12-15 reply enqueues including replacements, 16-19 max pending reply depth, 20-23 oldest replies dropped on queue overflow (little-endian u32, since boot). Counters are sampled before this reply is enqueued |
+| 0x02 | USB counters: data bytes 12-15 reply enqueues including replacements, 16-19 max pending reply depth, 20-23 oldest replies dropped on queue overflow (little-endian u32, since boot). Counters are sampled before this reply is enqueued. From 0x0051 (u16 unless said, since boot): 24-25 TinyUSB asserts failed, 26-27 the last one's line (`dongle-fw.md`), 28-29 bus resets, 30-31 suspends, 32-35 deferred DMA starts (u32), 36-37 longest wait between `tud_task()` calls in ms (saturating). Sent unasked (seq 0) when the assert count rises, at most once a second |
 | 0x03 | echo |
 | 0x10 / 0x11 | enter the UF2 / serial DFU bootloader |
 | 0x12 | reset |
