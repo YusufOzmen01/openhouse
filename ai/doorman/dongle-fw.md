@@ -100,9 +100,8 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
 ## TinyUSB's asserts are counted (0x0051)
 
 * `src/tusb_config.h` defines `TU_ASSERT` (TinyUSB's `tusb_verify.h` only defines it when it isn't), so a failed
-  assert counts and keeps its `__LINE__` instead of returning silently. It's app-side: no change to TinyUSB itself.
-  CMD_STATS (0x02) bytes 24-27 carry the count and the last line, and the dongle sends that reply unasked when the
-  count rises; the driver logs `usb: asserts N (last line L), ...`.
+  assert counts and keeps its `__LINE__` instead of returning silently (read with CMD_STATS, `protocol.md`). It's
+  app-side: no change to TinyUSB itself. The driver logs `usb: asserts N (last line L), ...`.
 * Line numbers are unique across the TinyUSB files built, so the line names the site. The ones that matter:
   | line | file | meaning |
   |---|---|---|

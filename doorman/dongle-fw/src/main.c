@@ -572,7 +572,7 @@ int main(void) {
            so it can't evict a real reply or hold up remote_run(); an unsent one is retried on a later pass. */
         static uint16_t asserts_told;
         static uint32_t told_ms;
-        if ((uint16_t)tu_asserts != asserts_told && tud_mounted() && !reply_count && tud_hid_n_ready(0) &&
+        if ((uint16_t)tu_asserts != asserts_told && !reply_count && tud_hid_n_ready(0) &&
             ms_ticks - told_ms >= 1000) {
             const uint8_t q[2] = { CMD_STATS, 0 };
             uint8_t out[REPLY_SIZE], action = 0;
