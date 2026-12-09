@@ -326,7 +326,6 @@ class DoormanDongle {
   std::deque<std::array<uint8_t, 65>> writes_;
   bool writerStop_ = false;
   std::atomic<bool> writeFailed_{false};
-  std::string writeError_;   // hidapi's text for the failed write
   void StartWriter();
   void StopWriter();
   // Opening runs on a thread of its own too: hid_open_path takes as long as the system does (half a

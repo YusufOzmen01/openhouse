@@ -357,11 +357,7 @@ void DoormanDongle::StartWriter() {
         buf = writes_.front();
         writes_.pop_front();
       }
-      if (hid_write(writeDev_, buf.data(), buf.size()) < 0) {
-        writeError_ = Narrow(hid_error(writeDev_));   // before writeFailed_, which publishes it
-        writeFailed_ = true;
-        return;
-      }
+      if (hid_write(writeDev_, buf.data(), buf.size()) < 0) { writeFailed_ = true; return; }
     }
   });
 }
@@ -471,7 +467,7 @@ void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) 
 void DoormanDongle::Pump(double now) {
   if (!dev_ && !TakeOpened()) return;   // the transport opens it again when it's listed again
   if (writeFailed_) {   // unplugged, or OUT stuck: the writer saw it first
-    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": a write failed (" + writeError_ + ")");
+    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": a write failed (" + Narrow(hid_error(writeDev_)) + ")");
     Drop();
     return;
   }
