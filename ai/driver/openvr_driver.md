@@ -203,6 +203,21 @@ Environment: `LH_REPLAY=capture.lhraw` (driver replays instead of USB), `LH_LOG_
 diagnostic session from inside the host, see `capture.md`). Disabled devices (lhviz checkbox,
 `~/.config/lh/settings.json`) are not registered.
 
+## Stock-driven headsets over HTC's wireless adapter
+
+A Vive Pro Eye is two USB devices: its tracking interfaces (`28de:2300`) and a mainboard
+(`0bb4:0309`) with the display controls and the proximity sensor. The stock driver opens
+the mainboard once, when it first sees the tracking interfaces. Over HTC's wireless adapter
+(its HID `0bb4:09fe` appears with the link) the mainboard comes up after them, 735 ms in
+testing, at SteamVR start and after every dropout; the stock driver missed it, the headset
+reported no proximity and VRChat kept the user AFK.
+
+While `0bb4:09fe` is present, `StockMayUse` hides the allowed headset's `28de:2300`
+interfaces until `0bb4:0309` enumerates, at most 5 s (`MainboardReady`, logs "holding ...
+back" / "mainboard up after N ms"). Without the adapter nothing changes. Checked on a Vive
+Pro Eye with the wireless adapter (2026-12-10); other headsets on the adapter aren't
+covered (their mainboard PID would make them wait the full 5 s).
+
 ## Identify and hardware power-off
 
 SteamVR's legacy `TriggerHapticPulse`/Identify requests and modern vibration actions
