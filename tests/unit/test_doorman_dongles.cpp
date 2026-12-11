@@ -38,7 +38,7 @@ struct Handle {
   std::string path;
   std::deque<std::vector<uint8_t>> input;
   std::vector<std::vector<uint8_t>> written;
-  bool gone = false, closed = false;
+  bool gone = false, closed = false, writeFails = false;   // writeFails: only writes fail (interrupt OUT stuck)
 };
 // Every fake call holds this: a dongle's open and writes can run on threads of their own.
 std::recursive_mutex m;
@@ -184,10 +184,12 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
   std::memcpy(data, r.data(), count);
   return int(count);
 }
+// Linked instead of the real hidapi's, which would read a fake handle.
+const wchar_t* HID_API_CALL hid_error(hid_device*) { return L"fake write error"; }
 int HID_API_CALL hid_write(hid_device* d, const unsigned char* data, size_t n) {
   std::lock_guard lock(fake::m);
   auto* h = reinterpret_cast<fake::Handle*>(d);
-  if (h->gone) return -1;
+  if (h->gone || h->writeFails) return -1;
   h->written.emplace_back(data, data + n);
   if (fake::onWrite) fake::onWrite(*h, h->written.back());
   return int(n);
@@ -2288,4 +2290,54 @@ TEST_F(Doorman, The30sLinkLineCountsAnswersFromARepeater) {
   run(65);
   links = LinkLines(sink, "OHDG-TESTA");
   EXPECT_EQ(links.back(), plain) << "none in use for a whole 30 s: as before again";
+}
+
+TEST_F(Doorman, AFailedWriteLogsWhy) {
+  Plug("A", L"TESTA");
+  Step();
+  {
+    std::lock_guard lock(fake::m);
+    fake::Open("A0")->writeFails = true;
+  }
+  Step();
+  EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA: a write failed (fake write error)"), 1u);
+}
+
+TEST_F(Doorman, UsbCountersAreLoggedOnOpenAndOnChange) {
+  const auto usb = [](uint8_t seq, int asserts, int resets) {   // command 0x02's reply
+    std::vector<uint8_t> r(64, 0);
+    r[0] = 0x02; r[1] = seq;
+    r[3 + 24] = uint8_t(asserts); r[3 + 26] = 0x5A; r[3 + 27] = 0x01;   // last assert: line 346
+    r[3 + 28] = uint8_t(resets); r[3 + 32] = 9; r[3 + 36] = 7;
+    return r;
+  };
+  Plug("A", L"TESTA");
+  Step();
+  Queue("A0", Info(0x0052));
+  Step();
+  EXPECT_EQ(Sent("A0", 0x02), 1u);   // asked right after the info reply
+  Queue("A0", usb(5, 0, 1));
+  Step();
+  EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA: usb: asserts 0 (last line 346), resets 1, suspends 0, dma defers 9, longest task gap 7 ms"), 1u);
+  Queue("A0", usb(6, 0, 1));         // nothing changed: no line
+  Step();
+  Queue("A0", usb(0, 2, 1));         // sent unasked: asserts rose
+  Step();
+  EXPECT_EQ(sink.CountContaining(": usb: "), 2u);
+  EXPECT_EQ(sink.CountContaining(": usb: asserts 2 (last line 346), resets 1"), 1u);
+}
+
+TEST_F(Doorman, ACrashRecordIsLoggedOnOpen) {
+  Plug("A", L"TESTA");
+  Step();
+  auto info = Info(0x0050);
+  info[3 + 16] = 0xE8; info[3 + 17] = 0x03;   // up 1 s
+  info[3 + 12] = 4;                           // RESETREAS: soft reset
+  info[3 + 28] = 2; info[3 + 32] = 6;         // 2 crashes, the last a hang
+  info[3 + 36] = 0x34; info[3 + 37] = 0x12; info[3 + 40] = 0x78; info[3 + 41] = 0x56;
+  info[3 + 58] = 1;
+  Queue("A0", info);
+  Step();
+  EXPECT_EQ(sink.Count("Doorman Dongle OHDG-TESTA: up 1.0 s, reset reason 0x4, crashes 2 (last: hang at pc 0x00001234 lr 0x00005678), safe mode"), 1u);
+  EXPECT_EQ(Sent("A0", 0x02), 0u);   // older firmware: no USB counters
 }

@@ -347,6 +347,8 @@ class DoormanDongle {
   std::vector<uint8_t> frag_[kSlots];   // a frame split over several stream reports, per slot
   int packSeq_[kSlots]{};
   std::atomic<int> firmware_{0};        // the dongle's firmware version (info), 0 until it says
+  bool logBoot_ = false;                // its next info reply logs its uptime, reset reason and crash record
+  std::array<int, 4> usbLogged_{};      // the USB counters last logged (0x02); -1: none since it opened
   std::atomic<uint16_t> wantHome_{0xFFFF};
   int sentHome_ = -1;                   // what it was told since it opened (-1: nothing yet)
   DoormanChannelPolicy::HopTuning wantTuning_;   // under mutex_
