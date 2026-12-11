@@ -24,6 +24,7 @@ EXPORTS
   hid_set_nonblocking
   hid_get_feature_report
   hid_send_feature_report
+  hid_send_output_report
   hid_get_input_report
   hid_get_manufacturer_string
   hid_get_product_string

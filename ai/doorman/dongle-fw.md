@@ -78,6 +78,28 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
   report does), a feature GET_REPORT on interface 0 returns the last reply. Kept on purpose: a dongle
   whose interrupt endpoints don't get through (seen behind one USB hub: control worked, interrupt
   transfers were never scheduled) can still be read and sent to DFU.
+  On Windows the feature reports fail ("read error"): the report descriptor has no Feature item, so the
+  HID class refuses them. An output SET_REPORT on the control pipe (`hid_send_output_report`,
+  HidD_SetOutputReport) does reach `handle()` there; the reply comes on interrupt IN.
+* Interrupt OUT stuck (xpc, 2026-12-06, NekoVR radio on 0x003E, ~3 h up): IN, control and the CPU fine,
+  usb_rx only counting control commands. TinyUSB's state matched a healthy radio's (EP1 OUT busy/started,
+  no data_received, DMA free, queue empty), so no event was lost: the USBD never reported the host's
+  next OUT packet. Device or host side is not settled (needs a bus analyzer or a device-side
+  re-enable test). The driver now resends a failed write and all later ones over the control pipe
+  (`DoormanDongle::Write`) and logs it once; replugging brings the endpoint back. On Windows that is an
+  output SET_REPORT (`hid_send_output_report`; feature reports fail there, above); on Linux and macOS a
+  feature SET_REPORT (`hid_send_feature_report`), since there `hid_send_output_report` goes to interrupt OUT
+  (Linux: `hidraw_send_report` in drivers/hid/hidraw.c tries `hid_hw_output_report` first and SET_REPORT only
+  on -ENOSYS, whatever hidraw.rst's "control endpoint" says; macOS sets the same report as `hid_write`). The
+  firmware's `tud_hid_set_report_cb` ignores the report type. On Linux a write to the stuck endpoint blocks
+  5 s (usbhid `usb_interrupt_msg`, USB_CTRL_SET_TIMEOUT; hidapi's own timeout is 1 s on Windows), so the
+  switch comes ~5 s after it and commands queue meanwhile. On Windows the timed-out `hid_write` stays queued
+  until hid_close (hidapi 0.15 doesn't cancel it; its buffer, `outBuf_`, keeps that command), so if the
+  endpoint recovers the dongle may run that one command twice. `hid_send_output_report` has no timeout there
+  (a synchronous `HidD_SetOutputReport`), so if the control pipe stalls too the writer thread, and StopWriter/Drop
+  with it (shutdown too), waits until Windows or the device ends the transfer; unplugging ends it. Microsoft
+  documents HidD_SetXxx for setting state, not continuous output ("some devices ... will become
+  unresponsive"); the fallback sends every command that way on purpose, only once interrupt OUT has failed.
 * 0x7E: USB controller state (usb_rx/tx, EPSTATUS, EPDATASTATUS, EPIN/OUTEN, USBADDR, SIZE.EPOUT1-4,
   mounted, safe mode, FICR part/variant, HFCLKSTAT).
 * Hang detector: SysTick (highest priority) checks a heartbeat stamped by the main loop and

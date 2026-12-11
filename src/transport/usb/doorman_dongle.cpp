@@ -312,6 +312,7 @@ bool DoormanDongle::TakeOpened() {
   devs_ = std::exchange(openedDevs_, {});
   dev_ = devs_[0];
   writeDev_ = std::exchange(openedWriteDev_, nullptr);
+  controlOut_ = false;
   if (writeDev_) StartWriter();
   {
     std::lock_guard lock(mutex_);
@@ -342,6 +343,32 @@ bool DoormanDongle::TakeOpened() {
 
 bool g_doormanInlineIo = false;
 
+// A radio's interrupt OUT endpoint can stop taking reports while its control pipe and IN endpoints still work
+// (a NekoVR radio on 0x003E, hours in): every write timed out, so it was closed and reopened every 3.5 s and its
+// devices dropped. A report that fails goes again as a SET_REPORT on the control pipe, as do the later ones.
+// Windows: an output SET_REPORT (a feature one fails there: no Feature item). Elsewhere a feature SET_REPORT:
+// Linux's output report tries interrupt OUT first and macOS's is the same call as hid_write.
+// shortcut: on Windows the timed-out hid_write stays queued until hid_close (hidapi doesn't cancel it), so a
+// recovered endpoint still delivers it and the dongle may run that one command twice; reopen the write handle on
+// the switch if that matters.
+bool DoormanDongle::Write(hid_device_* d, const std::array<uint8_t, 65>& buf) {
+  if (!controlOut_) {
+    outBuf_ = buf;   // the queued write reads it at transfer time: it must stay that command until hid_close
+    if (hid_write(d, outBuf_.data(), outBuf_.size()) >= 0) return true;
+  }
+#ifdef _WIN32
+  if (hid_send_output_report(d, buf.data(), buf.size()) < 0) return false;
+#else
+  if (hid_send_feature_report(d, buf.data(), buf.size()) < 0) return false;
+#endif
+  if (!controlOut_) {
+    controlOut_ = true;
+    log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": its interrupt OUT endpoint stopped taking reports; commands go "
+                         "over the control pipe now (replugging it brings the endpoint back)");
+  }
+  return true;
+}
+
 void DoormanDongle::StartWriter() {
   writerStop_ = false;
   writeFailed_ = false;
@@ -355,7 +382,7 @@ void DoormanDongle::StartWriter() {
         buf = writes_.front();
         writes_.pop_front();
       }
-      if (hid_write(writeDev_, buf.data(), buf.size()) < 0) { writeFailed_ = true; return; }
+      if (!Write(writeDev_, buf)) { writeFailed_ = true; return; }
     }
   });
 }
@@ -433,7 +460,8 @@ void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
       writes_.push_back(buf);
     }
     writeCv_.notify_one();
-  } else if (hid_write(dev_, buf.data(), buf.size()) < 0) {
+  } else if (!Write(dev_, buf)) {
+    log_(LogLevel::Info, "Doorman Dongle " + serial_ + ": a write failed on both the interrupt and the control pipe");
     Drop();
   }
 }
@@ -463,7 +491,11 @@ void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) 
 
 void DoormanDongle::Pump(double now) {
   if (!dev_ && !TakeOpened()) return;   // the transport opens it again when it's listed again
-  if (writeFailed_) { Drop(); return; }   // unplugged: the writer saw it first
+  if (writeFailed_) {   // unplugged: the writer saw it first
+    log_(LogLevel::Info, "Doorman Dongle " + serial_ + ": a write failed on both the interrupt and the control pipe");
+    Drop();
+    return;
+  }
   for (int i = 0; i < slotCount_; ++i) RunRadioUpdate(i, now);
   if (watchChannels_ && firmware_ >= 0x002F && now >= nextChannels_) {
     nextChannels_ = now + 2.0;   // the dongle's own round
