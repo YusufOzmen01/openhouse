@@ -563,7 +563,7 @@ void DoormanDongle::Pump(double now) {
   if (now >= nextLinkLog_) {           // each connected slot's link over the last 30 s, for logs sent in by users
     const bool first = nextLinkLog_ == 0;
     nextLinkLog_ = now + 30;
-    if (firmware_ >= 0x0051) Send(kCmdUsbStats, nullptr, 0);
+    if (firmware_ >= 0x0052) Send(kCmdUsbStats, nullptr, 0);
     std::string line;
     for (int i = 0; i < kSlots; ++i) {
       Slot& s = slots_[i];
@@ -913,9 +913,9 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
                            kCrash[type < 7 ? type : 0], unsigned(Rd32(d + 36)), unsigned(Rd32(d + 40)));
       if (d[58]) std::snprintf(b + k, sizeof b - k, ", safe mode");
       log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
-      if (firmware >= 0x0051) Send(kCmdUsbStats, nullptr, 0);
+      if (firmware >= 0x0052) Send(kCmdUsbStats, nullptr, 0);
     }
-  } else if (r[0] == kCmdUsbStats && r[2] == 0 && n >= 41 && firmware_ >= 0x0051) {   // polled, or sent unasked (seq 0)
+  } else if (r[0] == kCmdUsbStats && r[2] == 0 && n >= 41 && firmware_ >= 0x0052) {   // polled, or sent unasked (seq 0)
     const auto u16 = [&](int k) { return d[k] | d[k + 1] << 8; };
     const std::array<int, 4> u = {u16(24), u16(28), u16(30), u16(36)};   // asserts, resets, suspends, longest gap
     if (u != usbLogged_) {

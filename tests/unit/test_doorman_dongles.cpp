@@ -2313,7 +2313,7 @@ TEST_F(Doorman, UsbCountersAreLoggedOnOpenAndOnChange) {
   };
   Plug("A", L"TESTA");
   Step();
-  Queue("A0", Info(0x0051));
+  Queue("A0", Info(0x0052));
   Step();
   EXPECT_EQ(Sent("A0", 0x02), 1u);   // asked right after the info reply
   Queue("A0", usb(5, 0, 1));

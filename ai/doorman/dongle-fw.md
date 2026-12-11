@@ -97,7 +97,7 @@ ceiling ≈ 8 devices per dongle (needs `DML_SLOTS` and the USB split changed); 
 * Updating tinyusb: drop the change once the new version has #4164 (merged after 0.21.0); otherwise carry it
   over, or the wedge comes back with nothing in the diff to explain it.
 
-## TinyUSB's asserts are counted (0x0051)
+## TinyUSB's asserts are counted (0x0052)
 
 * `src/tusb_config.h` defines `TU_ASSERT` (TinyUSB's `tusb_verify.h` only defines it when it isn't), so a failed
   assert counts and keeps its `__LINE__` instead of returning silently (read with CMD_STATS, `protocol.md`). It's
