@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -47,6 +48,7 @@ std::vector<Interface> plugged;           // what hid_enumerate lists, in this o
 std::vector<hid_device_info> listed;      // the last enumeration
 std::vector<std::unique_ptr<Handle>> handles;
 std::function<void()> endPass;
+std::function<void(const Handle&)> beforeRead;
 // Opening a path that starts with one of these hangs (a dongle that stopped answering, still
 // listed) until Release(), or for kHangCap at most: then every hang ends and it opens as usual.
 std::set<std::string> hangOpens;
@@ -67,6 +69,7 @@ void Reset() {
   listed.clear();
   handles.clear();
   endPass = {};
+  beforeRead = {};
   hangOpens.clear();
   hangFeatures.clear();
   onWrite = {};
@@ -166,6 +169,7 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
   std::lock_guard lock(fake::m);
   auto* h = reinterpret_cast<fake::Handle*>(d);
   if (h->gone) return -1;
+  if (fake::beforeRead) fake::beforeRead(*h);
   if (h->input.empty()) {
     if (fake::endPass) fake::endPass();
     return 0;
@@ -266,6 +270,8 @@ struct Sink : lh::InputSinkBase {
   lh::usb::UsbTransport* transport = nullptr;
   std::vector<std::string> attached, detached, logs;
   int imuSamples = 0;
+  std::vector<double> offsets;
+  void OnClockOffset(const lh::DeviceId&, double offset) override { offsets.push_back(offset); }
   void OnImu(const lh::DeviceId&, const lh::ImuSample&) override { ++imuSamples; }
   void OnDeviceAttached(const lh::DeviceId& id, const std::string&) override { attached.push_back(id); }
   // SessionImpl forwards detach notifications to the transport.
@@ -1329,6 +1335,62 @@ TEST_F(Doorman, SplitFramesStayWithTheirDongle) {
   EXPECT_EQ(sink.Count(Serial(kA1) + ": connected on Doorman Dongle OHDG-TESTA slot 0"), 1u);
   EXPECT_EQ(sink.Count(Serial(kB1) + ": connected on Doorman Dongle OHDG-TESTB slot 0"), 1u);
   EXPECT_EQ(sink.attached.size(), 2u);
+}
+
+TEST_F(Doorman, PackedImuUsesTheHidReadThatCompletesEachFrame) {
+  const fs::path file = configs / "read-stamps.lhraw";
+  ASSERT_TRUE(Access::Capture(*transport).Open(file.string()));
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+
+  std::vector<uint8_t> frames;
+  for (uint32_t ticks : {48000u, 96000u, 144000u}) {
+    auto report = Imu(1, 1);
+    std::memcpy(report.data() + 17, &ticks, sizeof ticks);
+    frames.insert(frames.end(), report.begin() + 3, report.end());  // [len][frame]
+  }
+  const size_t split = 19 + 8;  // one complete frame and the beginning of the second
+  std::vector<uint8_t> first = {0x82, 1, uint8_t(split), 0, 0};
+  first.insert(first.end(), frames.begin(), frames.begin() + split);
+  std::vector<uint8_t> second = {0x82, 1, uint8_t(frames.size() - split), 1, 0xFF};
+  second.insert(second.end(), frames.begin() + split, frames.end());
+  Queue("A1", std::move(first));
+  Queue("A1", std::move(second));
+
+  // Bound each timestamp between the end of that read and the start of its lookahead.
+  // The third read is empty and still takes time.
+  std::array<double, 3> began{}, finished{};
+  size_t reads = 0;
+  fake::beforeRead = [&](const fake::Handle& handle) {
+    if (handle.path != "A1" || reads >= began.size()) return;
+    began[reads] = Now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    finished[reads++] = Now();
+  };
+  Step();
+  fake::beforeRead = {};
+  Access::Capture(*transport).Close();
+  ASSERT_EQ(reads, began.size());
+
+  lh::usb::RawCaptureReader reader;
+  ASSERT_TRUE(reader.Open(file.string()));
+  std::vector<lh::usb::RawReport> reports;
+  ASSERT_TRUE(reader.ReadAll([](const lh::usb::EndpointInfo&) {}, [&](const lh::usb::RawReport& r) {
+    if (!r.data.empty() && r.data[0] == 0x20) reports.push_back(r);
+  }));
+  ASSERT_EQ(reports.size(), 3u);
+  for (size_t i = 0; i < reports.size(); ++i) {
+    const size_t read = i == 0 ? 0 : 1;
+    const double completion = reports[i].hostTime + 0.0015;
+    EXPECT_GE(completion, finished[read] - 1e-7);
+    EXPECT_LE(completion, began[read + 1] + 1e-7);
+    EXPECT_EQ(reports[i].lastInBatch, i == 2);
+  }
+  EXPECT_LT(reports[0].hostTime, reports[1].hostTime);
+  EXPECT_DOUBLE_EQ(reports[1].hostTime, reports[2].hostTime);
+  ASSERT_EQ(sink.offsets.size(), 1u);
+  EXPECT_NEAR(sink.offsets[0], reports.back().hostTime - 0.0009 - 0.003, 1e-7);
 }
 
 TEST_F(Doorman, ATwoDongleRecordingReplaysUnambiguously) {

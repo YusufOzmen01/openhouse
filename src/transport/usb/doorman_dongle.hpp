@@ -275,8 +275,8 @@ class DoormanDongle {
 
   void Drop();
   void Send(uint8_t cmd, const uint8_t* args, size_t n);
-  void OnReport(double t, const uint8_t* r, int n, bool last);
-  void OnFrame(int slot, double t, const uint8_t* f, int n, bool last);
+  void OnReport(double t, double readComplete, const uint8_t* r, int n, bool last);
+  void OnFrame(int slot, double t, double readComplete, const uint8_t* f, int n, bool last);
   void WatchSilent(int slot, double now);
   void WatchLight(int slot, double now);
   void OnRadioStatus(int slot, const uint8_t* f, int n);

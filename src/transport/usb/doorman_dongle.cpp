@@ -720,11 +720,18 @@ void DoormanDongle::Pump(double now) {
   auto drain = [&](hid_device_* dev) {
     uint8_t buf[2][64];
     int n[2] = {0, 0}, cur = 0;
-    n[cur] = hid_read(dev, buf[cur], 64);
+    double readComplete[2] = {};
+    const auto read = [&](int index) {
+      n[index] = hid_read(dev, buf[index], 64);
+      // Timestamp this report before the lookahead read used to determine last.
+      if (n[index] > 0)
+        readComplete[index] = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    read(cur);
     for (int count = 0; n[cur] > 0 && count < 64; ++count) {
       const int next = cur ^ 1;
-      n[next] = hid_read(dev, buf[next], 64);
-      OnReport(now, buf[cur], n[cur], n[next] <= 0);
+      read(next);
+      OnReport(now, readComplete[cur], buf[cur], n[cur], n[next] <= 0);
       cur = next;
     }
     return n[cur] >= 0;
@@ -733,7 +740,7 @@ void DoormanDongle::Pump(double now) {
     if (d && !drain(d)) { Drop(); return; }
 }
 
-void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
+void DoormanDongle::OnReport(double t, double readComplete, const uint8_t* r, int n, bool last) {
   if (n < 3) return;
   if (r[0] == 0x82 && n >= 5) {
     // Packed (cmd 0x37): the slot's [len][frame] items back to back across reports. A missing report
@@ -753,7 +760,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     while (i < buf.size() && i + 1 + buf[i] <= buf.size()) {
       const int fl = buf[i];
       if (!fl) { buf.clear(); packSeq_[slot] = -1; return; }   // never sent: out of step
-      OnFrame(slot, t, buf.data() + i + 1, fl, last && i + 1 + fl >= buf.size());
+      OnFrame(slot, t, readComplete, buf.data() + i + 1, fl, last && i + 1 + fl >= buf.size());
       i += 1 + fl;
     }
     buf.erase(buf.begin(), buf.begin() + long(i));
@@ -770,7 +777,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
       // bytes of [len][frame]). A fragment that brought none — its start was lost, or a short
       // report — leaves the accumulator empty, and reading its first byte there is past the end.
       if (!frag[slot].empty() && frag[slot].size() >= size_t(1 + frag[slot][0])) {
-        OnFrame(slot, t, frag[slot].data() + 1, frag[slot][0], last);
+        OnFrame(slot, t, readComplete, frag[slot].data() + 1, frag[slot][0], last);
         frag[slot].clear();
       }
       return;
@@ -779,7 +786,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     for (int i = 0; i < len && i + 1 + body[i] <= len;) {
       const int fl = body[i];
       if (!fl) break;
-      OnFrame(slot, t, body + i + 1, fl, last && i + 1 + fl >= len);
+      OnFrame(slot, t, readComplete, body + i + 1, fl, last && i + 1 + fl >= len);
       i += 1 + fl;
     }
     return;
@@ -1183,7 +1190,7 @@ void DoormanDongle::OnSyncStatus(double now, const uint8_t* d) {
   haveSync_ = true; syncMode_ = mode; syncCounts_ = counts; syncRoot_ = root;
 }
 
-void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool last) {
+void DoormanDongle::OnFrame(int slot, double t, double readComplete, const uint8_t* f, int n, bool last) {
   Slot& s = slots_[slot];
   if (f[0] == 'p' || f[0] == 'q' || f[0] == 's') {
     if (s.silentStage)
@@ -1226,8 +1233,9 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
       if (!s.attached) return;
       uint8_t rep[1 + 3 * 17] = {0x20};
       for (int k = 0; k < 3; ++k) std::memcpy(rep + 1 + 17 * k, s.ring[k].data(), 17);
-      capture_->WriteReport(t - kExtraLatency, s.epImu, last, rep, sizeof rep);
-      decoder_->OnReport(t - kExtraLatency, s.epImu, last, rep, sizeof rep);
+      const double hostTime = readComplete - kExtraLatency;
+      capture_->WriteReport(hostTime, s.epImu, last, rep, sizeof rep);
+      decoder_->OnReport(hostTime, s.epImu, last, rep, sizeof rep);
       return;
     }
     case 'q': {
@@ -1257,7 +1265,7 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
         const int m = std::min(n - 1, int(sizeof g));
         g[0] = f[1] == 0 ? 'Q' : 'n';
         std::memcpy(g + 1, f + 2, size_t(m - 1));
-        OnFrame(slot, t, g, m, last);
+        OnFrame(slot, t, readComplete, g, m, last);
         return;
       }
       if (f[1] != 2 || !s.attached) return;
