@@ -5,6 +5,11 @@ msgstr ""
 "X-Language-Name: Türkçe\n"
 
 #: apps/openhouse-overlay/driver_check.cpp:105
+msgid "The cached package does not match the running driver."
+msgstr ""
+
+#: apps/openhouse-overlay/driver_check.cpp:109
+#: apps/openhouse-overlay/driver_check.cpp:128
 msgid "Run the openhouse installer again"
 msgstr "openhouse kurulum aracını tekrar çalıştır"
 
@@ -61,6 +66,11 @@ msgstr "VR kapanacak. Bunlar kapatılacak:\n%s"
 msgid "Your room and settings are kept."
 msgstr "Odan ve ayarların silinmez."
 
+#: apps/openhouse-overlay/ui.cpp:392
+#: apps/openhouse-overlay/ui.cpp:421
+msgid "Close"
+msgstr "Kapat"
+
 #: apps/openhouse-overlay/driver_check.cpp:314
 #: apps/openhouse-overlay/driver_check.cpp:315
 #: apps/openhouse-overlay/ui.cpp:434
@@ -115,6 +125,19 @@ msgstr "Tracker (sağ)"
 #: apps/openhouse-overlay/ui.cpp:73
 msgid "Headset"
 msgstr "Başlık"
+
+#: apps/openhouse-overlay/ui.cpp:1477
+msgid ", needs an update"
+msgstr ", güncellenmesi lazım"
+
+#: apps/openhouse-overlay/ui.cpp:78
+msgid ", compatible version mismatch"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:79
+#, c-format
+msgid "Radio %08X%s"
+msgstr "Radyo %08X%s"
 
 #: apps/openhouse-overlay/ui.cpp:78
 #, c-format
@@ -257,11 +280,6 @@ msgstr "vrserver.txt bulunamadı"
 #: apps/openhouse-overlay/ui.cpp:382
 msgid "Copied vrserver.txt"
 msgstr "vrserver.txt kopyalandı"
-
-#: apps/openhouse-overlay/ui.cpp:392
-#: apps/openhouse-overlay/ui.cpp:421
-msgid "Close"
-msgstr "Kapat"
 
 #: apps/openhouse-overlay/ui.cpp:406
 #: apps/openhouse-overlay/ui.cpp:407
@@ -983,15 +1001,6 @@ msgstr "\nrepeater'dan saniyede %.0f cevap (%%%.0f)"
 #, c-format
 msgid "\nLoss without repeaters %.1f%%"
 msgstr "\nRepeater'sız kayıp %%%.1f"
-
-#: apps/openhouse-overlay/ui.cpp:1477
-#, c-format
-msgid "\nRadio %08X%s"
-msgstr "\nRadyo %08X%s"
-
-#: apps/openhouse-overlay/ui.cpp:1477
-msgid ", needs an update"
-msgstr ", güncellenmesi lazım"
 
 #: apps/openhouse-overlay/ui.cpp:1493
 #: apps/openhouse-overlay/ui.cpp:1611

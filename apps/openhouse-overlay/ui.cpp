@@ -73,6 +73,12 @@ std::string DeviceName(const Device& d) {
   return d.role == "hmd" ? TR("Headset") : d.role == "controller" ? TR("Controller") : TR("Tracker");
 }
 
+std::string RadioVersionText(const Receiver& r) {
+  const char* status = r.radioIncompatible ? TR(", needs an update") :
+                       r.radioOld ? TR(", compatible version mismatch") : "";
+  return lh::i18n::Fmt(TR("Radio %08X%s"), r.radio, status);
+}
+
 std::string BaseName(const State& s, const std::string& serial) {
   for (const auto& b : s.bases)
     if (b.serial == serial && !b.channel.empty()) return lh::i18n::Fmt(TR("Channel %s (%s)"), b.channel.c_str(), Short(serial).c_str());
@@ -438,7 +444,7 @@ void Ui::UpdateCard() {
   if (ImGui::Button(TR("Ignore"), ImVec2(ignore, 0))) ActOnNotice(NoticeAction::Ignore);
 }
 
-// A dongle or device radio older than the installed openhouse's firmware: a card under the update one.
+// Dongle firmware mismatch or an incompatible radio: a card under the update one.
 void Ui::FirmwareCard() {
   const NoticeState n = Notice();
   if (n.kind != NoticeKind::Firmware || (n.handled && n.error.empty())) return;
@@ -446,6 +452,7 @@ void Ui::FirmwareCard() {
   ImGui::TextColored(kWarn, TR("Firmware update needed"));
   ImGui::PushTextWrapPos(0);
   ImGui::TextDisabled("%s", n.tag.c_str());
+  if (!n.firmwareLaunchError.empty()) ImGui::TextDisabled("%s", n.firmwareLaunchError.c_str());
   ImGui::PopTextWrapPos();
   if (!n.error.empty()) ImGui::TextColored(kBad, "%s", n.error.c_str());
   const float ignore = ImGui::CalcTextSize(TR("Ignore")).x + ImGui::GetStyle().FramePadding.x * 2;
@@ -1474,8 +1481,10 @@ void Ui::Dongles() {
             if (r->viaRepeater >= 0.5)
               tip += lh::i18n::Fmt(TR("\n%.0f answers/s from a repeater (%.0f%%)"), r->viaRepeater, r->viaRepeaterShare);
             if (r->lossAlone >= 0) tip += lh::i18n::Fmt(TR("\nLoss without repeaters %.1f%%"), r->lossAlone);
-            if (r->radio) tip += lh::i18n::Fmt(TR("\nRadio %08X%s"), r->radio, r->radioOld ? TR(", needs an update") : "");
+            if (r->radio) tip += "\n" + RadioVersionText(*r);
             ImGui::SetTooltip("%s", tip.c_str());
+          } else if (!r->linked && r->radio && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("%s", RadioVersionText(*r).c_str());
           }
           ImGui::TableNextColumn();
           const int bars = r->linked ? SignalBars(*r) : -1;
@@ -1588,9 +1597,17 @@ void Ui::ReceiverCard(const std::string& hub, const std::vector<std::string>& ra
         ImGui::TableNextColumn();
         if (!r->linked) { Dot(kOff, em * 0.28f); ImGui::TextDisabled("%s", r->connected.empty() ? TR("Off") : deviceName(r->connected).c_str()); }
         else { Dot(kGood, em * 0.28f); ImGui::TextUnformatted(r->connected.empty() ? TR("Connecting") : deviceName(r->connected).c_str()); }
-        if (r->linked && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-          ImGui::SetTooltip("%s", lh::i18n::Fmt(TR("Slot %d\n%d dBm at the dongle, %d at the device\n%.1f kB/s"), r->slot + 1, r->rssiDongle,
-                                                r->rssiDevice, r->kBytesPerSec).c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+          std::string tip;
+          if (r->linked)
+            tip = lh::i18n::Fmt(TR("Slot %d\n%d dBm at the dongle, %d at the device\n%.1f kB/s"),
+                                r->slot + 1, r->rssiDongle, r->rssiDevice, r->kBytesPerSec);
+          if (r->radio) {
+            if (!tip.empty()) tip += '\n';
+            tip += RadioVersionText(*r);
+          }
+          if (!tip.empty()) ImGui::SetTooltip("%s", tip.c_str());
+        }
         ImGui::TableNextColumn();
         ImGui::TextDisabled("%d", hubs_[dongle].second);
         ImGui::TableNextColumn();

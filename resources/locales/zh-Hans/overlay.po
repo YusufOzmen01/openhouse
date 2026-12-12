@@ -6,6 +6,11 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 
 #: apps/openhouse-overlay/driver_check.cpp:105
+msgid "The cached package does not match the running driver."
+msgstr ""
+
+#: apps/openhouse-overlay/driver_check.cpp:109
+#: apps/openhouse-overlay/driver_check.cpp:128
 msgid "Run the openhouse installer again"
 msgstr "请重新运行 openhouse 安装程序"
 
@@ -62,6 +67,11 @@ msgstr "VR 将退出。以下程序将关闭：\n%s"
 msgid "Your room and settings are kept."
 msgstr "你的空间配置和设置将保留。"
 
+#: apps/openhouse-overlay/ui.cpp:392
+#: apps/openhouse-overlay/ui.cpp:421
+msgid "Close"
+msgstr "关闭"
+
 #: apps/openhouse-overlay/driver_check.cpp:314
 #: apps/openhouse-overlay/driver_check.cpp:315
 #: apps/openhouse-overlay/ui.cpp:434
@@ -116,6 +126,19 @@ msgstr "追踪器（右）"
 #: apps/openhouse-overlay/ui.cpp:73
 msgid "Headset"
 msgstr "头显"
+
+#: apps/openhouse-overlay/ui.cpp:1477
+msgid ", needs an update"
+msgstr ",需要更新"
+
+#: apps/openhouse-overlay/ui.cpp:78
+msgid ", compatible version mismatch"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:79
+#, c-format
+msgid "Radio %08X%s"
+msgstr "射频 %08X%s"
 
 #: apps/openhouse-overlay/ui.cpp:78
 #, c-format
@@ -258,11 +281,6 @@ msgstr "未找到 vrserver.txt"
 #: apps/openhouse-overlay/ui.cpp:382
 msgid "Copied vrserver.txt"
 msgstr "已复制 vrserver.txt"
-
-#: apps/openhouse-overlay/ui.cpp:392
-#: apps/openhouse-overlay/ui.cpp:421
-msgid "Close"
-msgstr "关闭"
 
 #: apps/openhouse-overlay/ui.cpp:406
 #: apps/openhouse-overlay/ui.cpp:407
@@ -984,15 +1002,6 @@ msgstr "\n经中继器应答 %.0f 次/秒（%.0f%%）"
 #, c-format
 msgid "\nLoss without repeaters %.1f%%"
 msgstr "\n无中继器时丢包 %.1f%%"
-
-#: apps/openhouse-overlay/ui.cpp:1477
-#, c-format
-msgid "\nRadio %08X%s"
-msgstr "\n射频 %08X%s"
-
-#: apps/openhouse-overlay/ui.cpp:1477
-msgid ", needs an update"
-msgstr ",需要更新"
 
 #: apps/openhouse-overlay/ui.cpp:1493
 #: apps/openhouse-overlay/ui.cpp:1611

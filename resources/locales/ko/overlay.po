@@ -14,6 +14,11 @@ msgstr ""
 "X-Generator: Poedit 3.10\n"
 
 #: apps/openhouse-overlay/driver_check.cpp:105
+msgid "The cached package does not match the running driver."
+msgstr ""
+
+#: apps/openhouse-overlay/driver_check.cpp:109
+#: apps/openhouse-overlay/driver_check.cpp:128
 msgid "Run the openhouse installer again"
 msgstr "openhouse 설치 프로그램을 다시 실행하세요"
 
@@ -70,6 +75,11 @@ msgstr "VR이 종료됩니다. 다음 항목이 닫힙니다:\n%s"
 msgid "Your room and settings are kept."
 msgstr "방과 설정이 유지됩니다."
 
+#: apps/openhouse-overlay/ui.cpp:392
+#: apps/openhouse-overlay/ui.cpp:421
+msgid "Close"
+msgstr "닫기"
+
 #: apps/openhouse-overlay/driver_check.cpp:314
 #: apps/openhouse-overlay/driver_check.cpp:315
 #: apps/openhouse-overlay/ui.cpp:434
@@ -124,6 +134,19 @@ msgstr "트래커 (오른쪽)"
 #: apps/openhouse-overlay/ui.cpp:73
 msgid "Headset"
 msgstr "헤드셋"
+
+#: apps/openhouse-overlay/ui.cpp:1477
+msgid ", needs an update"
+msgstr ", 업데이트 필요"
+
+#: apps/openhouse-overlay/ui.cpp:78
+msgid ", compatible version mismatch"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:79
+#, c-format
+msgid "Radio %08X%s"
+msgstr "무선 %08X%s"
 
 #: apps/openhouse-overlay/ui.cpp:78
 #, c-format
@@ -266,11 +289,6 @@ msgstr "vrserver.txt를 찾을 수 없습니다"
 #: apps/openhouse-overlay/ui.cpp:382
 msgid "Copied vrserver.txt"
 msgstr "vrserver.txt를 복사했습니다"
-
-#: apps/openhouse-overlay/ui.cpp:392
-#: apps/openhouse-overlay/ui.cpp:421
-msgid "Close"
-msgstr "닫기"
 
 #: apps/openhouse-overlay/ui.cpp:406
 #: apps/openhouse-overlay/ui.cpp:407
@@ -992,15 +1010,6 @@ msgstr "\n리피터에서 초당 %.0f회 응답 (%.0f%%)"
 #, c-format
 msgid "\nLoss without repeaters %.1f%%"
 msgstr "\n리피터 없을 때 손실 %.1f%%"
-
-#: apps/openhouse-overlay/ui.cpp:1477
-#, c-format
-msgid "\nRadio %08X%s"
-msgstr "\n무선 %08X%s"
-
-#: apps/openhouse-overlay/ui.cpp:1477
-msgid ", needs an update"
-msgstr ", 업데이트 필요"
 
 #: apps/openhouse-overlay/ui.cpp:1493
 #: apps/openhouse-overlay/ui.cpp:1611

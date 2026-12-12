@@ -89,6 +89,25 @@ fs::path ExeDirectory() {
 #endif
 }
 
+fs::path CachedPackage() {
+  return lh::platform::FsPath(lh::platform::DataDirectory()) / "package";
+}
+
+std::string FirmwareLaunchError(const std::string& driverVersion) {
+  const fs::path package = CachedPackage();
+  std::ifstream in(package / "VERSION.txt");
+  std::string version;
+  std::getline(in, version);
+  if (!version.empty() && version.back() == '\r') version.pop_back();
+  if (driverVersion.empty() || version != driverVersion)
+    return TR("The cached package does not match the running driver.");
+  // The installer decides how to handle --dongles, including packages without an updater.
+  std::error_code ec;
+  if (!fs::is_regular_file(package / kInstaller, ec))
+    return TR("Run the openhouse installer again");
+  return {};
+}
+
 // The installed copy next to the overlay (SteamVR's openhouse folder), or the package's (the
 // overlay started from its apps folder).
 fs::path FindInstaller() {
@@ -101,8 +120,10 @@ fs::path FindInstaller() {
 
 // openhouse-installer --update / --repair, on its own: it closes SteamVR (and with it this overlay).
 bool StartInstaller(const std::string& mode, std::string* error) {
-  fs::path installer = FindInstaller();
-  if (installer.empty()) { *error = TR("Run the openhouse installer again"); return false; }
+  const bool firmware = mode == "--dongles";
+  fs::path installer = firmware ? CachedPackage() / kInstaller : FindInstaller();
+  std::error_code ec;
+  if (installer.empty() || (firmware && !fs::is_regular_file(installer, ec))) { *error = TR("Run the openhouse installer again"); return false; }
 #ifdef _WIN32
   // Uninstall removes the saved package, which a running installer can't do to itself on Windows:
   // a copy in the temp folder uninstalls instead.
@@ -244,7 +265,8 @@ int Ask(const std::string& text, const std::string& first, const std::string& se
   MSGBOXPARAMSW box{sizeof box};
   box.lpszText = body.c_str();
   box.lpszCaption = title.c_str();
-  box.dwStyle = (second.empty() ? MB_OKCANCEL : MB_YESNOCANCEL) | MB_USERICON | MB_TOPMOST | MB_SETFOREGROUND;
+  box.dwStyle = (cancel.empty() ? MB_OK : second.empty() ? MB_OKCANCEL : MB_YESNOCANCEL) |
+                MB_USERICON | MB_TOPMOST | MB_SETFOREGROUND;
   box.lpszIcon = MAKEINTRESOURCEW(32515);  // IDI_WARNING, from the system (hInstance null)
   const int r = MessageBoxIndirectW(&box);
   if (g_hook) UnhookWindowsHookEx(g_hook);  // the dialog failed to open
@@ -273,8 +295,9 @@ int Ask(const std::string& text, const std::string& first, const std::string& se
   if (Have("zenity")) {
     const auto shownAt = std::chrono::steady_clock::now();
     // The OK button exits 0; cancel and Esc 1; the extra button exits 1 and prints its label.
-    const std::string command = env + "zenity --question --icon=dialog-warning --width=440 --title=" + t + " --text=" + m +
-                                " --ok-label=" + Quoted(first) + " --cancel-label=" + Quoted(cancel) +
+    const std::string command = env + (cancel.empty() ? "zenity --warning" : "zenity --question") +
+                                " --icon=dialog-warning --width=440 --title=" + t + " --text=" + m +
+                                " --ok-label=" + Quoted(first) + (cancel.empty() ? "" : " --cancel-label=" + Quoted(cancel)) +
                                 (second.empty() ? "" : " --extra-button=" + Quoted(second)) + " 2>/dev/null";
     if (FILE* pipe = popen(command.c_str(), "r")) {
       char out[128]{};
@@ -291,7 +314,8 @@ int Ask(const std::string& text, const std::string& first, const std::string& se
   if (Have("kdialog")) {
     const auto shownAt = std::chrono::steady_clock::now();
     const std::string command = env + "kdialog --title " + t +
-                                (second.empty() ? " --warningyesno " + m + " --yes-label " + Quoted(first) + " --no-label " + Quoted(cancel)
+                                (cancel.empty() ? " --sorry " + m :
+                                 second.empty() ? " --warningyesno " + m + " --yes-label " + Quoted(first) + " --no-label " + Quoted(cancel)
                                                 : " --warningyesnocancel " + m + " --yes-label " + Quoted(first) + " --no-label " +
                                                       Quoted(second) + " --cancel-label " + Quoted(cancel)) +
                                 " >/dev/null 2>&1";
@@ -311,6 +335,9 @@ int Ask(const std::string& text, const std::string& first, const std::string& se
 #endif
 
 NoticeAction AskUser(const NoticeState& n) {
+  if (n.kind == NoticeKind::Firmware && !n.firmwareLaunchError.empty())
+    return Ask(DialogText(n) + "\n\n" + n.firmwareLaunchError, TR("Update"), "", TR("Close")) == 0
+        ? NoticeAction::Update : NoticeAction::Ignore;
   if (n.kind != NoticeKind::Replaced) return Ask(DialogText(n), TR("Update"), "", TR("Ignore")) == 0 ? NoticeAction::Update : NoticeAction::Ignore;
   const int r = Ask(DialogText(n), TR("Fix"), TR("Uninstall openhouse"), TR("Ignore"));
   return r == 0 ? NoticeAction::Update : r == 1 ? NoticeAction::Uninstall : NoticeAction::Ignore;
@@ -329,7 +356,12 @@ void Dialog() {
     const NoticeAction a = AskUser(n);
     if (a == NoticeAction::Ignore) { Log("dialog: ignore"); ActOnNotice(NoticeAction::Ignore); return; }
     if (Notice().handled) return;  // dealt with in the overlay meanwhile
-    if (Confirm(n, a)) { Log(a == NoticeAction::Uninstall ? "dialog: uninstall confirmed" : "dialog: confirmed"); ActOnNotice(a); return; }
+    if (Confirm(n, a)) {
+      Log(a == NoticeAction::Uninstall ? "dialog: uninstall confirmed" : "dialog: confirmed");
+      ActOnNotice(a);
+      if (n.kind == NoticeKind::Firmware && !Notice().firmwareLaunchError.empty()) continue;
+      return;
+    }
     Log("dialog: cancelled");
   }
 }
@@ -347,7 +379,7 @@ std::string NewerRelease() {
   return state == lh::UpdateState::Newer ? tag : std::string();
 }
 
-void Set(NoticeKind kind, const std::string& tag) {
+void Set(NoticeKind kind, const std::string& tag, const std::string& driverVersion = {}) {
   std::lock_guard lock(g_mutex);
   if (g_notice.kind != NoticeKind::None && !g_notice.handled) return;  // the one up stays until it's dealt with
   const int generation = g_notice.generation + 1;
@@ -355,6 +387,10 @@ void Set(NoticeKind kind, const std::string& tag) {
   g_notice.generation = generation;
   g_notice.kind = kind;
   g_notice.tag = tag;
+  if (kind == NoticeKind::Firmware) {
+    g_notice.driverVersion = driverVersion;
+    g_notice.firmwareLaunchError = FirmwareLaunchError(driverVersion);
+  }
 }
 }  // namespace
 
@@ -372,11 +408,19 @@ std::string NoticeText() {
 }
 
 void ActOnNotice(NoticeAction action) {
-  NoticeState n = Notice();
   if (action == NoticeAction::Update || action == NoticeAction::Uninstall) {
+    NoticeState n;
     {
       std::lock_guard lock(g_mutex);
-      if (g_notice.updating) return;  // the overlay and the dialog both pressed
+      if (g_notice.handled || g_notice.updating) return;  // the overlay and the dialog both pressed
+      n = g_notice;
+      if (n.kind == NoticeKind::Firmware) {
+        g_notice.firmwareLaunchError = FirmwareLaunchError(n.driverVersion);
+        if (!g_notice.firmwareLaunchError.empty()) {
+          Log("firmware check: installer blocked (driver " + n.driverVersion + "): " + g_notice.firmwareLaunchError);
+          return;
+        }
+      }
       g_notice.updating = true;
     }
     const bool replaced = n.kind == NoticeKind::Replaced, firmware = n.kind == NoticeKind::Firmware;
@@ -454,7 +498,7 @@ void RunFirmwareCheck(bool underSteamVR) {
         if (!r.firmware) pending = true;
         if (r.linked && !r.radio) pending = true;
         if (r.paired && !r.linked && !r.radio) unknownOff = true;   // off, and the dongle doesn't remember it
-        if (r.paired && r.radio && r.radioOld) {
+        if (r.paired && r.radio && r.radioIncompatible) {
           char v[16];
           std::snprintf(v, sizeof v, "%08X", r.radio);
           found += "- " + (r.connected.empty() ? "Slot " + std::to_string(r.slot + 1) + " of " + dongle : r.connected) + " (radio " + v +
@@ -485,7 +529,7 @@ void RunFirmwareCheck(bool underSteamVR) {
     Log("firmware check: old firmware:\n" + list);
     // A notice still waiting for an answer goes first (the overlay's card, the dialog).
     while (Notice().kind != NoticeKind::None && !Notice().handled) std::this_thread::sleep_for(std::chrono::seconds(1));
-    Set(NoticeKind::Firmware, list);
+    Set(NoticeKind::Firmware, list, client.Version());
     Dialog();
     if (Notice().updating) return;   // the installer takes over (and closes VR)
   }
