@@ -457,7 +457,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void WatchRoomFile(bool now = false);
   uint64_t RoomResets() const override { std::lock_guard lock(mutex_); return roomResets_; }
   void ReplayMain();
-  DevicePose MakePose(const Device& d) const;
+  DevicePose MakePose(const Device& d, bool present = false) const;
   double HostTime(const Device& d, double deviceTime) const { return deviceTime + d.clockOffset; }
 
   SessionOptions options_;
@@ -727,15 +727,19 @@ void SessionImpl::ReplayMain() {
                      nextTrace = std::max(nextTrace + 1.0 / options_.replayTraceRate, r.hostTime);
                      for (const auto& u : Updates()) {
                        const auto& p = u.pose;
+                       char glide[32] = {};
+                       if (p.recoveryGlideSeconds > 0)
+                         std::snprintf(glide, sizeof glide, ",\"glide_s\":%.6f", p.recoveryGlideSeconds);
                        std::fprintf(trace,
                                     "{\"t\":%.6f,\"serial\":\"%s\",\"valid\":%d,\"state\":\"%s\",\"result\":%d,"
-                                    "\"position\":[%.6f,%.6f,%.6f],\"orientation\":[%.7f,%.7f,%.7f,%.7f],\"velocity\":[%.5f,%.5f,%.5f],\"acceleration\":[%.3f,%.3f,%.3f],\"ft\":%.6f,\"fp\":[%.6f,%.6f,%.6f],\"pt\":%.6f}\n",
+                                    "\"position\":[%.6f,%.6f,%.6f],\"orientation\":[%.7f,%.7f,%.7f,%.7f],\"velocity\":[%.5f,%.5f,%.5f],\"acceleration\":[%.3f,%.3f,%.3f],\"ft\":%.6f,\"fp\":[%.6f,%.6f,%.6f],\"pt\":%.6f%s}\n",
                                     r.hostTime, u.serial.c_str(), int(p.valid), ToString(p.state), int(p.result),
                                     p.worldFromImu.position[0], p.worldFromImu.position[1], p.worldFromImu.position[2],
                                     p.worldFromImu.orientation[0], p.worldFromImu.orientation[1], p.worldFromImu.orientation[2],
                                     p.worldFromImu.orientation[3], p.velocity[0], p.velocity[1], p.velocity[2],
                                     p.acceleration[0], p.acceleration[1], p.acceleration[2],
-                                    p.filterTime, p.filterPosition[0], p.filterPosition[1], p.filterPosition[2], p.hostTime);
+                                    p.filterTime, p.filterPosition[0], p.filterPosition[1], p.filterPosition[2], p.hostTime,
+                                    glide);
                      }
                    }
                  });
@@ -1313,7 +1317,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   if (newIdentity) PushIdentities();
   for (const auto& [config, dynamic] : decoded) ObserveBaseConfig(id, config, dynamic);
   room_.SetClock(now_);
-  d.tracker->Process();
+  d.tracker->Process(now_);
   ShareMultiLayout(id, d);
   TakeKeyframes(d);
   TakeContradictions(id, d);
@@ -1778,15 +1782,16 @@ void SessionImpl::MaybeSave() {
   else Emit(SessionEventType::Log, "", err);
 }
 
-DevicePose SessionImpl::MakePose(const Device& d) const {
+DevicePose SessionImpl::MakePose(const Device& d, bool present) const {
   DevicePose pose;
   pose.imuFromHead = ToPose(d.imuFromHead);
   if (!d.tracker) return pose;
-  const auto out = d.tracker->Output();
+  const auto out = present ? d.tracker->PresentOutputAt(now_) : d.tracker->OutputAt(now_);
   pose.state = out.state;
   pose.result = out.result;
   pose.valid = out.valid;
   pose.hostTime = d.haveClock ? HostTime(d, out.deviceTime) : now_;
+  pose.recoveryGlideSeconds = out.recoveryGlideSeconds;
   pose.worldFromImu = ToPose(out.worldFromImu);
   pose.worldFromHead = ToPose(out.worldFromImu * d.imuFromHead);
   pose.velocity = {out.velocity.x(), out.velocity.y(), out.velocity.z()};
@@ -1880,7 +1885,7 @@ std::vector<DeviceUpdate> SessionImpl::Updates() const {
     u.enabled = Enabled(id);
     u.batteryPercent = d.info.batteryPercent;
     u.charging = d.info.charging;
-    u.pose = MakePose(d);
+    u.pose = MakePose(d, u.connected && u.enabled && !d.preinitConnected);
     if (!u.connected || !u.enabled || d.preinitConnected) {
       u.pose.state = TrackingState::Disconnected;
       u.pose.valid = false;

@@ -78,6 +78,7 @@ struct DevicePose {
   // output stage's prediction and smoothing) and its host time.
   std::array<double, 3> filterPosition{};
   double filterTime = 0;
+  double recoveryGlideSeconds = 0;  // host-timed recovery duration, also set on its endpoint sample
 };
 
 // Decoded controller and tracker inputs. A tracker power button reports systemClick.
@@ -305,6 +306,7 @@ class Session {
   virtual bool Finished() const = 0;
 
   virtual SessionSnapshot Snapshot() const = 0;
+  // Presentation stream. A later snapshot does not advance its recovery anchor.
   virtual std::vector<DeviceUpdate> Updates() const = 0;
   // Monotonic host time the poses refer to (steady clock seconds for live sessions).
   virtual double HostNow() const = 0;

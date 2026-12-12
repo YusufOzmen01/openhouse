@@ -126,6 +126,7 @@ bool StartUpdaterApp(const std::vector<std::string>& args) {
 #include <nlohmann/json.hpp>
 #include "raw_alignment.hpp"
 #include "steam_rooms.hpp"
+#include "pose_publication.hpp"
 #include "room_publisher.hpp"
 #include "telemetry_server.hpp"
 #include "base_station_service.hpp"
@@ -670,7 +671,8 @@ class Device : public ITrackedDeviceServerDriver {
       connectedProps_ = p.deviceIsConnected;
       SetConnectedProperties(connectedProps_);
     }
-    const bool changed = pose.hostTime != lastPoseTime_ || p.poseIsValid != lastValid_ ||
+    const bool changed = lh::openvr::PoseSampleChanged(pose, lastPoseTime_, lastWorldFromImu_) ||
+                         p.poseIsValid != lastValid_ ||
                          p.deviceIsConnected != lastConnected_ || p.result != lastResult_ ||
                          !rawFromWorld_.matrix().isApprox(publishedRaw_.matrix(), 1e-12);
     if (changed) {
@@ -679,6 +681,8 @@ class Device : public ITrackedDeviceServerDriver {
       lastValid_ = p.poseIsValid;
       lastConnected_ = p.deviceIsConnected;
       lastResult_ = p.result;
+      lastWorldFromImu_ = {{p.vecPosition[0], p.vecPosition[1], p.vecPosition[2]},
+                           {p.qRotation.w, p.qRotation.x, p.qRotation.y, p.qRotation.z}};
       {
         std::lock_guard lock(poseMutex_);
         pose_ = p;
@@ -1355,6 +1359,7 @@ class Device : public ITrackedDeviceServerDriver {
   bool haveHeld_ = false;
   std::optional<double> lostSince_;  // when the pose went invalid (now), while held
   double lastPoseTime_ = -1;
+  lh::Pose lastWorldFromImu_;
   bool lastValid_ = false, lastConnected_ = false;
   bool connectedProps_ = false;
   ETrackingResult lastResult_ = TrackingResult_Uninitialized;

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "lh/session.hpp"
+#include "return_glide.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
 #include "tracking/lighthouse_direct.hpp"
@@ -47,6 +48,7 @@ struct TrackerOutput {
   uint64_t updates = 0;
   Eigen::Vector3d filterPosition = Eigen::Vector3d::Zero();  // world, at filterTime (no prediction)
   double filterTime = 0;
+  double recoveryGlideSeconds = 0;  // duration of the sampled glide, including its endpoint
 };
 
 class DeviceTracker {
@@ -100,9 +102,12 @@ class DeviceTracker {
   void OnLh2BeamWord(const Lh2BeamWord& w) { source_.OnLh2BeamWord(w); }
   void OnLh2SensorWord(const Lh2SensorWord& w) { source_.OnLh2SensorWord(w); }
   // Runs queued IMU and optical work after the session has processed base identities.
-  void Process();
+  void Process(std::optional<double> presentationTime = std::nullopt);
 
-  TrackerOutput Output() const;
+  TrackerOutput Output() const { return OutputAt(presentationTime_); }
+  TrackerOutput OutputAt(double presentationTime) const;
+  // Only the presentation stream advances the anchor for an interrupted glide.
+  TrackerOutput PresentOutputAt(double presentationTime);
   // TDM/disambiguator counters for diagnostics (no effect on tracking).
   const lh::tdm::TdmStats& SourceStats() const { return source_.Stats(); }
   uint64_t FramesHandled() const { return framesHandled_; }
@@ -124,14 +129,18 @@ class DeviceTracker {
 
  private:
   friend struct DeviceTrackerTestAccess;  // deterministic health/recovery fault injection
-  void ResetFilter();
+  void ResetFilter(bool refusedLight = false);
   void HandleFrame(const OpticalFrame& frame);
   void OnAcquired();
   void SyncRoom();
   void CheckHealth();
   TrackerOutput RawOutput() const;
+  bool RecoverySmoothing() const { return smoothPosition_ > 0 || smoothRotation_ > 0; }
+  bool RecoveryGlideActive(double presentationTime) const;
   void TrackStillness(const ImuSample&);
-  void UpdateOutput();
+  void UpdateOutput(const TrackerOutput& raw);
+  void HoldRefusedLightPose(double now);
+  void StartRefusedLightReturn(const TrackerOutput& out);
   void CollectKeyframe(const OpticalFrame& frame);
   void DropForeignSweeps(OpticalFrame* frame);
   double Now() const;
@@ -233,7 +242,25 @@ class DeviceTracker {
   double reacquireBlockedUntil_ = -1e300;  // Now() before which another is not even queued
   int reacquireBurst_ = 0;                 // reacquires since the tracker last settled
   std::map<uint32_t, std::deque<std::pair<double, int>>> recentUsed_;  // (sync time, sensors) of used frames, 0.5 s
-  std::optional<double> switchedAt_;
+  struct ResetHold {
+    double deviceStart, hostStart;
+    bool Active(double deviceNow, double hostNow, double duration) const {
+      return deviceNow - deviceStart < duration && hostNow < hostStart + duration;
+    }
+  };
+  std::optional<ResetHold> switchedAt_;
+  std::optional<ResetHold> refusedLightResetAt_;
+  struct HeldOutput {
+    double hostDeadline;
+    TrackerOutput fallback;
+  };
+  std::optional<HeldOutput> heldOutput_;
+  struct RefusedLightGlide {
+    ReturnGlide positionOffset;
+    Eigen::Quaterniond rotationOffset;
+    Eigen::Isometry3d displayedPose;  // last pose from the presentation stream
+  };
+  std::optional<RefusedLightGlide> refusedLightGlide_;
   double handedOverAt_ = -1e9;  // the last switch of primary base: its correction glides (UpdateOutput)
   double acquiredAt_ = 0;
   double firstTrackedAt_ = 0;  // first acquire since this device attached (keyframe votes)
@@ -242,6 +269,7 @@ class DeviceTracker {
   double sweepInterval_ = 1.0 / 60;  // of the last frame's base
   double inertialLag_ = 0.12;  // s behind the newest IMU sample the filter may advance without light
   TrackerOutput output_, lastRaw_;
+  double presentationTime_ = 0;  // host/output clock, independent of IMU packet cadence
   double lastSmoothAt_ = 0;  // Now() of the last smoothed output
   bool haveSmooth_ = false;
   Eigen::Vector3d offsetP_ = Eigen::Vector3d::Zero();
