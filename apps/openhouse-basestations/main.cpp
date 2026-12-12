@@ -944,15 +944,25 @@ class Manager {
     Begin(s, state == "on" ? "turned on" : state == "standby" ? "put in standby" : "turned off");
 #ifndef _WIN32
     if (AttLink* link = Link(s)) {
-      std::vector<uint8_t> cmd;
       if (s.version == 1) {
         auto hex = [&](int i) { return uint8_t(std::stoi(bsid.substr(size_t(i) * 2, 2), nullptr, 16)); };
-        cmd = {0x12, uint8_t(v == 1 ? 0x00 : 0x02), 0x00, uint8_t(v == 1 ? 0x00 : 0x01), hex(3), hex(2), hex(1), hex(0)};
-        cmd.resize(20, 0);
-      } else {
-        cmd = {uint8_t(v)};
+        auto cmd = [&](uint8_t a, uint8_t b, uint8_t c) {
+          std::vector<uint8_t> out = {0x12, a, b, c, hex(3), hex(2), hex(1), hex(0)};
+          out.resize(20, 0);
+          return out;
+        };
+        // A 1.0 station ignores 0x1202 (sleep) while its Bluetooth power management is off, and 0x1200
+        // ("on") is what turns that off: on then off never slept a station, with any number of retries.
+        // 0x1201 enables it, and the sleep that follows is taken (measured on two 1.0 stations through
+        // their own MCU console's sys.standby, issue #253). The 0x1201 -> 0x1202 sequence is the fix.
+        const bool sent = v == 1 ? link->Write(kV1Power, cmd(0x00, 0x00, 0x00))
+                                 : link->Write(kV1Power, cmd(0x01, 0x00, 0x00)) &&
+                                   link->Write(kV1Power, cmd(0x02, 0x00, 0x01));
+        if (sent) { End(s, 0, "", log); return; }
+      } else if (link->Write(kV2Power, {uint8_t(v)})) {
+        End(s, 0, "", log);
+        return;
       }
-      if (link->Write(s.version == 1 ? kV1Power : kV2Power, cmd)) { End(s, 0, "", log); return; }
     }
 #endif
     End(s, lib_.setState(adapter_, s.handle, v, bsid.empty() ? nullptr : bsid.c_str(), 3, 1), "Power command failed", log);
