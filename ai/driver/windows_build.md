@@ -100,6 +100,18 @@ the backup. Uninstall reverses all of it, but keeps a newer SteamVR DLL over an 
 * room/settings files in `%APPDATA%\lh`, with `%USERPROFILE%` fallback;
 * Steam's HKCU `Software\Valve\Steam\SteamPath` location;
 * assets relative to the installed module, covering another Steam library;
+* SteamVR's location (`SteamVRDirectory()`), first hit wins: `STEAMVR_PATH`; `openvrpaths.vrpath`
+  (`runtime`, `%LOCALAPPDATA%\openvr` / `~/.config/openvr`); Windows only: the installed module's
+  own folder (four levels up, checked for `drivers/indexcontroller/resources`); each Steam
+  library's `path` in `<Steam>/steamapps/libraryfolders.vdf` (`SteamVRFromLibraryFoldersText`:
+  asks each library whether it holds `steamapps/common/SteamVR/drivers/lighthouse`, so the
+  file's stale `apps` list isn't trusted); last, the default library under the Steam root. The
+  Steam root is `LH_STEAM_ROOT`, else HKCU `SteamPath` (Windows), `~/.local/share/Steam` or
+  `~/.steam/steam` (Linux). `FindStockDriver` then picks the `.stock` driver there; the headset
+  display (`stock_hmd.cpp`) and `openhouse-compare` both use it when no `.stock` sits beside us;
+* VDF text is KeyValues: `\\` and `\"` are escapes, so a Windows path in it is written with
+  doubled backslashes (`C:\\Steam`). Tests that build one must escape it
+  (`Platform.FindsSteamVRInTheLibraryThatHasIt`);
 * replacing an existing saved file using `MoveFileExW` with replacement semantics
   (never delete the old file first);
 * process IDs and the capture tool's `vrserver.exe` exclusion check.

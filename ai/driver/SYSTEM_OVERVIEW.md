@@ -21,7 +21,8 @@ tracking of headsets, Index controllers and trackers. It's built as:
   `lhcapture`, `update-checker`.
 
 Headsets are tracked by openhouse; their display comes from SteamVR's stock driver,
-loaded at runtime for the headset only (`stock_hmd.cpp`). Base stations are exposed as
+loaded at runtime for the headset only (`stock_hmd.cpp`; where SteamVR is found:
+`windows_build.md`, Platform handling). Base stations are exposed as
 tracking references. Lighthouse 2.0: `lh2_support.md`. The human-facing description of
 all of this is the root `README.md`.
 
