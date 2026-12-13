@@ -4,6 +4,7 @@
  * SAFETY: this image is installed by HTC's 1 KB bootloader and can only be replaced through its own
  * updater (frames Y/Z/[/!/0x20 below, same protocol and replies as HTC's app). So:
  *   - no interrupts at all (everything is polled): nothing depends on how the bootloader forwards IRQs;
+ *     while the receiver is off the CPU sleeps in WFE, woken by pending-but-disabled IRQs (SEVONPEND, idle_wait);
  *   - the SPI slave and the updater are serviced first in every loop iteration;
  *   - the radio link starts 1 s after boot and is skipped entirely in safe mode (3 quick resets in a
  *     row, or the LPC asks for it with frame 'O' 'S'), so a link bug can't lock the updater out;
@@ -100,6 +101,16 @@ typedef struct { uint32_t magic, quick_boots, sum; } boot_rec_t;
 static boot_rec_t boot_rec __attribute__((section(".noinit")));
 #define BOOT_MAGIC 0x4F48524Fu
 static int safe_mode;
+/* This boot follows a crash (watchdog, lockup): no WFE sleep and no scan duty cycle for it, the plain busy poll as
+   before both existed. If either ever hangs on some chip, the watchdog's reset lands here, and the next boot keeps the
+   link (the Index family's only update path) and the updater up. Also set when a watchdog the bootloader started
+   pauses in sleep (CONFIG.SLEEP 0, and a running one can't be changed): a sleep that never woke would never reset. */
+static int no_sleep;
+/* ... and it sticks: once set by a crash it holds across every reset (the main MCU's \RESET, an install, the update
+   tool rebooting the device) until a power-on, so a USB update after a hang never lands on a boot that sleeps again.
+   In .noinit (survives resets, not power-off); a power-on (RESETREAS 0) clears it. */
+#define NS_MAGIC 0x4E534C50u
+static struct { uint32_t magic, inv; } ns_latch __attribute__((section(".noinit")));
 
 static void wdt_feed(void) { NRF_WDT->RR[0] = 0x6E524635u; }
 static void wdt_start(void)
@@ -125,6 +136,10 @@ static void boot_count(void)
      install restart, our own) are normal: an update alone makes two in a row. */
   if (!(NRF_POWER->RESETREAS & (POWER_RESETREAS_DOG_Msk | POWER_RESETREAS_LOCKUP_Msk))) boot_rec.quick_boots = 0;
 #endif
+  const uint32_t rr = NRF_POWER->RESETREAS;
+  if (rr & (POWER_RESETREAS_DOG_Msk | POWER_RESETREAS_LOCKUP_Msk)) { ns_latch.magic = NS_MAGIC; ns_latch.inv = ~NS_MAGIC; }
+  else if (rr == 0) ns_latch.magic = 0;                    /* power-on (or brownout): a fresh start */
+  if (ns_latch.magic == NS_MAGIC && ns_latch.inv == ~NS_MAGIC) no_sleep = 1;
   boot_rec.quick_boots++;
   boot_rec.magic = BOOT_MAGIC; boot_rec.sum = boot_rec.magic ^ boot_rec.quick_boots;
   NRF_POWER->RESETREAS = 0xFFFFFFFF;
@@ -137,7 +152,7 @@ static void boot_stable(void) { boot_rec.quick_boots = 0; boot_rec.sum = boot_re
 static struct { uint32_t magic; uint16_t boots, ny, nz, nc; uint8_t cst, rr, nop, scrub; uint16_t zbad, ack_q, ack_out, ybad; uint32_t zmax_us; } dg __attribute__((section(".noinit")));
 
 /* SPI transfer trace, armed by the first SPI 'Y': [dt 100us u16][nrx][ntx][rx0][rx1][tx0][tx1][tx2][st] */
-#define TR_N 96
+#define TR_N 40                        /* (96 no longer fit the Index RAM with the 1 KB stack minimum) */
 static struct { uint32_t magic, n, t_last; uint8_t e[TR_N][10]; } tr __attribute__((section(".noinit")));
 #define DG(x) do { x; } while (0)
 #else
@@ -940,7 +955,7 @@ static uint16_t rx_wake_us = 400;   /* air 'W' [4]: x10 us */
 #ifdef DML_IDX
 static uint8_t rx_sleep = 1, cpu_sleep = 3;
 #else
-static uint8_t rx_sleep, cpu_sleep;
+static uint8_t rx_sleep, cpu_sleep = 3;                    /* no rx_sleep: 3 sleeps only unjoined or with the link off */
 #endif
 static int8_t tx_dbm = 4;
 #ifndef DML_MULTI
@@ -949,6 +964,12 @@ static uint32_t rx_defer_at;                               /* arm_rx: start the 
 #endif
 static uint32_t rng = 0x12345678u;
 enum { R_RX, R_TX } rstate;
+#ifndef DML_FAKE
+/* Scanning while unjoined (scan_poll): listening (the HFXO on), the radio off and the HFXO stopped between windows,
+   or the HFXO starting for the next window. radio_setup leaves it on. */
+enum { SC_ON, SC_OFF, SC_START };
+static uint8_t sc_state;
+#endif
 
 static void uplink_push(const uint8_t *f, uint8_t n);
 static void go_unjoined(void);
@@ -1253,6 +1274,9 @@ static void radio_setup(void)
   NRF_CLOCK->EVENTS_HFCLKSTARTED = 0; NRF_CLOCK->TASKS_HFCLKSTART = 1;
   uint32_t t = now_us();
   while (!NRF_CLOCK->EVENTS_HFCLKSTARTED && now_us() - t < 5000) {}
+#ifndef DML_FAKE
+  sc_state = SC_ON;
+#endif
   NRF_RADIO->POWER = 1;
   NRF_PPI->CHENSET = 1u << 26;                               /* pre-set: RADIO ADDRESS -> TIMER0 CAPTURE[1] */
   NRF_RADIO->MODE = RADIO_MODE_MODE_Nrf_2Mbit;
@@ -1262,6 +1286,10 @@ static void radio_setup(void)
                      (RADIO_PCNF1_ENDIAN_Big << RADIO_PCNF1_ENDIAN_Pos);
   NRF_RADIO->CRCCNF = 2; NRF_RADIO->CRCINIT = 0xFFFF; NRF_RADIO->CRCPOLY = 0x11021;
   NRF_RADIO->INTENCLR = 0xFFFFFFFF;
+#ifndef DML_FAKE
+  NRF_RADIO->INTENSET = RADIO_INTENSET_ADDRESS_Msk | RADIO_INTENSET_DISABLED_Msk;   /* WFE wakeups (idle_wait), no IRQ:
+                                                              here, as the INTENCLR above clears them */
+#endif
 #ifdef DML_MULTI
   for (int k = 0; k < DML_NINST; k++) {                      /* slot 0 is the board's own id (its pairing stays) */
     memcpy(inst[k].m_jreq + 2, (const void *)NRF_FICR->DEVICEID, 8);
@@ -1284,8 +1312,8 @@ static void radio_stop(void)
   NRF_RADIO->EVENTS_DISABLED = 0; NRF_RADIO->TASKS_DISABLE = 1;
   uint32_t t = now_us(); while (!NRF_RADIO->EVENTS_DISABLED && now_us() - t < 200) {}
   NRF_RADIO->EVENTS_DISABLED = 0;
+  NRF_RADIO->EVENTS_ADDRESS = 0;                           /* one from just before: no stale wake event (idle_wait) */
 #ifdef DML_MULTI
-  NRF_RADIO->EVENTS_ADDRESS = 0;
   NVIC_ClearPendingIRQ(RADIO_IRQn);
   __enable_irq();
 #endif
@@ -1486,6 +1514,149 @@ __attribute__((noipa)) static void auth_tick(void)
 /* After losing its dongle it only takes that dongle back for a while (net_base stays its address): a device paired
    to two dongles would otherwise land on whichever answered first, and move on every dropout. */
 #define LAST_DONGLE_US 5000000u
+#ifndef DML_FAKE
+/* ---------------- scanning while unjoined (duty cycle) ----------------
+   Unjoined, the radio used to listen on the join channel all the time (~13 mA RX plus the HFXO) for as long as the
+   device was on without its dongle (PC off, out of range). Now it listens in tiers:
+   * all the time for SCAN_FULL_US after each go_unjoined (link start, a link lost) and through all of pairing;
+   * then a window of SCAN_WIN_US every ~250 ms, and after SCAN_SLOW_AFTER_US unjoined every ~1 s, with the radio
+     DISABLED in between, and on the nRF52 the HFXO stopped too (SCAN_HFXO_STOP: TIMER0, SPIS1, NVMC, SAADC and the
+     WDT run without it; only the RADIO needs it, and it's started again, waiting for HFCLKSTARTED, before the next
+     window);
+   * a window stays open while a dongle it could join is heard (SCAN_HOLD_US after each of its beacons), so the
+     JREQ (sent to half the beacons) and the slot assignment that follows (link.c: in the next assign_left = 5
+     beacons) both land in it, up to SCAN_WIN_MAX_US. A dongle that took SCAN_DEAF_JREQS of our JREQs without
+     assigning us (a dongle that doesn't have this device paired, e.g. the user's other one) holds no window open,
+     so one nearby doesn't keep the radio on; that's forgotten every SCAN_DEAF_US.
+   Dongle side (doorman/dongle-fw/src/link.c): a JOIN beacon ends the first cycle planned >= 20 ms after the last
+   one, so beacons are 20 ms plus up to two cycles apart (PERIOD_MAX_US 12.75 ms); with repeaters a due beacon gives
+   way to the NEEDs, at most until 40 ms (join_force). A dongle that went repeater (auto_rep) sends its own short
+   JOIN every 100 ms (AUTO_OWN_JOIN_MS); dongles in step send theirs once every SYNC_EVERY cycles. */
+#define SCAN_FULL_US        10000000u  /* covers LAST_DONGLE_US (5 s), the dongle's kick (1 s for the device to give
+                                          up + KICK_MS 1.3 s) and a lent slot coming back (GUEST_MAX_MS 8 s) */
+#define SCAN_SLOW_AFTER_US  60000000u  /* unjoined this long: the dongle isn't coming back soon, every ~1 s */
+#define SCAN_WIN_US            60000u  /* > the gap between one dongle's beacons: the JOIN is planned for a cycle
+                                          that starts >= 20 ms after the last (+1 ms tick) and goes out at that cycle's
+                                          end, so 20 ms + up to two cycles (46 ms at PERIOD_MAX_US 12.75 ms); with
+                                          repeaters a forced one 40 ms + two cycles (60 ms at 9.5 ms cycles). Longer
+                                          repeater cycles, or dongles in step: a window can miss, the next one tries */
+#define SCAN_PERIOD_US        200000u  /* window to window 200-300 ms (mean 250) for the first minute, */
+#define SCAN_JITTER_US        100000u
+#define SCAN_SLOW_PERIOD_US   900000u  /* then 0.9-1.1 s (mean 1 s). The random part (>= 100 ms) puts every window */
+#define SCAN_SLOW_JITTER_US   200000u  /* at a new phase to beacons further apart than the window (a repeater's own
+                                          JOIN every 100 ms, step mode): a fixed period kept the same phase to them */
+#define SCAN_HOLD_US          120000u  /* open this long after each beacon of a dongle it could join: the 5 beacons
+                                          carrying its assignment at the nominal 20 ms, or a repeater's 100 ms gap */
+#define SCAN_WIN_MAX_US       500000u  /* a window never stays open longer than this */
+#define SCAN_JREQ_HOLD_US      70000u  /* never closed this soon after a JREQ went out, whatever else: the dongle may
+                                          have taken it (link.c slot_reset: it polls the slot for 1 s), and its
+                                          assignment comes in the next beacons (2+ of them at 20 ms + 2 cycles) */
+#define SCAN_DEAF_JREQS            4u  /* a dongle that has the device assigns it in the very next beacon */
+#define SCAN_DEAF_US        15000000u
+#define SCAN_HFXO_US            5000u  /* as radio_setup: listen anyway after this without HFCLKSTARTED */
+#define SCAN_DEAF_N                4
+/* TIMER0 (now_us) and the CPU keep HFCLK running all the time, so a stopped HFXO means the 16 MHz RC instead. On the
+   nRF52832 that's ~60 uA against the HFXO's ~250 uA. On the nRF51 the RC draws more than the crystal (~750 against
+   ~470 uA, PS v3): there the HFXO stays on (the radio is still DISABLED between windows). */
+#ifdef DML_IDX
+#define SCAN_HFXO_STOP 1
+#else
+#define SCAN_HFXO_STOP 0
+#endif
+static uint32_t sc_t0, sc_win0, sc_at;   /* unjoined since; this window's start; ON: its end, OFF: the next start, */
+static uint32_t sc_deaf_t;               /* START: when the HFXO was started */
+static struct { uint32_t base; uint8_t n; } sc_deaf[SCAN_DEAF_N];   /* JREQs each dongle got from us unassigned */
+static uint8_t sc_deaf_i;
+static uint8_t sc_tier;                  /* 0 all the time, 1 every ~250 ms, 2 every ~1 s: latched, as now_us wraps */
+static uint32_t sc_jreq_t;               /* our last JREQ went out then (sc_jreq_on: within SCAN_JREQ_HOLD_US) */
+static uint8_t sc_jreq_on, sc_deaf_jreq, sc_was_full;   /* this window sent a deaf dongle its JREQ; tier 0 / pairing */
+static int scan_full(uint32_t t)         /* (every 71.6 min, which made it listen all the time again for 10 s) */
+{
+  if (no_sleep) return 1;                  /* after a crash: all the time, as before (no_sleep) */
+  if (sc_tier == 0 && t - sc_t0 >= SCAN_FULL_US) sc_tier = 1;
+  if (sc_tier == 1 && t - sc_t0 >= SCAN_SLOW_AFTER_US) sc_tier = 2;
+  return pair_mode || !sc_tier;
+}
+static void scan_listen(uint32_t t)
+{
+  arm_rx(answer_join);
+  sc_state = SC_ON; sc_win0 = t; sc_at = t + SCAN_WIN_US; sc_deaf_jreq = 0;
+}
+static void scan_jreq_sent(void)           /* radio_poll: a JREQ is going out (unjoined) */
+{
+  const uint32_t t = now_us(), until = t + SCAN_JREQ_HOLD_US;
+  sc_jreq_t = t; sc_jreq_on = 1;
+  if ((int32_t)(until - sc_at) > 0) sc_at = until;
+}
+static void scan_wake(uint32_t t)          /* the next window: the HFXO first if it was stopped */
+{
+  if (!SCAN_HFXO_STOP) { scan_listen(t); return; }
+  NRF_CLOCK->EVENTS_HFCLKSTARTED = 0; NRF_CLOCK->TASKS_HFCLKSTART = 1;
+  sc_state = SC_START; sc_at = t;
+}
+static void scan_off(void)                 /* the radio DISABLED, then (nRF52) the HFXO stopped: TIMER0 goes on on HFINT */
+{
+  radio_stop();
+  if (SCAN_HFXO_STOP) NRF_CLOCK->TASKS_HFCLKSTOP = 1;
+  sc_state = SC_OFF;
+}
+static void scan_restart(void)             /* go_unjoined (the radio is stopped): listen now, all the time for a while */
+{
+  const uint32_t t = now_us();
+  sc_t0 = t; sc_tier = 0; sc_deaf_t = t; memset(sc_deaf, 0, sizeof sc_deaf); sc_jreq_on = 0; sc_deaf_jreq = 0;
+  if (sc_state == SC_ON) scan_listen(t);
+  else if (sc_state == SC_OFF) scan_wake(t);         /* (SC_START: scan_poll listens once it's up) */
+}
+/* An unjoined JOIN heard: from base; jreq: our JREQ answered it; to_us: it assigns this device (a dongle that has it).
+   Returns answer_join for the next beacon from the coin flip `want`: while duty-cycling, a dongle that doesn't assign
+   us gets one JREQ a window (each still holds the window SCAN_JREQ_HOLD_US for its assignment), and past
+   SCAN_WIN_MAX_US none, so the window closes. */
+static int scan_heard(uint32_t base, int jreq, int to_us, int want)
+{
+  int k = -1;
+  for (int i = 0; i < SCAN_DEAF_N; i++) if (sc_deaf[i].base == base) k = i;
+  if (k >= 0 && to_us) sc_deaf[k].n = 0;
+  else if (jreq && !to_us) {
+    if (k < 0) {
+      for (int i = 0; i < SCAN_DEAF_N && k < 0; i++) if (!sc_deaf[i].base) k = i;
+      if (k < 0) { k = sc_deaf_i; sc_deaf_i = (uint8_t)((sc_deaf_i + 1) % SCAN_DEAF_N); }
+      sc_deaf[k].base = base; sc_deaf[k].n = 0;
+    }
+    if (sc_deaf[k].n < 255) sc_deaf[k].n++;
+  }
+  const uint32_t t = now_us();
+  const int deaf = k >= 0 && sc_deaf[k].n >= SCAN_DEAF_JREQS;
+  if (!scan_full(t)) {
+    if (deaf && jreq) sc_deaf_jreq = 1;
+    if (t - sc_win0 >= SCAN_WIN_MAX_US || (deaf && sc_deaf_jreq)) want = 0;
+  }
+  if (!join_mine(base) || deaf) return want;
+  const uint32_t until = t + SCAN_HOLD_US;
+  if ((int32_t)(until - sc_at) > 0) sc_at = until;
+  return want;
+}
+/* radio_poll, unjoined, the radio idle (no packet under way) */
+static void scan_poll(uint32_t t)
+{
+  if (t - sc_deaf_t > SCAN_DEAF_US) { sc_deaf_t = t; memset(sc_deaf, 0, sizeof sc_deaf); }
+  if (sc_jreq_on && t - sc_jreq_t >= SCAN_JREQ_HOLD_US) sc_jreq_on = 0;
+  if (sc_state == SC_ON) {
+    if (scan_full(t)) { sc_was_full = 1; return; }
+    if (sc_was_full) {                                     /* tier 0 or pairing just ended: this window starts now */
+      sc_was_full = 0; sc_win0 = t; sc_deaf_jreq = 0;
+      if ((int32_t)(t + SCAN_WIN_US - sc_at) > 0) sc_at = t + SCAN_WIN_US;
+    }
+    if (rstate != R_RX || heard || sc_jreq_on) return;     /* (a JREQ or a packet under way, a JREQ's assignment) */
+    if ((int32_t)(t - sc_at) < 0 && t - sc_win0 < SCAN_WIN_MAX_US) return;
+    scan_off();
+    rng = rng * 1664525u + 1013904223u;
+    sc_at = t - SCAN_WIN_US + (sc_tier == 2 ? SCAN_SLOW_PERIOD_US + (rng >> 8) % SCAN_SLOW_JITTER_US
+                                    : SCAN_PERIOD_US + (rng >> 8) % SCAN_JITTER_US);
+  } else if (sc_state == SC_OFF) {
+    if (scan_full(t) || (int32_t)(t - sc_at) >= 0) scan_wake(t);   /* pairing asked for: at once */
+  } else if (NRF_CLOCK->EVENTS_HFCLKSTARTED || t - sc_at >= SCAN_HFXO_US) scan_listen(t);
+}
+#endif
 static void go_unjoined(void)
 {
   if (joined) left_us = now_us();
@@ -1507,7 +1678,11 @@ static void go_unjoined(void)
   cur_ch = DML_JOIN_CHANNEL;
   jreq[0] = DML_JREQ_LEN; jreq[1] = DML_JREQ; jreq[10] = (uint8_t)((pair_mode ? DML_JF_PAIR : 0) | DML_JF_MINE);
   answer_join = 0;
+#ifdef DML_FAKE
   arm_rx(0);
+#else
+  scan_restart();                                          /* arm_rx(0) now, or once the HFXO is up */
+#endif
 }
 static void go_joined(uint32_t base, uint8_t slot, uint8_t check, uint8_t batch)
 {
@@ -1926,6 +2101,9 @@ static void radio_poll(void)
       if (inst[k].m_joined && t - inst[k].m_last_poll_us > 1000000) { D = &inst[k]; go_unjoined(); return; }
     if (multi_hop) for (int k = 0; k < ninst; k++) if (inst[k].m_joined) { D = &inst[k]; break; }   /* hop on any joined slot's view */
 #endif
+#ifndef DML_FAKE
+    if (!joined) { scan_poll(t); return; }                 /* listening windows while unjoined */
+#endif
     if (joined && t - last_poll_us > 1000000) go_unjoined();          /* dongle gone */
 #ifndef DML_MULTI
     else if (joined && late_armed && rstate == R_RX && !heard && (int32_t)(t - late_at) >= 0) {
@@ -1982,6 +2160,12 @@ static void radio_poll(void)
     if (answer_join) {
       NRF_RADIO->SHORTS = RADIO_SHORTS_READY_START_Msk | RADIO_SHORTS_END_DISABLE_Msk;
       rstate = R_TX;                                       /* our JREQ is going out */
+#ifndef DML_FAKE
+      scan_jreq_sent();
+      answer_join = 0;                                     /* one JREQ per decoded beacon: a packet that isn't a good
+                                                              JOIN (bad CRC, someone's JREQ/SREQ) gets none, so the
+                                                              window bounds hold; a good JOIN decides again below */
+#endif
     }
     if (crc && len >= DML_JOIN_LEN && p[0] == DML_JOIN) {
       uint32_t base; memcpy(&base, p + 1, 4);
@@ -2023,6 +2207,9 @@ static void radio_poll(void)
       rng = rng * 1664525u + 1013904223u;
       answer_join = (rng >> 24) & 1;                       /* answer half the beacons: two new trackers
                                                               won't collide forever */
+#ifndef DML_FAKE
+      answer_join = (uint8_t)scan_heard(base, rstate == R_TX, memcmp(p + 6, jreq + 2, 8) == 0, answer_join);
+#endif
     }
 #ifdef DML_MULTI
     if (rstate == R_RX) multi_join_pick();                 /* the next beacon asks for the next unjoined slot */
@@ -2226,44 +2413,113 @@ static void fake_poll(void)
 }
 #endif
 
-/* ---------------- main ---------------- */
-#if defined(DML_IDX) && !defined(DML_MULTI) && !defined(DML_FAKE)
-/* CPU sleep (air 'W' [5]): the loop only polls events, so between them the CPU waits for one (WFE) instead
-   of spinning. RADIO, SPIS1 and TIMER0 CC[2] set their interrupts pending (not enabled in the NVIC: no
-   handlers) and SEVONPEND turns that into a wake; CC[2] wakes it at least every IDLE_MAX_US for everything
-   the loop does on time alone (watchdog, timeouts, button and ADC polls, a sleeping receiver's wake). */
+/* ---------------- idle: sleep between loop passes (WFE) ----------------
+ * CPU sleep (air 'W' [5]): the loop only polls events, so between them the CPU waits for one (WFE) instead of
+ * spinning. Still no interrupts: RADIO ADDRESS/DISABLED (set in radio_setup), SPIS1 END/ACQUIRED, TIMER0 COMPARE[2]
+ * and on the nRF52 GPIOTE PORT (SPIS CSN's pin SENSE) set their interrupts pending, disabled in the NVIC (ICER at
+ * boot, PRIMASK set: no handlers, whatever the bootloader forwards), and SEVONPEND turns that into a wake. CC[2] wakes
+ * it for the loop's next deadline, at least every IDLE_MAX_US for everything the loop does on time alone (watchdog,
+ * timeouts, button and ADC polls, a sleeping receiver's wake).
+ * cpu_sleep 3 (the default) sleeps only while the receiver is off: joined, while it waits for TIMER0 to start it
+ * (rx_sleep, PPI channel 0); unjoined, between scan windows (scan_poll); and while the link is off (the main MCU's
+ * sleep 'S', before the link starts). With the receiver off nothing is due sooner than the loop's own deadlines, so
+ * those sleeps last up to IDLE_OFF_MAX_US.
+ * No sleep at all in safe mode, during SPI staging, or for a boot after a crash (no_sleep): the recovery and updater
+ * paths keep the old busy poll, whatever sleep does on some chip. */
+#if defined(DML_MULTI) && !defined(DML_FAKE)
+#error "DML_MULTI takes RADIO interrupts: test device (DML_FAKE) only"
+#endif
+#ifndef DML_FAKE
 #define IDLE_MAX_US 200u
+#define IDLE_OFF_MAX_US 1000u                              /* the receiver off (unjoined, the link off) */
+#ifdef DML_IDX
+#define SPIS1_IRQ SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn
+#else
+#define SPIS1_IRQ SPI1_TWI1_IRQn
+#endif
 static void idle_setup(void)
 {
-  NRF_RADIO->INTENSET = RADIO_INTENSET_ADDRESS_Msk | RADIO_INTENSET_DISABLED_Msk;
-  NRF_SPIS1->INTENSET = SPIS_INTENSET_END_Msk | SPIS_INTENSET_ACQUIRED_Msk;
+  if (!(NRF_WDT->CONFIG & WDT_CONFIG_SLEEP_Msk)) no_sleep = 1;   /* a running watchdog that pauses in sleep (no_sleep) */
+  if (no_sleep) return;                                    /* a crash boot runs none of this: the firmware as it was
+                                                              before idle sleep, so a fault in here can't loop */
+  __disable_irq();                                         /* nothing may vector, ever */
+  NVIC->ICER[0] = 0xFFFFFFFFu;                             /* whatever the bootloader left enabled */
+#ifdef DML_IDX
+  NVIC->ICER[1] = 0xFFFFFFFFu;                             /* the nRF52832 has IRQs 32-38 too */
+#endif
+  SysTick->CTRL = 0;
+  NRF_PPI->CHENCLR = ~(1u << 26);                          /* only ours (26 from radio_setup, 0 from arm_rx): a channel
+                                                              left on could hit TIMER0 (e.g. 27: RADIO END -> CAPTURE[2],
+                                                              the wake compare) */
+  NRF_TIMER0->INTENCLR = 0xFFFFFFFFu;                      /* only COMPARE[2]: CC[0]/CC[1] are captures, CC[3] the
+                                                              receiver's start (PPI), none of them a wake */
+  NRF_TIMER0->EVENTS_COMPARE[2] = 0;
   NRF_TIMER0->INTENSET = TIMER_INTENSET_COMPARE2_Msk;
+  NRF_SPIS1->INTENSET = SPIS_INTENSET_END_Msk | SPIS_INTENSET_ACQUIRED_Msk;
+#ifdef DML_IDX
+  /* nRF52832 anomaly 109: a DMA peripheral (SPIS) that starts as the system enters idle can send a wrong first
+     byte. Awake for every transfer: CSN low wakes the CPU (pin SENSE -> GPIOTE PORT, no GPIOTE channel), and it
+     doesn't sleep while CSN is low. (Low power or constant latency: cpu_sleep, air 'W'.) */
+  NRF_P0->PIN_CNF[11] = (NRF_P0->PIN_CNF[11] & ~GPIO_PIN_CNF_SENSE_Msk) | (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
+  NRF_GPIOTE->EVENTS_PORT = 0;
+  NRF_GPIOTE->INTENSET = GPIOTE_INTENSET_PORT_Msk;
+#endif
   SCB->SCR |= SCB_SCR_SEVONPEND_Msk;
 }
 static void idle_wait(void)
 {
-  if (!cpu_sleep) return;
-  if (cpu_sleep == 3 && !(NRF_PPI->CHEN & 1u)) return;      /* 3: only while the receiver waits to start (rx_sleep) */
+#ifdef DML_IDX
+  spis_kick();                                             /* a reply queued during this pass: ATTN now (wakes us) */
+#endif
+  if (!cpu_sleep || no_sleep || safe_mode || link_safe_request || (stg_open && !stg_air)) return;
+  const int rx_waits = (NRF_PPI->CHEN & 1u) != 0;          /* joined: the receiver waits to start (rx_sleep) */
+  const int off = !rx_waits && (!link_enabled || (!joined && sc_state != SC_ON));   /* the receiver off */
+  if (cpu_sleep == 3 && !rx_waits && !off) return;         /* 3: only while the receiver is off */
+#ifdef DML_IDX
+  NRF_GPIOTE->EVENTS_PORT = 0;
+  if (!((NRF_P0->IN >> 11) & 1)) return;                   /* CSN low: a transfer (anomaly 109) */
+#endif
   NRF_TIMER0->EVENTS_COMPARE[2] = 0;
   const uint32_t t = now_us();
-  uint32_t until = t + IDLE_MAX_US;                        /* the loop's next deadline, if sooner */
+  uint32_t until = t + (off ? IDLE_OFF_MAX_US : IDLE_MAX_US);   /* the loop's next deadline, if sooner */
   if (late_armed && (int32_t)(late_at - until) < 0) until = late_at;
-  if ((NRF_PPI->CHEN & 1u) && (int32_t)(rx_wake_at - until) < 0) until = rx_wake_at;
+  if (rx_waits && (int32_t)(rx_wake_at - until) < 0) until = rx_wake_at;
+#ifdef DML_IDX
+  if (joined && batching && bat_open && !uq_used() && fresh_b == armed && !topup_off && (tst_flags & DML_TST_TOPUP) &&
+      poll_gap_min > TOPUP_LEAD_US && (int32_t)(t_last_poll + poll_gap_min - TOPUP_LEAD_US - until) < 0)
+    until = t_last_poll + poll_gap_min - TOPUP_LEAD_US;   /* top_up's close (topping up: a testing switch) */
+  if (off && adc_state == 2) return;                       /* converting: a few us, polled */
+  if (off && adc_state == 1) {                             /* (as a time left: a huge settle_us isn't "due") */
+    const uint32_t gone = t - adc_t, settle = adc[adc_cur].settle_us;
+    if (gone >= settle) return;
+    if (settle - gone < until - t) until = t + (settle - gone);
+  }
+#endif
+  if (off && link_enabled && sc_state == SC_OFF && (int32_t)(sc_at - until) < 0) until = sc_at;   /* the next window
+                                                           (scan_poll; the HFXO start, SC_START, is polled) */
   if ((int32_t)(until - t) < 20) return;
   NRF_TIMER0->CC[2] = until - 10u;
-  NVIC_ClearPendingIRQ(RADIO_IRQn); NVIC_ClearPendingIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
-  NVIC_ClearPendingIRQ(TIMER0_IRQn);
+  NVIC_ClearPendingIRQ(RADIO_IRQn); NVIC_ClearPendingIRQ(SPIS1_IRQ); NVIC_ClearPendingIRQ(TIMER0_IRQn);
+#ifdef DML_IDX
+  NVIC_ClearPendingIRQ(GPIOTE_IRQn);
+#endif
   __SEV(); __WFE();                                        /* clear a stale event: the next WFE waits */
-  if (NVIC_GetPendingIRQ(RADIO_IRQn) || NVIC_GetPendingIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn) ||
-      NRF_RADIO->EVENTS_ADDRESS || NRF_RADIO->EVENTS_DISABLED || NRF_SPIS1->EVENTS_ACQUIRED || NRF_SPIS1->EVENTS_END)
+  if (NVIC_GetPendingIRQ(RADIO_IRQn) || NVIC_GetPendingIRQ(SPIS1_IRQ) || NVIC_GetPendingIRQ(TIMER0_IRQn) ||
+      NRF_RADIO->EVENTS_ADDRESS || NRF_RADIO->EVENTS_DISABLED || NRF_SPIS1->EVENTS_ACQUIRED || NRF_SPIS1->EVENTS_END ||
+      NRF_TIMER0->EVENTS_COMPARE[2])
     return;                                                /* (one came meanwhile: its wake was taken above) */
+#ifdef DML_IDX
+  if (NVIC_GetPendingIRQ(GPIOTE_IRQn) || NRF_GPIOTE->EVENTS_PORT) return;
+#endif
   __WFE();
+  __NOP(); __NOP(); __NOP(); __NOP();                      /* nRF52832 anomaly 220 (IRQs are off: PRIMASK) */
 }
 #else
 static void idle_setup(void) {}
 static void idle_wait(void) {}
 #endif
 
+/* ---------------- main ---------------- */
 int main(void)
 {
 #ifdef DML_IDX
@@ -2273,13 +2529,13 @@ int main(void)
   boot_count();
   wdt_start();
   timer_init();
-  idle_setup();
 #ifdef DML_FAKE
   fake_init();
 #else
   spis_init();
   key_load();
 #endif
+  idle_setup();
   uint32_t t0 = now_us();
   for (;;) {
 #ifdef DML_MULTI
@@ -2296,7 +2552,12 @@ int main(void)
       radio_setup(); link_enabled = 1; go_unjoined();
     }
     if (link_enabled && ((stg_open && !stg_air) || link_safe_request || link_sleep)) { /* updating / safe / asleep */
-      radio_stop(); link_enabled = 0; joined = 0;
+#ifdef DML_FAKE
+      radio_stop();
+#else
+      scan_off();                                          /* (radio_setup starts the HFXO again) */
+#endif
+      link_enabled = 0; joined = 0;
       if (link_up) { link_up = 0; uint8_t ev[1] = { 0x53 }; reply_push(ev, 1); }
     }
     radio_poll();

@@ -3,7 +3,9 @@
 the way our LPC does, to check the updater BEFORE installing an image on the real radio.
 
 Modelled: SPIS1 (semaphore, EasyDMA buffers, AMOUNTRX/TX, END->ACQUIRE short), NVMC (erase/write with
-real flash semantics: a write can only clear bits), TIMER0 capture, CLOCK, WDT, FICR, AIRCR reset.
+real flash semantics: a write can only clear bits), TIMER0 capture, CLOCK, WDT, FICR, RNG, AIRCR reset;
+WFE (the idle sleep): checked (PRIMASK set, the TIMER0 CC[2] wake <= 1 ms ahead), then time jumps to CC[2];
+SEV sets the event register, so the WFE after it returns at once.
 Every flash write and erase is checked to stay inside the staging bank 0x10000-0x1F7FF.
 
   python radio_emu.py [IMAGE]          HTC nRF51 layout (Vive Tracker 1.0)
@@ -16,7 +18,8 @@ Run: uv run --with unicorn python radio_emu.py [--idx]
 import os, struct, sys
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_READ, UcError
 from unicorn.arm_const import UC_ARM_REG_PC
-from unicorn.arm_const import UC_ARM_REG_SP, UC_ARM_REG_PC
+from unicorn.arm_const import UC_ARM_REG_SP, UC_ARM_REG_PC, UC_ARM_REG_PRIMASK
+from unicorn import UC_ERR_INSN_INVALID
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -51,6 +54,8 @@ class Radio:
         mu.mem_map(0x50000000, 0x1000)                      # GPIO
         mu.mem_map(0xE0000000, 0x100000)                    # PPB (SCB, NVIC)
         mu.mem_write(NVMC + 0x400, struct.pack('<I', 1))    # READY
+        mu.mem_write(0x50000510, struct.pack('<I', 1 << 11)) # IN: Index CSN (P0.11) idle high
+        self.wfe_n = 0
         mu.mem_map(0xF0000000, 0x1000)                      # part-ID registers (read by SystemInit)
         self.t_us = 0
         self.released = False
@@ -58,8 +63,12 @@ class Radio:
         self.nvmc_cfg = 0
         self.flash_ops = []
         self.max_sp_used = 0
+        self.hf = [0, 0, 0, 0]                              # HFXO starts, stops, RX enables, RADIO disables
         mu.hook_add(UC_HOOK_MEM_WRITE, self.on_write)
         mu.hook_add(UC_HOOK_MEM_READ, self.on_read, begin=0x40008540, end=0x40008540)
+        # RNG: a value is always ready (the boot-time nonce pool, auth_tick)
+        mu.hook_add(UC_HOOK_MEM_READ, lambda mu, *a: mu.mem_write(0x4000D100, struct.pack('<I', 1)),
+                    begin=0x4000D100, end=0x4000D103)
         sp, pc = struct.unpack_from('<II', img, 0)
         mu.reg_write(UC_ARM_REG_SP, sp)
         self.pc = pc
@@ -88,7 +97,10 @@ class Radio:
         elif addr == SPIS + 0x028: self.released = True     # TASKS_RELEASE
         elif addr == SPIS + 0x024: self.w32(SPIS + 0x128, 1) # TASKS_ACQUIRE -> ACQUIRED
         elif addr == 0x40008040: self.t_us += 20; self.w32(0x40008540, self.t_us & 0xFFFFFFFF)
-        elif addr == 0x40000000: self.w32(0x40000100, 1)     # HFCLKSTART -> HFCLKSTARTED
+        elif addr == 0x40000000: self.w32(0x40000100, 1); self.hf[0] += 1   # HFCLKSTART -> HFCLKSTARTED
+        elif addr == 0x40000004: self.hf[1] += 1            # HFCLKSTOP
+        elif addr == 0x40001004: self.hf[2] += 1            # RADIO TASKS_RXEN
+        elif addr == 0x40001010: self.hf[3] += 1            # RADIO TASKS_DISABLE
         elif addr == 0x50000508: self.pend_gpio = ('set', value)  # OUTSET / OUTCLR -> OUT (after the write)
         elif addr == 0x5000050C: self.pend_gpio = ('clr', value)
         elif addr == 0xE000ED0C and (value >> 16) == 0x05FA and value & 4:
@@ -98,14 +110,33 @@ class Radio:
         self.max_sp_used = max(self.max_sp_used, self.sp0 - sp)
 
     def run(self, steps=200000):
-        """Run until the CPU releases the SPI semaphore (or resets)."""
+        """Run until the CPU releases the SPI semaphore (or resets), then on for the rest of the loop pass, as the
+        LPC's next transfer comes later: up to two more chunks, or until it sleeps (WFE)."""
         self.pending_and = None
-        n = 0
-        while not self.released and not self.reset:
+        n = idle = 0; w0 = self.wfe_n
+        while not self.reset:
+            if self.released:
+                if idle >= 2 or self.wfe_n > w0: break
+                idle += 1
             try:
+                self.mu.ctl_flush_tb()                      # (unicorn 2.1 once skipped the instruction after an IT
+                                                            # block, in a stale translation; fresh ones each chunk)
                 self.mu.emu_start(self.pc | 1, 0xFFFFFFFF, count=2000)
             except UcError as e:
-                raise Fail(f'CPU fault {e} at pc {self.mu.reg_read(UC_ARM_REG_PC):#x}')
+                pc = self.mu.reg_read(UC_ARM_REG_PC)
+                # Unicorn stops at WFE (idle_wait). Check it may sleep (interrupts masked, the compare is
+                # the next deadline, at most the 1 ms tick away), then sleep: time jumps to that compare.
+                if bytes(self.mu.mem_read(pc - 2, 2)) != b'\x20\xbf' or e.errno != UC_ERR_INSN_INVALID:
+                    raise Fail(f'CPU fault {e} at pc {pc:#x}')
+                if not self.mu.reg_read(UC_ARM_REG_PRIMASK) & 1: raise Fail(f'WFE with interrupts unmasked at {pc:#x}')
+                # SEV just before (idle_wait: SEV, WFE clears the event register): the event was set, it returns
+                # at once. (Read from the code: a UC_HOOK_CODE on the SEV broke unicorn's IT blocks.)
+                if bytes(self.mu.mem_read(pc - 4, 2)) == b'\x40\xbf': pass
+                else:
+                    ahead = (self.r32(0x40008548) - self.t_us) & 0xFFFFFFFF
+                    if not 0 < ahead <= 1000: raise Fail(f'WFE with TIMER0 CC[2] {ahead} us ahead at {pc:#x}')
+                    self.t_us += ahead; self.wfe_n += 1
+                    self.w32(0x40008148, 1)                 # TIMER0 EVENTS_COMPARE[2]: what woke it
             self.pc = self.mu.reg_read(UC_ARM_REG_PC)
             if getattr(self, 'pend_gpio', None):
                 op, v = self.pend_gpio; o = self.r32(0x50000504)
@@ -260,6 +291,25 @@ def main():
     check("'Y' -> 59 00", r.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x00')
     for off in range(0, len(img), 56): r.cmd(b'Z' + img[off:off + 56], ACK('Z'))
     check("'[' right signature -> 5b 00", r.cmd(b'[' + radio_signature(htc), ACK('[')) == AB('[') + b'\x00')
+    print('unjoined scan windows (no dongle: the radio off between windows, on the nRF52 the HFXO too)')
+    for _ in range(5): r.xfer(b'\x00')
+    hf = list(r.hf)
+    for _ in range(5): r.xfer(b'\x00')
+    check('link back after staging, listening all the time (first 10 s)', r.r32(0x40001FFC) == 1 and r.hf[1:] == hf[1:])
+    r.t_us += 15_000_000                                # past the 10 s of listening all the time
+    hf = list(r.hf)                                     # the first window starts as that ends, and closes after
+    for _ in range(40):                                 # SCAN_WIN_US: the radio DISABLED (nRF52: then the HFXO)
+        if r.hf[3] > hf[3] and (r.hf[1] > hf[1] or not IDX): break
+        r.xfer(b'\x00'); r.t_us += 5_000
+    closed = list(r.hf)
+    check('window closed: radio disabled' + (', HFXO stopped' if IDX else ' (HFXO kept on)'),
+          r.hf[3] > hf[3] and (r.hf[1] > hf[1] if IDX else r.hf[1] == hf[1]) and r.hf[2] == hf[2])
+    check("'X' answered between windows", len(r.cmd(b'X', 0x58)) == 5)
+    check('no listening right after the window', r.hf[2] == closed[2])
+    r.t_us += 400_000                                   # the next window is due (200-300 ms after the last)
+    for _ in range(5): r.xfer(b'\x00')
+    check('next window: listening again' + (' (HFXO started first)' if IDX else ''),
+          r.hf[2] > closed[2] and (r.hf[0] > closed[0]) == bool(IDX))
     print('bad inputs')
     check("'Z' without 'Y' -> 5a 01", r.cmd(b'Z' + b'\0' * 8, ACK('Z')) == AB('Z') + b'\x01')
     r.cmd(b'Y', ACK('Y'))
@@ -267,7 +317,8 @@ def main():
     check('0x20 while staging open -> refused', r.cmd(b'\x20', 0x20) == b'\x20\x01')
 
     print('over-the-air updater (downlink 0xF0 frames through handle_poll)')
-    a = Air(r, syms(os.path.join(HERE, '..', 'radio-fw', 'build-idx' if IDX else 'build', 'radio.elf')))
+    elf = os.path.splitext(ARGS[0])[0] + '.elf' if ARGS else os.path.join(HERE, '..', 'radio-fw', 'build-idx' if IDX else 'build', 'radio.elf')
+    a = Air(r, syms(elf))                               # (the image's own symbols: a DIAG build's differ)
     rep = a.req(b'\xf0X')
     check(f"F0 'X' -> version {struct.unpack_from('<I', rep, 2)[0]:#x}", rep and rep[1:2] == b'X' and struct.unpack_from('<I', rep, 2)[0] == struct.unpack_from('<I', fw, LEN_OFF + 8)[0])
     for label, image in (('Valve image' if IDX else 'HTC image', htc), ('our own image', fw)):
@@ -302,7 +353,57 @@ def main():
     r.xfer(b'\\RESET'); r.run()
     check('\\RESET -> system reset', r.reset)
     print(f'flash ops: {sum(1 for o in r.flash_ops if o[0] == "e")} erases, {sum(1 for o in r.flash_ops if o[0] == "w")} writes, all inside staging')
-    print(f'stack used: {r.max_sp_used} B')
+    print(f'stack used: {r.max_sp_used} B, {r.wfe_n} sleeps')
+    check('the CPU slept (WFE) between passes', r.wfe_n > 0)
+    print('no_sleep: a crash boot, or a running watchdog that pauses in sleep, neither sleeps nor duty-cycles')
+    def boot_run(setup):
+        # boot, link up (t > 1 s), then past the 10 s of listening all the time: sleeps, and radio disables /
+        # HFXO stops (the duty cycle) after the link came up
+        c = Radio(fw); setup(c)
+        ok = len(c.cmd(b'X', 0x58)) == 5
+        c.t_us = 3_000_000
+        for _ in range(10): c.xfer(b'\x00')
+        up = list(c.hf); c.t_us += 15_000_000
+        for _ in range(40): c.xfer(b'\x00'); c.t_us += 5_000
+        ok = ok and len(c.cmd(b'X', 0x58)) == 5
+        return ok, c.wfe_n, c.hf[3] - up[3], c.hf[1] - up[1], c.hf[2] > 0
+    RESETREAS, WDT_RUN, WDT_CFG = 0x40000400, 0x40010400, 0x4001050C
+    cases = (('clean boot (control)', lambda c: None, True),
+             ('watchdog reset (RESETREAS DOG)', lambda c: c.w32(RESETREAS, 1 << 1), False),
+             ('lockup reset (RESETREAS LOCKUP)', lambda c: c.w32(RESETREAS, 1 << 3), False),
+             ("bootloader's watchdog running, pauses in sleep (CONFIG 0)", lambda c: (c.w32(WDT_RUN, 1), c.w32(WDT_CFG, 0)), False),
+             ("bootloader's watchdog running, runs in sleep (CONFIG 1, control)", lambda c: (c.w32(WDT_RUN, 1), c.w32(WDT_CFG, 1)), True))
+    for label, setup, sleeps in cases:
+        ok, wfe, dis, hfstop, rx = boot_run(setup)
+        cycled = dis > 0 and (hfstop > 0 if IDX else hfstop == 0)
+        if sleeps: check(f'{label}: answers, sleeps ({wfe} WFE), duty-cycles', ok and rx and wfe > 0 and cycled)
+        else: check(f'{label}: answers, listening, no WFE, no duty cycle', ok and rx and wfe == 0 and dis == 0 and hfstop == 0)
+    print('no_sleep sticks across resets until a power-on (.noinit latch)')
+    def reboot(prev, resetreas):                        # a reset keeps RAM (.noinit); a power-on doesn't matter here,
+        c = Radio(fw)                                   # RESETREAS 0 is what clears the latch
+        c.mu.mem_write(0x20000000, bytes(prev.mu.mem_read(0x20000000, 0x10000)))
+        c.w32(RESETREAS, resetreas)
+        ok = len(c.cmd(b'X', 0x58)) == 5
+        c.t_us = 3_000_000
+        for _ in range(10): c.xfer(b'\x00')
+        return c, ok
+    c, ok0 = reboot(Radio(fw), 1 << 1)                  # watchdog reset: latched
+    c, ok1 = reboot(c, 1 << 2)                          # then a soft reset (SREQ: \RESET, an install)
+    s1 = c.wfe_n
+    c, ok2 = reboot(c, 1 << 0)                          # a pin reset
+    s2 = c.wfe_n
+    c, ok3 = reboot(c, 0)                               # power-on: cleared
+    check(f'after a crash: soft reset {s1} WFE, pin reset {s2} WFE; power-on sleeps ({c.wfe_n} WFE)',
+          ok0 and ok1 and ok2 and ok3 and s1 == 0 and s2 == 0 and c.wfe_n > 0)
+    print('the USB update on a crash boot (no_sleep): stage the stock image, commit, install request')
+    c = Radio(fw); c.w32(RESETREAS, 1 << 1)
+    c.t_us = 3_000_000; c.xfer(b'\x00')                # (the link up, as on a device left on)
+    img = htc + b'\xff' * (-len(htc) % 56)
+    ok = c.cmd(b'Y', ACK('Y')) == AB('Y') + b'\x00'
+    for off in range(0, len(img), 56): ok = ok and c.cmd(b'Z' + img[off:off + 56], ACK('Z')) == AB('Z') + b'\x00'
+    ok = ok and bytes(c.mu.mem_read(STAGE, len(htc))) == htc
+    ok = ok and c.cmd(b'[' + radio_signature(htc), ACK('[')) == AB('[') + b'\x00'
+    check(f'crash boot: Y/Z/[ stage and commit ({len(htc)} B), no WFE', ok and c.wfe_n == 0)
     print('ALL OK')
 
 if __name__ == '__main__':

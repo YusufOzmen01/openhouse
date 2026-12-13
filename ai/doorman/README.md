@@ -84,7 +84,8 @@ SteamVR and our tools compare them):
 * dongle: `DONGLE_FW_VERSION` in `dongle-fw/src/dongle.h` (0x0004)
 * radio: `DML_VERSION` in `common/doorman_link.h`, one per target: Index `0x6A0000xx` (kept above
   Valve's 0x5D27B2A9 so nothing "updates" it back), Tracker 1.0 `0x0A0000xx`. Released:
-  Index 0x6A000012, Tracker 1.0 0x0A000008.
+  Index 0x6A000012, Tracker 1.0 0x0A000008. A test image you hand out gets its own number, so it can't be taken
+  for a release: `make TARGET=idx EXTRA=-DDML_VERSION_IDX=0x6A00F039u` (`common/doorman_versions.h`).
 
 ## Documents
 

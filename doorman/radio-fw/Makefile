@@ -5,6 +5,7 @@
 #                    install: lighthouse_watchman_update -s <serial> --target=nrf52 build-idx/radio_idx.fw
 #   make TARGET=fake Pro Micro (nRF52840) as a test device: synthetic LH2 load, no main MCU (DML_FAKE)
 #                    -> build-fake/radio_fake_sd.uf2 / radio_fake_nosd.uf2 (by the board's UF2 bootloader)
+#   EXTRA=-DDML_VERSION_IDX=0x6A00F039u  a test build with its own version (tell it from the release)
 #   DIAG=1           dev build: staging counters + SPI trace (tools/air_update.py info / trace)
 MDK = ../third_party/nrfx/mdk
 COMMON = -mthumb -Os -g -ffunction-sections -fdata-sections -Wall -Wextra -std=gnu11 \
@@ -24,14 +25,14 @@ LD = radio_fake_sd.ld
 OUT = $(B)/radio_fake_sd.uf2 $(B)/radio_fake_nosd.uf2
 else ifeq ($(TARGET),idx)
 B = build-idx
-CFLAGS = -mcpu=cortex-m4 $(COMMON) -DNRF52832_XXAA -DDML_IDX
+CFLAGS = -mcpu=cortex-m4 $(COMMON) -DNRF52832_XXAA -DDML_IDX $(EXTRA)
 SRCS = src/main.c src/startup.c
 LD = radio_idx.ld
 FIX = --idx
 OUT = $(B)/radio.bin $(B)/radio_idx.fw
 else
 B = build
-CFLAGS = -mcpu=cortex-m0 $(COMMON) -DNRF51 -DNRF51822_XXAB
+CFLAGS = -mcpu=cortex-m0 $(COMMON) -DNRF51 -DNRF51822_XXAB $(EXTRA)
 SRCS = src/main.c src/startup.c $(MDK)/system_nrf51.c
 LD = radio.ld
 FIX =
