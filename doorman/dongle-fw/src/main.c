@@ -373,6 +373,11 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
     case CMD_BANK_COMMIT: {
         const uint32_t b = other_bank();
         if (!upd_open || bank_crc32((const uint8_t *)(b + BANK_IMAGE_OFS), upd_size) != upd_crc) { st = ST_BAD_ARG; break; }
+        /* SECURITY (openhouse review #3 - unsigned USB flash): bank_signed() is only enforced when
+           upd_remote || cmd_remote, i.e. for over-the-air updates. Over USB both are false, so only the
+           CRC32 above is checked -- that is integrity, not authenticity, and does not establish a trusted
+           source. This is a second unsigned-flash path over USB alongside the DFU route (#2). Suggest
+           enforcing bank_signed on the USB path too in release builds (OHSIGN_ENFORCE). */
         if ((upd_remote || cmd_remote) && !bank_signed(b)) { upd_open = 0; st = ST_UNSIGNED; break; }   /* never bootable */
         const bank_header_t *cur = (const bank_header_t *)running_bank();
         const bank_header_t h = { BANK_MAGIC, cur->seq + 1, upd_size, upd_crc, cur->origin };   /* same stub payload chain */
@@ -383,6 +388,13 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
         put32(d, h.seq);
         break;
     }
+    /* SECURITY (openhouse review #1 - key extraction): this read-memory command is reachable over USB
+       with no authorization (any process that can open the HID device). The range check below permits all
+       of flash, which includes the pairing page (PAIR_PAGE / KMAGIC "OHKS" in link.c) holding the dongle
+       secret plus each device's id and epoch. Every per-device link key is BLAKE2s(secret, ...), so one
+       unauthenticated USB read can dump the secret and let an attacker derive every paired device's 128-bit
+       key -- defeating "only its own dongle can change a device". Suggest excluding the pairing page (and
+       UICR) from the readable range, or dropping/gating 0x7D in release builds. */
     case 0x7D: {                                /* read memory: [addr u32][n <= 56]; flash, UICR, FICR, RAM */
         uint32_t a; memcpy(&a, in + 2, 4);
         uint8_t n = in[6] > 56 ? 56 : in[6];
@@ -405,6 +417,12 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
         put32(d + 52, NRF_CLOCK->HFCLKSTAT);
         break;
     case CMD_ECHO: memcpy(d, in + 2, len - 2 > 61 ? 61 : len - 2); break;
+    /* SECURITY (openhouse review #2 - BadUSB): CMD_DFU_UF2 / CMD_DFU_SERIAL reach enter_bootloader() via
+       do_action() with no authentication or physical confirmation. Any process with USB HID access can put
+       the dongle in DFU and flash arbitrary firmware (USB installs are not signature-checked). Note that
+       remote_run() already whitelists only CMD_INFO + signed CMD_BANK_* over the air; the same gating is not
+       applied here on the USB path. Suggest a signed-command check or a physical button press before DFU.
+       Worst case: firmware that enumerates as a USB keyboard and persists across an OS reinstall. */
     case CMD_DFU_UF2: case CMD_DFU_SERIAL: case CMD_RESET: case CMD_CRASH_TEST:
         *action = in[0]; d[0] = len > 2 ? in[2] : 0; break;   /* after the reply has gone out */
     case CMD_CLEAR_CRASH: crash->magic = 0; NRF_POWER->GPREGRET2 = 0; break;

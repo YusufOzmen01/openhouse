@@ -8,6 +8,14 @@ Tracker 1.0's nRF51. So nobody else can update a device or put it in its bootloa
 dongle, not a stray nRF. Over USB nothing changes. Radio updates aren't signed: whoever has the dongle can flash any
 build to the devices paired to it.
 
+<!-- SECURITY (openhouse review #5 - plaintext pairing key): the 128-bit link key is sent in the clear at
+     pairing, so a radio capture of the ~1s exchange can obtain it and then forge valid key-tagged commands to
+     that device. X25519 was too slow for the Tracker 1.0 nRF51, but newer nRF52 devices (Index controllers,
+     Tracker 2.0/3.0) could do the exchange, with plaintext fallback limited to nRF51. -->
+<!-- SECURITY (openhouse review #6 - untagged downlink, question): everyday downlink to the main MCU is not
+     key-tagged. Permanent-change radio ops (Y/Z/[ updates, U bootloader, k) are in the tagged protected set
+     and look covered; open question is whether any untagged command can cause a persistent change
+     (flash-stored settings, pairing info, config surviving a reboot). If all transient, minor. -->
 The key is handed over plainly (`w`). Someone recording the air at the moment a device gets its key could learn it;
 that was judged unlikely enough. X25519 (an exchange nobody listening learns from) held the nRF51 radio for most of
 a second, and the Tracker 1.0's main MCU took the silent radio for dead: red light, off.

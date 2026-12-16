@@ -126,6 +126,13 @@ fs::path DownloadLatestPackage(const std::function<void(float, const std::string
     status(0, "Downloading " + *tag);
     Download(url, archive, status);
   }
+  // SECURITY (openhouse review #4 - supply chain): the downloaded package is unpacked and the installer
+  // inside is run below with no signature or checksum verification. ohsign/Ed25519 is only enforced
+  // on-dongle for OTA bank updates; nothing PC-side verifies the release here, and the installer exe /
+  // package aren't covered at all. This matters more with multiple people able to merge or publish, or a
+  // compromised/phished account: a single poisoned release auto-installs for every user and chains into
+  // the USB firmware issues (#1-#3). Suggest signing the release package (ohsign) and verifying it here
+  // before unpacking/running, plus code-signing the Windows exe.
   status(1, "Unpacking");
 #ifdef _WIN32
   // Windows 10 and newer come with tar, which reads zips.
