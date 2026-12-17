@@ -270,10 +270,9 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
   State& s = state_;
   auto finite = [](double v) { return std::isfinite(v) ? std::clamp(float(v), 0.f, 1.f) : 0.f; };
   const float fingers[4] = {finite(in.fingerIndex), finite(in.fingerMiddle), finite(in.fingerRing), finite(in.fingerPinky)};
-  static constexpr float kBias[4] = {0.5f, 0.25f, 0.3f, 0.3f};
   for (int f = 0; f < 4; ++f) {
-    Spring(fingers[f], dt, 250, &s.curl[f], &s.curlV[f]);
-    Spring(Bias(fingers[f], kBias[f]), dt, 250, &s.fist[f], &s.fistV[f]);
+    Spring(fingers[f], dt, fingerOmega_, &s.curl[f], &s.curlV[f]);
+    Spring(Bias(fingers[f], fistBias_[size_t(f)]), dt, fingerOmega_, &s.fist[f], &s.fistV[f]);
   }
   // The open hand at rest, by how the controller is held (0x27ff20's end, from the pose 0x27fcb0 keeps):
   // the hand frame is the controller's turned 44 deg about -x (cos/sin 22 deg: 0.927, 0.375). Its +z
@@ -290,7 +289,7 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
   s.trigger = finite(in.trigger);
   // Pulling the trigger closes the index all the way without the controller; on a wand,
   // which has no finger sensors, as far as it's pulled.
-  Spring(indexFromTrigger_ ? s.trigger : s.trigger > 0 ? 1.f : s.fist[0], dt, 250, &s.indexClose, &s.indexCloseV);
+  Spring(indexFromTrigger_ ? s.trigger : s.trigger > 0 ? 1.f : s.fist[0], dt, fingerOmega_, &s.indexClose, &s.indexCloseV);
   const float force = finite(in.gripForce);
   s.squeeze = force > 0 ? Bias(std::min(1.f, force), 0.8f) : 0.f;
   // The thumb's close-clip time follows index and middle (0x2803ed..0x2804b7): it

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "base_channels.hpp"
+#include "common/finger_calibration.hpp"
 #include "log_view.hpp"
 #include "telemetry_client.hpp"
 #include "views.hpp"
@@ -23,6 +24,7 @@ namespace openhouse::overlay {
 class Ui {
  public:
   explicit Ui(int port);
+  ~Ui();
   // k: the pixel font at 13 * k px (sharp at whole multiples), sizes to match.
   static void SetUpImGui(float k);
   void SetLogo(uint64_t texture) { logo_ = texture; }  // an ImTextureID (GL texture)
@@ -44,10 +46,12 @@ class Ui {
   void SaveSettings() const;
 
  private:
-  enum class Page { Overview, Devices, Bases, Dongles, Map, Settings, Debug, About };
+  enum class Page { Overview, Devices, Fingers, Bases, Dongles, Map, Settings, Debug, About };
   void Sidebar(float height);
   void Overview();
   void Devices();
+  void Fingers();
+  void PollFingerDiag(double now);
   void Bases();
   void BaseChannelControls(const viewer::Base& base);
   void PollBaseChannels();
@@ -113,6 +117,26 @@ class Ui {
   UpdateCheck update_;
   Page page_ = Page::Overview;
   std::string selectedDevice_, selectedBase_, renameSerial_;
+  std::string selectedFingerDevice_;
+  bool fingerAdvanced_ = false;
+  bool fingerDiagEnabled_ = false;
+  double fingerMapLastChange_ = 0;
+  uint64_t fingerMapFrames_ = 0;
+  bool fingerMapReceived_ = false;
+  std::string fingerDiagMode_ = "norm";
+  bool fingerFlipGrip_ = false;
+  std::string fingerDiagLeasedSerial_, fingerDiagLeasedMode_ = "off";
+  double fingerDiagNextLease_ = 0;
+  std::map<std::string, lh::ControllerFingerCalibration> fingerDrafts_;
+  std::string fingerEditingSerial_;
+  int fingerWizardStep_ = 0;  // 1..3 range calibration, 4..8 finger separation
+  std::array<std::array<double, 4>, 4> fingerSingle_{};
+  std::string separationMessage_;
+  std::string fingerWizardSerial_;
+  double fingerWizardUntil_ = 0;
+  std::array<double, 4> fingerWizardPeak_{}, fingerOpen_{}, fingerRelaxed_{};
+  int fingerSamples_ = 0;
+  std::string pendingHwCalAction_, pendingHwCalLabel_;
   std::array<char, 256> trackerName_{};
   std::function<bool(const char*, uint64_t)> nameKeyboard_;
   uint64_t renameConnection_ = 0, renameEdit_ = 0;

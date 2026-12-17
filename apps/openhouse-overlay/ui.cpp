@@ -193,8 +193,14 @@ Ui::Ui(int port) : client_(port) {
   if (const char* page = std::getenv("OPENHOUSE_OVERLAY_PAGE")) {
     const std::string p = page;
     if (p == "confirm") { offered_ = true; confirm_ = true; }  // the confirmation popup instead of the first one
-    page_ = p == "devices" ? Page::Devices : p == "bases" ? Page::Bases : p == "dongles" ? Page::Dongles : p == "map" ? Page::Map
+    page_ = p == "devices" ? Page::Devices : p == "fingers" ? Page::Fingers : p == "bases" ? Page::Bases : p == "dongles" ? Page::Dongles : p == "map" ? Page::Map
           : p == "settings" ? Page::Settings : p == "debug" ? Page::Debug : p == "about" ? Page::About : Page::Overview;
+  }
+}
+
+Ui::~Ui() {
+  if (!fingerDiagLeasedSerial_.empty() && fingerDiagLeasedMode_ != "off" && client_.Connected()) {
+    client_.SendCommand(json{{"cmd", "fingerDiag"}, {"serial", fingerDiagLeasedSerial_}, {"mode", "off"}}.dump());
   }
 }
 
@@ -246,11 +252,14 @@ void Ui::Poll(double now) {
   now_ = now;
   client_.Poll(now);
   PollBaseChannels();
+  PollFingerDiag(now);
   CheckInterference(client_.Current());
   CheckBaseWaking(client_.Current());
   for (const auto& r : client_.TakeReplies()) {
     const auto it = pending_.find(r.id);
-    const std::string what = it == pending_.end() ? "command" : it->second;
+    // Touch-map lease renewals don't represent user actions.
+    if (it == pending_.end() && r.ok) continue;
+    const std::string what = it == pending_.end() ? TR("Live touch map") : it->second;
     if (it != pending_.end()) pending_.erase(it);
     if (r.ok) Toast(what);
     else Toast(r.error.empty() ? lh::i18n::Fmt(TR("%s failed"), what.c_str()) : lh::i18n::Fmt(TR("%s failed: %s"), what.c_str(), r.error.c_str()), true);
@@ -275,6 +284,7 @@ void Ui::Draw(float width, float height) {
   switch (page_) {
     case Page::Overview: Overview(); break;
     case Page::Devices: Devices(); break;
+    case Page::Fingers: Fingers(); break;
     case Page::Bases: Bases(); break;
     case Page::Dongles: Dongles(); break;
     case Page::Map: Map(); break;
@@ -318,9 +328,10 @@ void Ui::Sidebar(float height) {
   using lh::ui::Icon;
   struct Item { Page page; const char* label; Icon icon; };
   const Item items[] = {{Page::Overview, TR("Overview"), Icon::Overview}, {Page::Devices, TR("Devices"), Icon::Tracker},
-                               {Page::Bases, TR("Base stations"), Icon::BaseStation}, {Page::Dongles, TR("Dongles"), Icon::Dongle},
-                               {Page::Map, TR("Room map"), Icon::Map},          {Page::Settings, TR("Settings"), Icon::Settings},
-                               {Page::Debug, TR("Debug"), Icon::Debug},         {Page::About, TR("About"), Icon::About}};
+                               {Page::Fingers, TR("Fingers"), Icon::Hand},       {Page::Bases, TR("Base stations"), Icon::BaseStation},
+                               {Page::Dongles, TR("Dongles"), Icon::Dongle},     {Page::Map, TR("Room map"), Icon::Map},
+                               {Page::Settings, TR("Settings"), Icon::Settings}, {Page::Debug, TR("Debug"), Icon::Debug},
+                               {Page::About, TR("About"), Icon::About}};
   // Tall rows (easy to hit with a laser pointer), as tall as fits above the room actions.
   const float gap = 4 * lh::ui::Scale();
   const float bottom = ImGui::GetTextLineHeightWithSpacing() * 2.2f + ImGui::GetFrameHeight() * 1.25f * 3 +
@@ -777,6 +788,16 @@ void Ui::Devices() {
     }
   }
   ImGui::SeparatorText(TR("Actions"));
+  const bool isIndexController = d->role == "controller" &&
+                                 (d->controllerType == "index" || d->model.find("Knuckles") != std::string::npos ||
+                                  d->model.find("Index") != std::string::npos);
+  if (isIndexController) {
+    if (BigButton(TR("Finger tracking & calibration"))) {
+      selectedFingerDevice_ = d->serial;
+      page_ = Page::Fingers;
+    }
+    Tip(TR("Inspect touch sensors, 42-pad capacitive array and personalize finger tracking"));
+  }
   const bool canBuzz = d->role != "hmd" && d->connected;
   ImGui::BeginDisabled(!canBuzz);
   if (BigButton(TR("Vibrate"))) Send(json{{"cmd", "identify"}, {"serial", d->serial}}.dump(), lh::i18n::Fmt(TR("Identify %s"), d->serial.c_str()));

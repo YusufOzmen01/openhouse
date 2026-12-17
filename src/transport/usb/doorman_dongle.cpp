@@ -1457,6 +1457,17 @@ void DoormanDongle::StartConfigFetch(int slot) {
   });
 }
 
+int DoormanDongle::ReadDeviceFeature(const DeviceId& serial, uint8_t* data, size_t size) {
+  int slot = -1;
+  {
+    std::lock_guard lock(mutex_);
+    if (!opened_) return -1;
+    for (const auto& e : eps_)
+      if (e.serial == serial && e.kind == EndpointKind::Imu) { slot = e.iface; break; }
+  }
+  return slot < 0 ? -1 : FeatureRead(slot, data, size);
+}
+
 int DoormanDongle::FeatureRead(int slot, uint8_t* data, size_t size) {
   auto w = std::make_shared<FeatureWait>();
   w->slot = slot;

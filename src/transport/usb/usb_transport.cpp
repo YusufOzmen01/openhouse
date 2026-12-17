@@ -1,6 +1,7 @@
 #include <cstdarg>
 #include <array>
 #include "usb_transport.hpp"
+#include "common/finger_console.hpp"
 #include "common/thread_priority.hpp"
 #include "hid_list.hpp"
 
@@ -435,6 +436,7 @@ void UsbTransport::Enumerate(bool startup) {
       decoder_.AddEndpoint(o.info);
       if (o.wantVersion) RequestVersion(o);
       if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
+      NoteConsoleEndpoint(o, true);
       open_.push_back(o);
     } else {
       std::lock_guard lock(pendingMutex_);
@@ -501,6 +503,10 @@ bool UsbTransport::Start() {
   capture_.SetRecent(opts_.recentCapture ? 60 : 0, 6);  // 5-6 minutes
   nextEp_ = 0;
   stop_ = false;
+  {
+    std::lock_guard lock(diagMutex_);
+    diagStop_ = false;
+  }
   {
     // Steam's watchdog (this driver, loaded in Steam) may be mid-query on a dongle: two
     // processes' device-info requests at once wedge it, and the next HID read here then
@@ -1054,9 +1060,21 @@ void UsbTransport::ProbeMain() {
 }
 
 void UsbTransport::Stop() {
+  {
+    std::lock_guard lock(diagMutex_);
+    diagStop_ = true;
+    diagWantedMode_ = "off";
+    diagLeaseUntil_ = 0.0;
+  }
+  diagCv_.notify_all();
+  if (diagThread_.joinable()) diagThread_.join();
   stop_ = true;
   if (probe_.joinable()) probe_.join();
   if (thread_.joinable()) thread_.join();
+  {
+    std::lock_guard lock(diagMutex_);
+    consoleEndpoints_.clear();
+  }
   decoder_.Stop();   // what the reader queued is decoded; from here sink calls run inline
   // Opens still stuck on a device: a while for them to give up (each HID call does, in the end).
   for (int i = 0; i < 100 && openWorkers_ > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1200,6 +1218,7 @@ void UsbTransport::Run() {
         decoder_.AddEndpoint(o.info);
         if (o.wantVersion) RequestVersion(o);
         if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
+        NoteConsoleEndpoint(o, true);
         open_.push_back(o);
       }
     }
@@ -1432,6 +1451,7 @@ void UsbTransport::Run() {
       hid_close(it->dev);
       decoder_.RemoveEndpoint(it->info.ep);
       if (it->info.kind == EndpointKind::Imu && it->receiver.empty()) doormanCarriers_.RemoveWired(it->info.serial);
+      NoteConsoleEndpoint(*it, false);
       {
         std::lock_guard lock(pathsMutex_);
         paths_.erase(it->path);
@@ -1439,6 +1459,337 @@ void UsbTransport::Run() {
       it = open_.erase(it);
     }
     if (HostNow() - passStart < 0.0005) platform::SleepFor(std::chrono::milliseconds(1));
+  }
+}
+
+void UsbTransport::NoteConsoleEndpoint(const Open& o, bool added) {
+  if (o.info.serial.empty()) return;
+  const bool wired = o.info.kind == EndpointKind::Imu && o.receiver.empty();
+  const bool wireless = o.info.kind == EndpointKind::Wireless;
+  if (!wired && !wireless) return;
+  std::lock_guard lock(diagMutex_);
+  auto& ep = consoleEndpoints_[o.info.serial];
+  if (added) {
+    if (wired) ep.wiredPath = o.path;
+    else if (wireless) ep.wirelessPath = o.path;
+  } else {
+    if (wired && ep.wiredPath == o.path) ep.wiredPath.clear();
+    if (wireless && ep.wirelessPath == o.path) ep.wirelessPath.clear();
+    if (ep.wiredPath.empty() && ep.wirelessPath.empty()) consoleEndpoints_.erase(o.info.serial);
+  }
+}
+
+void UsbTransport::EnsureDiagThreadLocked() {
+  if (!diagStop_ && !stop_ && !diagThread_.joinable()) {
+    diagThread_ = std::thread([this] { DiagMain(); });
+  }
+}
+
+bool UsbTransport::SetFingerDiagnosticMode(const std::string& serial, const std::string& mode, std::string* error) {
+  if (mode != "off" && mode != "norm" && mode != "cal" && mode != "raw") {
+    if (error) *error = "unknown diagnostic mode " + mode;
+    return false;
+  }
+  std::lock_guard lock(diagMutex_);
+  if (stop_ || diagStop_) {
+    if (error) *error = "transport stopped";
+    return false;
+  }
+  if (mode == "off") {
+    if (diagWantedSerial_ == serial || serial.empty()) {
+      diagWantedMode_ = "off";
+      diagLeaseUntil_ = 0.0;
+    }
+    if (auto it = fingerDiags_.find(serial); it != fingerDiags_.end()) {
+      it->second.mode = "off";
+      it->second.active = false;
+    }
+  } else {
+    diagWantedSerial_ = serial;
+    diagWantedMode_ = mode;
+    diagLeaseUntil_ = HostNow() + 3.5;
+    auto& state = fingerDiags_[serial];
+    if (state.mode != mode) state.active = false;
+    state.mode = mode;
+  }
+  EnsureDiagThreadLocked();
+  diagCv_.notify_all();
+  return true;
+}
+
+bool UsbTransport::RunFingerConsoleAction(const std::string& serial, const std::string& action, std::string* error) {
+  std::string cmd, label;
+  if (action == "fingers_save_cal") { cmd = "fingers save_cal"; label = "Saved finger calibration"; }
+  else if (action == "fingers_clear_cal") { cmd = "fingers clear_cal"; label = "Cleared finger calibration"; }
+  else if (action == "trackpad_save_cal") { cmd = "trackpad save_cal"; label = "Saved trackpad calibration"; }
+  else if (action == "trackpad_clear_cal") { cmd = "trackpad clear_cal"; label = "Cleared trackpad calibration"; }
+  else if (action == "controller_adc") { cmd = "controller"; label = ""; }
+  else {
+    if (error) *error = "unsupported console action " + action;
+    return false;
+  }
+  std::lock_guard lock(diagMutex_);
+  if (stop_ || diagStop_) {
+    if (error) *error = "transport stopped";
+    return false;
+  }
+  if (diagActions_.size() < 16) diagActions_.push_back({serial, cmd, label});
+  EnsureDiagThreadLocked();
+  diagCv_.notify_all();
+  return true;
+}
+
+std::map<std::string, FingerDiagState> UsbTransport::FingerDiagnostics() const {
+  std::lock_guard lock(diagMutex_);
+  return fingerDiags_;
+}
+
+void UsbTransport::DiagMain() {
+  std::string openPath;
+  hid_device* hidDev = nullptr;
+  auto closeHid = [&] {
+    if (hidDev) { hid_close(hidDev); hidDev = nullptr; }
+    openPath.clear();
+  };
+
+  auto openFor = [&](const std::string& serial, std::shared_ptr<DoormanDongle>* outDoorman, bool* isWatchman) -> bool {
+    *outDoorman = nullptr;
+    *isWatchman = false;
+    std::string wired, wireless;
+    {
+      std::lock_guard lock(diagMutex_);
+      if (const auto it = consoleEndpoints_.find(serial); it != consoleEndpoints_.end()) {
+        wired = it->second.wiredPath;
+        wireless = it->second.wirelessPath;
+      }
+    }
+    if (!wired.empty()) {
+      if (openPath != wired || !hidDev) {
+        closeHid();
+        hidDev = hid_open_path(wired.c_str());
+        if (hidDev) openPath = wired;
+      }
+      return hidDev != nullptr;
+    }
+    for (const auto& d : DoormanDongles()) {
+      for (const auto& s : d->Connected()) {
+        if (s == serial) {
+          closeHid();
+          *outDoorman = d;
+          return true;
+        }
+      }
+    }
+    if (!wireless.empty()) {
+      *isWatchman = true;
+      if (openPath != wireless || !hidDev) {
+        closeHid();
+        hidDev = hid_open_path(wireless.c_str());
+        if (hidDev) openPath = wireless;
+      }
+      return hidDev != nullptr;
+    }
+    closeHid();
+    return false;
+  };
+
+  auto sendLine = [&](const std::string& serial, const std::string& cmd) -> bool {
+    if (cmd.empty() || cmd.size() > 59) return false;
+    std::shared_ptr<DoormanDongle> doorman;
+    bool watchman = false;
+    if (!openFor(serial, &doorman, &watchman)) return false;
+    const std::string line = cmd + "\r";
+    if (doorman) {
+      std::array<uint8_t, 64> rep{};
+      rep[0] = 0x21;
+      rep[1] = 0x00;
+      rep[2] = uint8_t(line.size());
+      std::memcpy(rep.data() + 3, line.data(), line.size());
+      const char* st = "";
+      return doorman->Command(serial, rep, &st, 3 + line.size());
+    }
+    unsigned char buf[65] = {};
+    buf[0] = 0x21;
+    buf[1] = 0x00;
+    buf[2] = uint8_t(line.size());
+    std::memcpy(buf + 3, line.data(), line.size());
+    const int tries = watchman ? 25 : 5;
+    for (int i = 0; i < tries; ++i) {
+      int n = hid_send_feature_report(hidDev, buf, 65);
+      if (n < 0) n = hid_send_feature_report(hidDev, buf, 64);
+      if (n >= 0) return true;
+      platform::SleepFor(std::chrono::milliseconds(8));
+    }
+    return false;
+  };
+
+  auto drainChunks = [&](const std::string& serial, int maxChunks, std::string* outText) -> bool {
+    std::shared_ptr<DoormanDongle> doorman;
+    bool watchman = false;
+    if (!openFor(serial, &doorman, &watchman)) return false;
+    for (int i = 0; i < maxChunks; ++i) {
+      uint8_t buf[65] = {};
+      buf[0] = 0x21;
+      int n = -1;
+      if (doorman) {
+        n = doorman->ReadDeviceFeature(serial, buf, 64);
+      } else {
+        const int tries = watchman ? 15 : 3;
+        for (int t = 0; t < tries; ++t) {
+          buf[0] = 0x21;
+          n = hid_get_feature_report(hidDev, buf, sizeof buf);
+          if (n >= 3) break;
+          platform::SleepFor(std::chrono::milliseconds(6));
+        }
+      }
+      if (n < 3) break;
+      uint8_t len = buf[2];
+      if (len == 0) break;
+      if (3 + int(len) > n) len = uint8_t(n - 3);
+      outText->append(reinterpret_cast<const char*>(buf + 3), len);
+    }
+    return true;
+  };
+
+  std::string activeSerial;
+  std::string activeMode = "off";
+  std::string streamBuf;
+  double lastAdcPoll = 0.0;
+
+  auto stopActive = [&] {
+    if (activeMode == "off" || activeSerial.empty()) return;
+    const std::string cmd = "fingers debug_" + activeMode;
+    sendLine(activeSerial, cmd);
+    platform::SleepFor(std::chrono::milliseconds(55));
+    std::string sink;
+    drainChunks(activeSerial, 20, &sink);
+    platform::SleepFor(std::chrono::milliseconds(40));
+    std::string verify;
+    drainChunks(activeSerial, 8, &verify);
+    if (finger_console::ConsumePadBlocks(verify, nullptr) > 0) {
+      sendLine(activeSerial, cmd);
+      platform::SleepFor(std::chrono::milliseconds(45));
+      drainChunks(activeSerial, 20, &sink);
+    }
+    {
+      std::lock_guard lock(diagMutex_);
+      if (auto it = fingerDiags_.find(activeSerial); it != fingerDiags_.end()) {
+        it->second.active = false;
+        if (diagWantedSerial_ != activeSerial || diagWantedMode_ == "off") it->second.mode = "off";
+      }
+    }
+    activeMode = "off";
+    activeSerial.clear();
+    streamBuf.clear();
+  };
+
+  for (;;) {
+    std::string wantSerial, wantMode;
+    double leaseUntil = 0.0;
+    std::vector<PendingConsoleAction> actions;
+    bool stopping = false;
+    {
+      std::unique_lock lock(diagMutex_);
+      const double now = HostNow();
+      if (!diagStop_ && !stop_ && diagActions_.empty() && activeMode == "off" &&
+          (diagWantedMode_ == "off" || now >= diagLeaseUntil_)) {
+        diagCv_.wait_for(lock, std::chrono::milliseconds(500));
+      }
+      stopping = diagStop_ || stop_;
+      wantSerial = diagWantedSerial_;
+      wantMode = diagWantedMode_;
+      leaseUntil = diagLeaseUntil_;
+      actions.swap(diagActions_);
+    }
+
+    if (stopping) {
+      stopActive();
+      closeHid();
+      return;
+    }
+
+    const double now = HostNow();
+    if (wantMode != "off" && now >= leaseUntil) {
+      std::lock_guard lock(diagMutex_);
+      if (now >= diagLeaseUntil_) wantMode = diagWantedMode_ = "off";
+    }
+
+    for (const auto& act : actions) {
+      const bool pauseStream = activeMode != "off" && activeSerial == act.serial;
+      if (pauseStream) {
+        sendLine(activeSerial, "fingers debug_" + activeMode);
+        platform::SleepFor(std::chrono::milliseconds(40));
+        std::string flush;
+        drainChunks(act.serial, 20, &flush);
+      }
+      const bool ok = sendLine(act.serial, act.cmd);
+      platform::SleepFor(std::chrono::milliseconds(120));
+      std::string reply;
+      drainChunks(act.serial, 24, &reply);
+      {
+        std::lock_guard lock(diagMutex_);
+        auto& st = fingerDiags_[act.serial];
+        finger_console::ParseControllerAdc(reply, &st);
+        if (!act.label.empty()) st.lastAction = ok ? act.label : ("Failed: " + act.label);
+      }
+      if (pauseStream) {
+        sendLine(activeSerial, "fingers debug_" + activeMode);
+      }
+    }
+
+    if (activeMode != "off" && (wantMode != activeMode || wantSerial != activeSerial)) {
+      stopActive();
+    }
+
+    if (wantMode != "off" && !wantSerial.empty() && activeMode == "off") {
+      std::string flush;
+      drainChunks(wantSerial, 20, &flush);
+      if (sendLine(wantSerial, "fingers debug_" + wantMode)) {
+        activeSerial = wantSerial;
+        activeMode = wantMode;
+        streamBuf.clear();
+        lastAdcPoll = 0.0;
+      } else {
+        platform::SleepFor(std::chrono::milliseconds(150));
+        continue;
+      }
+    }
+
+    if (activeMode != "off" && !activeSerial.empty()) {
+      if (now - lastAdcPoll >= 0.6) {
+        sendLine(activeSerial, "controller");
+        lastAdcPoll = now;
+      }
+      std::string chunk;
+      const bool ok = drainChunks(activeSerial, 14, &chunk);
+      if (!ok) {
+        {
+          std::lock_guard lock(diagMutex_);
+          if (auto it = fingerDiags_.find(activeSerial); it != fingerDiags_.end()) it->second.active = false;
+        }
+        activeMode = "off";
+        activeSerial.clear();
+        streamBuf.clear();
+        platform::SleepFor(std::chrono::milliseconds(150));
+        continue;
+      }
+      if (!chunk.empty()) {
+        streamBuf += chunk;
+        std::array<int, 42> latest{};
+        const int blocks = finger_console::ConsumePadBlocks(streamBuf, &latest);
+        std::lock_guard lock(diagMutex_);
+        auto& st = fingerDiags_[activeSerial];
+        st.mode = activeMode;
+        finger_console::ParseControllerAdc(chunk, &st);
+        if (blocks > 0) {
+          st.pads = latest;
+          st.frames += uint64_t(blocks);
+          st.updatedAt = HostNow();
+          st.active = true;
+        }
+      }
+      platform::SleepFor(std::chrono::milliseconds(35));
+    }
   }
 }
 

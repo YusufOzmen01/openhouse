@@ -410,6 +410,7 @@ if(LH_BUILD_VIEWER)
     # OpenVR client library is loaded from the SteamVR install at run time (not linked/shipped).
     if(OPENVR_INCLUDE_DIR)
       add_executable(openhouse-overlay WIN32 apps/openhouse-overlay/main.cpp apps/openhouse-overlay/ui.cpp
+                     apps/openhouse-overlay/fingers_page.cpp
                      apps/openhouse-overlay/base_channels.cpp
                      apps/openhouse-overlay/openvr_runtime.cpp apps/openhouse-overlay/update_check.cpp
                      apps/openhouse-overlay/driver_check.cpp
@@ -452,6 +453,20 @@ if(LH_BUILD_VIEWER)
     endif()
     if(MSVC)
       target_link_options(openhouse-installer PRIVATE /ENTRY:mainCRTStartup)
+    endif()
+    # Keep local Windows installer payloads in sync with the binaries being built.
+    if(WIN32 AND TARGET driver_lighthouse AND NOT CMAKE_CONFIGURATION_TYPES)
+      add_custom_command(TARGET driver_lighthouse POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:driver_lighthouse> "${CMAKE_BINARY_DIR}/driver_lighthouse.dll")
+      add_dependencies(openhouse-installer driver_lighthouse)
+      foreach(app openhouse-overlay lhsession)
+        if(TARGET ${app})
+          add_custom_command(TARGET ${app} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/apps"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${app}> "${CMAKE_BINARY_DIR}/apps/")
+          add_dependencies(openhouse-installer ${app})
+        endif()
+      endforeach()
     endif()
     install(TARGETS openhouse-installer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     # doorman-dongle-manager: the Doorman Dongle Manager (slots, pairing, radio telemetry, firmware).
@@ -527,6 +542,7 @@ if(LH_BUILD_TESTS)
     tests/unit/test_dongle_manager_board.cpp
     tests/unit/test_slimevr_flash.cpp
     tests/unit/test_base_auto_on_chase.cpp
+    tests/unit/test_finger_calibration.cpp
     src/runtime/mixed_light.cpp)
   target_include_directories(lh_unit_tests PRIVATE src apps/openhouse-basestations)
   target_link_libraries(lh_unit_tests PRIVATE lh_tracking lh_i18n nlohmann_json::nlohmann_json GTest::gtest_main)
