@@ -121,6 +121,7 @@ void TelemetryClient::Handle(const std::string& line) {
       Device x;
       x.serial = d.value("serial", "");
       x.role = d.value("role", "");
+      x.controllerType = d.value("controllerType", "");
       x.name = lh::telemetry::TrackerDisplayName(j, x.serial);   // trackers from the overlay, any device from its dongle
       x.model = d.value("model", "");
       x.hand = d.value("hand", "");
@@ -138,6 +139,42 @@ void TelemetryClient::Handle(const std::string& line) {
       for (const auto& b : d.value("bases", json::array())) x.bases.push_back(b.get<std::string>());
       for (const auto& c : d.value("coverage", json::array()))
         x.coverage.push_back({c.value("base", ""), c.value("frames", 0), c.value("sensors", 0.0)});
+      if (const auto in = d.find("input"); in != d.end() && in->is_object()) {
+        x.input.present = true;
+        x.input.rawFingers = Array<4>(in->value("rawFingers", json()), x.input.rawFingers);
+        x.input.fingers = Array<4>(in->value("fingers", json()), x.input.fingers);
+        x.input.trigger = in->value("trigger", 0.0);
+        x.input.rawGripForce = in->value("rawGripForce", 0.0);
+        x.input.gripForce = in->value("gripForce", 0.0);
+        x.input.gripValue = in->value("gripValue", 0.0);
+        x.input.gripTouch = in->value("gripTouch", false);
+        x.input.padForce = in->value("padForce", 0.0);
+        x.input.stick = Array<2>(in->value("stick", json()), x.input.stick);
+        x.input.pad = Array<2>(in->value("pad", json()), x.input.pad);
+        x.input.rawTouches = in->value("rawTouches", 0);
+        x.input.touches = in->value("touches", 0);
+        x.input.clicks = in->value("clicks", 0);
+      }
+      if (const auto fd = d.find("fingerDiag"); fd != d.end() && fd->is_object()) {
+        x.fingerDiag.present = true;
+        x.fingerDiag.mode = fd->value("mode", "off");
+        x.fingerDiag.active = fd->value("active", false);
+        x.fingerDiag.age = fd->value("age", -1.0);
+        x.fingerDiag.frames = fd->value("frames", uint64_t(0));
+        if (const auto pads = fd->find("pads"); pads != fd->end() && pads->is_array() && pads->size() == 42) {
+          for (size_t k = 0; k < 42; ++k)
+            if ((*pads)[k].is_number_integer()) x.fingerDiag.pads[k] = (*pads)[k].get<int>();
+        }
+        x.fingerDiag.haveAdc = fd->value("haveAdc", false);
+        x.fingerDiag.triggerAdc = fd->value("triggerAdc", 0);
+        x.fingerDiag.fsrTopAdc = fd->value("fsrTopAdc", 0);
+        x.fingerDiag.fsrGripAdc = fd->value("fsrGripAdc", 0);
+        if (const auto sr = fd->find("stickRaw"); sr != fd->end() && sr->is_array() && sr->size() == 2) {
+          x.fingerDiag.stickRawX = (*sr)[0].get<int>();
+          x.fingerDiag.stickRawY = (*sr)[1].get<int>();
+        }
+        x.fingerDiag.lastAction = fd->value("lastAction", "");
+      }
       s.devices.push_back(std::move(x));
     }
     for (const auto& r : j.value("receivers", json::array())) {

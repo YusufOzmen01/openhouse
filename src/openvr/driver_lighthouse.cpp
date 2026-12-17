@@ -51,6 +51,7 @@ extern char** environ;
 #include <windows.h>
 #endif
 
+#include "common/finger_calibration.hpp"
 #include "device_abi.hpp"
 #include "pairing_mailbox.hpp"
 #include "stock_hmd.hpp"
@@ -562,6 +563,30 @@ class Device : public ITrackedDeviceServerDriver {
   // The thumbstick deadzone the hand skeleton's thumb honours (SteamVR's, ApplyThumbDeadzone):
   // set by the provider, read wherever the skeleton is updated.
   void SetStickDeadzone(float radius) { stickDeadzone_.store(radius); }
+  void SetFingerCalibration(const lh::ControllerFingerCalibration& cal) {
+    std::lock_guard lock(fingerCalMutex_);
+    if (fingerBase_ == cal) return;
+    const bool retain = cal.adaptive && !cal.locked && fingerBase_.adaptive &&
+        cal.resting == fingerBase_.resting && cal.spill == fingerBase_.spill &&
+        cal.fingers == fingerBase_.fingers;
+    auto next = cal;
+    fingerLearning_ = {};
+    if (retain) {
+      next.floorShift = fingerCal_.floorShift;
+      next.spillShift = fingerCal_.spillShift;
+    }
+    fingerBase_ = cal;
+    fingerCal_ = next;
+  }
+  lh::ControllerFingerCalibration ObserveFingers(const lh::ControllerInput& input) {
+    std::lock_guard lock(fingerCalMutex_);
+    fingerLearning_.Observe(fingerCal_, input);
+    return fingerCal_;
+  }
+  lh::ControllerFingerCalibration FingerCalibration() const {
+    std::lock_guard lock(fingerCalMutex_);
+    return fingerCal_;
+  }
   bool MatchesHaptic(const VREvent_t& event) const {
     return active_ && lh::openvr::MatchesHaptic(event, id_, container_, haptic_);
   }
@@ -1248,10 +1273,19 @@ class Device : public ITrackedDeviceServerDriver {
       in.fingerMiddle = in.fingerRing = in.fingerPinky = in.gripClick ? 1.f : 0.f;
       in.gripForce = in.gripClick ? 0.3f : 0.f;
     }
+    const lh::ControllerFingerCalibration cal = FingerCalibration();
+    const bool isIndex = info_.role == lh::DeviceRole::Controller && info_.controllerType == lh::ControllerType::Index;
+    const float deadzone = (isIndex && cal.enabled && cal.stickDeadzone >= 0.0f) ? cal.stickDeadzone : stickDeadzone_.load();
+    const std::array<float, 4> fistBias =
+        (isIndex && cal.enabled)
+            ? std::array<float, 4>{cal.fingers[0].fistBias, cal.fingers[1].fistBias, cal.fingers[2].fistBias, cal.fingers[3].fistBias}
+            : lh::kDefaultFistBias;
+    const float smoothing = (isIndex && cal.enabled) ? cal.smoothing : 250.0f;
     for (auto [skeleton, handle] : {std::pair{&skeleton_, skeletonHandle_}, std::pair{&skeletonOther_, skeletonOtherHandle_}}) {
       if (!handle) continue;
       if (const auto q = HeadOrientation()) skeleton->SetOrientation(*q);
-      skeleton->SetStickDeadzone(stickDeadzone_.load());
+      skeleton->SetStickDeadzone(deadzone);
+      skeleton->SetFingerTuning(fistBias, smoothing);
       skeleton->Update(in, dt);
       for (bool withController : {true, false}) {
         const auto bones = skeleton->Current(withController);
@@ -1269,7 +1303,10 @@ class Device : public ITrackedDeviceServerDriver {
     lh::ControllerInput named = raw;
     if (info_.controllerType == lh::ControllerType::Mapped)
       lh::runtime::MappedToControllerInput(mapped_, raw.mapped, &named);
-    const lh::ControllerInput& s = named;
+    const bool useCal = info_.role == lh::DeviceRole::Controller && info_.controllerType == lh::ControllerType::Index;
+    const auto cal = useCal ? ObserveFingers(named) : FingerCalibration();
+    const lh::ControllerInput calibrated = useCal ? cal.Apply(named) : named;
+    const lh::ControllerInput& s = calibrated;
     if (active_ && info_.role == lh::DeviceRole::Controller &&
         (s.systemClick || s.aClick || s.bClick || s.triggerClick || s.thumbstickClick || s.trackpadClick ||
          s.gripClick || s.menuClick || s.trigger > 0.5)) {
@@ -1284,10 +1321,11 @@ class Device : public ITrackedDeviceServerDriver {
     const double offset = std::clamp(s.hostTime - now, -0.1, 0.0);
     // Squeeze: the Index reports finger proximity (middle/ring/pinky) and grip force.
     const double curl = (s.fingerMiddle + s.fingerRing + s.fingerPinky) / 3.0;
+    const double gripThreshold = (useCal && cal.enabled) ? double(cal.gripTouchThreshold) : 0.7;
     const double grip = std::max(curl, s.gripForce);
     const double values[InputCount] = {
         double(s.systemClick), double(s.systemTouch), double(s.aClick), double(s.aTouch), double(s.bClick),
-        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > 0.7),
+        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > gripThreshold),
         grip, s.gripForce, double(s.thumbstickClick), double(s.thumbstickTouch), s.thumbstickX, s.thumbstickY,
         double(s.trackpadTouch), s.trackpadX, s.trackpadY, s.trackpadForce, s.fingerIndex, s.fingerMiddle,
         s.fingerRing, s.fingerPinky, double(s.trackpadClick), double(s.gripClick), double(s.menuClick)};
@@ -1389,6 +1427,9 @@ class Device : public ITrackedDeviceServerDriver {
   lh::openvr::HandSkeleton skeletonOther_;
   VRInputComponentHandle_t skeletonOtherHandle_ = 0;
   std::atomic<float> stickDeadzone_{0};
+  mutable std::mutex fingerCalMutex_;
+  lh::ControllerFingerCalibration fingerCal_, fingerBase_;
+  lh::FingerLearning fingerLearning_;
 };
 
 class Provider : public IServerTrackedDeviceProvider {
@@ -1967,10 +2008,14 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
         lastTelemetry_ = now;
+        auto liveCal = fingerCalibrations_;
+        for (auto& [serial, cal] : liveCal)
+          if (auto it = devices_.find(serial); cal.adaptive && it != devices_.end())
+            cal = it->second->FingerCalibration();
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
                                  {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
                                   session_->RoomResets()},
-                                 session_->DoormanDongles());
+                                 session_->DoormanDongles(), liveCal, FingerDiags());
       }
       for (const auto& u : updates) {
         auto found = devices_.find(u.serial);
@@ -2061,6 +2106,8 @@ class Provider : public IServerTrackedDeviceProvider {
     if (info.hostSerial.empty()) info.hostSerial = info.serial;
     auto device = std::make_unique<Device>(info);
     device->SetStickDeadzone(thumbDeadzone_);
+    if (const auto calIt = fingerCalibrations_.find(info.serial); calIt != fingerCalibrations_.end())
+      device->SetFingerCalibration(calIt->second);
     Device* raw = device.get();
     devices_[info.serial] = std::move(device);
     const std::string shown = info.hostSerial == info.serial ? info.serial : info.serial + " as " + info.hostSerial;
@@ -2709,6 +2756,46 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "updateRadio") {
       return session_->StartRadioUpdate(text("receiver")) || (*error = "no receiver " + text("receiver"), false);
     }
+    if (cmd == "setFingerCalibration") {
+      if (serial.rfind("LHR-", 0) != 0) { *error = "invalid controller serial"; return false; }
+      const bool reset = j.value("reset", false);
+      lh::ControllerFingerCalibration cal = lh::ControllerFingerCalibration::Default();
+      if (!reset) {
+        const auto c = j.find("calibration");
+        if (c == j.end() || !c->is_object()) { *error = "missing calibration object"; return false; }
+        cal = lh::ControllerFingerCalibration::FromJson(*c);
+        if (cal.adaptive && cal.locked) {
+          if (auto it = devices_.find(serial); it != devices_.end()) {
+            const auto live = it->second->FingerCalibration();
+            if (live.adaptive && !live.locked) {
+              cal.floorShift = live.floorShift;
+              cal.spillShift = live.spillShift;
+            }
+          }
+        }
+      }
+      const bool ok = UpdateSettings([&](nlohmann::json& settings) {
+        if (reset || cal.IsDefault()) {
+          if (settings.contains("fingerCalibration") && settings["fingerCalibration"].is_object()) {
+            settings["fingerCalibration"].erase(serial);
+            if (settings["fingerCalibration"].empty()) settings.erase("fingerCalibration");
+          }
+          return true;
+        }
+        if (!settings.contains("fingerCalibration") || !settings["fingerCalibration"].is_object())
+          settings["fingerCalibration"] = nlohmann::json::object();
+        settings["fingerCalibration"][serial] = cal.ToJson();
+        return true;
+      });
+      if (!ok) { *error = "couldn't save " + SettingsPath(); return false; }
+      ApplyTuning(false);
+      PublishSettings();
+      return true;
+    }
+    if (cmd == "fingerDiag") {
+      if (serial.rfind("LHR-", 0) != 0) { *error = "invalid controller serial"; return false; }
+      return RunFingerDiagCommand(serial, j, error);
+    }
     *error = "unknown command " + cmd;
     return false;
   }
@@ -3046,6 +3133,15 @@ class Provider : public IServerTrackedDeviceProvider {
     applied_["mixedLightPreferLh2"] = mixed.preferLh2;
     applied_["mixedLightRotorReference"] = mixed.rotorReference;
     ApplyThumbDeadzone();
+    // Personalized per-controller Index finger calibration (settings.json "fingerCalibration").
+    fingerCalibrations_ = lh::ControllerFingerCalibration::ParseAll(f);
+    nlohmann::json calJson = nlohmann::json::object();
+    for (const auto& [serial, cal] : fingerCalibrations_) calJson[serial] = cal.ToJson();
+    applied_["fingerCalibration"] = std::move(calJson);
+    for (auto& [serial, d] : devices_) {
+      const auto it = fingerCalibrations_.find(serial);
+      d->SetFingerCalibration(it == fingerCalibrations_.end() ? lh::ControllerFingerCalibration::Default() : it->second);
+    }
     // Doorman Dongle channel blacklist / whitelist (settings.json "doormanChannels"): picked up within a second.
     const lh::DoormanChannelPolicy channelPolicy = lh::doorman_channels::ParsePolicy(f);
     if (channelPolicy != session_->DoormanChannelPolicyCurrent()) session_->SetDoormanChannelPolicy(channelPolicy);
@@ -3084,6 +3180,26 @@ class Provider : public IServerTrackedDeviceProvider {
   // else. The skeleton honours SteamVR's thumbstick deadzone, followed live (once a second, with
   // the other tuning); HandSkeleton keeps a small minimum where there is none (Monado, unset).
   float thumbDeadzone_ = 0;
+  std::map<std::string, lh::ControllerFingerCalibration> fingerCalibrations_;
+  std::map<std::string, lh::FingerDiagState> FingerDiags() const {
+    return session_ ? session_->FingerDiagnostics() : std::map<std::string, lh::FingerDiagState>{};
+  }
+  bool RunFingerDiagCommand(const std::string& serial, const nlohmann::json& j, std::string* error) {
+    if (!session_) { if (error) *error = "no session"; return false; }
+    const std::string action = j.value("action", "");
+    const std::string mode = j.value("mode", "off");
+    // Allow a lease to be released even after the controller disappears.
+    if (!action.empty() || mode != "off") {
+      const auto it = devices_.find(serial);
+      if (replay_ || it == devices_.end() || it->second->Info().role != lh::DeviceRole::Controller ||
+          it->second->Info().controllerType != lh::ControllerType::Index) {
+        if (error) *error = "finger diagnostics require a live Index controller";
+        return false;
+      }
+    }
+    if (!action.empty()) return session_->RunFingerConsoleAction(serial, action, error);
+    return session_->SetFingerDiagnosticMode(serial, mode, error);
+  }
   void ApplyThumbDeadzone() {
     float dz = 0;
     if (steamvrHostNow() && VRSettings()) {

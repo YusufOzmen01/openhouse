@@ -668,7 +668,10 @@ std::vector<uint8_t> BankImage(const DoormanDongleInfo& d) {
 }
 
 // The dongle firmware this package carries (its boards' zips), 0 if it has none.
-uint16_t PackagedDongleVersion() { return lh::dongle_firmware::PackageVersion(DongleFolder()); }
+uint16_t PackagedDongleVersion(const DoormanDongleInfo& d) {
+  const auto* board = d.Board();
+  return board ? lh::dongle_firmware::Version(DongleFolder(), *board) : 0;
+}
 
 // The Index radio's image (its zip's image.bin).
 fs::path IndexImage() {
@@ -1020,7 +1023,7 @@ std::vector<DoormanDongleInfo> FindDongleUpdates() {
 
 // The dongle's firmware or one of its devices' radios differs from this package's.
 bool HasUpdate(const DoormanDongleInfo& d) {
-  const uint16_t packaged = PackagedDongleVersion();
+  const uint16_t packaged = PackagedDongleVersion(d);
   return (packaged && (d.firmware != packaged || d.ValveSingleImage())) || d.oldRadios > 0;
 }
 
@@ -3090,7 +3093,7 @@ void Ui::StartDongleUpdate(const std::vector<DongleSlot>& slots) {
     updateResults_.clear();
   }
   const DoormanDongleInfo dongle = updateDongle_;
-  const uint16_t packaged = PackagedDongleVersion();
+  const uint16_t packaged = PackagedDongleVersion(updateDongle_);
   job_.Start([this, dongle, slots, packaged](Job& j) {
     auto set = [this](int slot, int state, const std::string& text) {
       std::lock_guard l(updateMutex_);
@@ -3134,7 +3137,8 @@ void Ui::StartDongleUpdate(const std::vector<DongleSlot>& slots) {
       ++step;
     }
     // Then the dongle.
-    if (packaged && dongle.firmware == packaged && !dongle.ValveSingleImage()) { set(-1, 2, TR("Up to date")); remember(); return true; }
+    if (!packaged) { set(-1, 2, TR("No firmware for this board in this package")); remember(); return true; }
+    if (dongle.firmware == packaged && !dongle.ValveSingleImage()) { set(-1, 2, TR("Up to date")); remember(); return true; }
     if (dongle.ValveSingleImage()) {   // Index or NekoVR before its bank build: through Valve's bootloader, with SteamVR's package as the reference
       set(-1, 1, TR("Updating"));
       std::string error;
@@ -3291,7 +3295,7 @@ void Ui::DongleUpdatePage() {
     }
     {
       const auto r = results.find(-1);
-      const uint16_t packagedFw = PackagedDongleVersion();
+      const uint16_t packagedFw = PackagedDongleVersion(updateDongle_);
       const auto fw = lh::i18n::Fmt(TR("Firmware %04X, updates to %04X"), updateDongle_.firmware, packagedFw);
       const bool current = updateDongle_.firmware == packagedFw;
       const ImVec4 c = r == results.end() ? (!packagedFw ? kBad : current ? kGood : kWarn) : r->second.state == 2 ? kGood : r->second.state == 3 ? kBad : kWarn;
@@ -3323,7 +3327,7 @@ void Ui::DongleUpdatePage() {
     Back(Page::DongleUpdatePick);
     return;
   }
-  const uint16_t packaged = PackagedDongleVersion();
+  const uint16_t packaged = PackagedDongleVersion(updateDongle_);
   const bool dongleOld = packaged && (updateDongle_.firmware != packaged || updateDongle_.ValveSingleImage());
   const bool something = dongleOld || outdated > 0 || offOld > 0;   // the Update button needs something to update
   if (have && !something && off == 0) ImGui::TextColored(kGood, TR("Everything on this dongle is up to date"));

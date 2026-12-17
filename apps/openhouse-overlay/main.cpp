@@ -358,7 +358,7 @@ int RunOverlay() {
           ui.CancelTrackerName(event.data.keyboard.uUserValue);
           break;
         case vr::VREvent_ScrollSmooth: wheelX += event.data.scroll.xdelta; wheelY += event.data.scroll.ydelta; break;
-        case vr::VREvent_FocusLeave: pointer = ImVec2(-FLT_MAX, -FLT_MAX); break;
+        case 304: /* VREvent_FocusLeave / VREvent_MouseLeave */ pointer = ImVec2(-FLT_MAX, -FLT_MAX); break;
         default: break;
       }
     }

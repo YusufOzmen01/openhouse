@@ -72,7 +72,8 @@ enum class Icon {
   Repeater,  // a dongle with two radio arcs on each side
   Plug,      // a USB plug on its cable
   Charger,   // a wall charger: prongs, body and a USB port
-  Timing     // a stopwatch: ring, crown, one hand
+  Timing,    // a stopwatch: ring, crown, one hand
+  Hand       // an open hand: palm and five fingers
 };
 
 inline void Arc(ImDrawList* dl, ImVec2 c, float r, float a0, float a1, ImU32 col, float th) {
@@ -290,6 +291,15 @@ inline void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col) {
       dl->AddLine(P(0.52f, -0.5f), P(0.66f, -0.64f), col, th);         // side button
       dl->AddLine(o, P(0.3f, -0.22f), col, th);                        // the hand
       dl->AddCircleFilled(o, th * 0.9f, col, 12);
+      break;
+    }
+    case Icon::Hand: {
+      // Palm + four fingers + thumb out to the left.
+      dl->AddRect(P(-0.42f, 0.02f), P(0.56f, 0.85f), col, h * 0.25f, 0, th);
+      const float xs[4] = {-0.30f, -0.05f, 0.20f, 0.44f};
+      const float tops[4] = {-0.72f, -0.88f, -0.80f, -0.58f};
+      for (int i = 0; i < 4; ++i) dl->AddLine(P(xs[i], 0.02f), P(xs[i], tops[i]), col, th * 1.25f);
+      dl->AddLine(P(-0.42f, 0.36f), P(-0.80f, -0.06f), col, th * 1.25f);
       break;
     }
   }

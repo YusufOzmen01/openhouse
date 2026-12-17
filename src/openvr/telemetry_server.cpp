@@ -102,7 +102,9 @@ void TelemetryServer::Log(double time, LogLevel level, const std::string& serial
 
 void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                                    const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                                   const std::vector<DoormanRepeaterStatus>& doormanDongles) {
+                                   const std::vector<DoormanRepeaterStatus>& doormanDongles,
+                                   const std::map<std::string, ControllerFingerCalibration>& fingerCalibrations,
+                                   const std::map<std::string, FingerDiagState>& fingerDiags) {
   if (!thread_.joinable()) return;
   {
     std::lock_guard lock(mutex_);
@@ -138,14 +140,71 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     json inFilter = json::array();
     for (uint32_t b : pose.bases) inFilter.push_back(BaseName(b));
     const auto battery = u ? u->batteryPercent : d.info.batteryPercent;
-    devices.push_back({{"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
-                       {"hand", d.info.controllerRole}, {"connected", u ? u->connected : d.info.connected},
-                       {"enabled", d.info.enabled}, {"imuDisabled", d.info.imuDisabled}, {"battery", battery ? json(*battery) : json(nullptr)},
-                       {"charging", u ? u->charging : d.info.charging}, {"state", StateName(pose.state)},
-                       {"valid", pose.valid}, {"p", json::array({p[0], p[1], p[2]})},
-                       {"q", json::array({q[0], q[1], q[2], q[3]})}, {"v", Vec(pose.velocity)},
-                       {"primary", pose.primaryBase ? BaseName(pose.primaryBase) : ""}, {"bases", inFilter},
-                       {"coverage", coverage}, {"basesSeen", seeing}, {"result", ResultName(pose.result)}});
+    json dev = {{"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
+                {"hand", d.info.controllerRole}, {"connected", u ? u->connected : d.info.connected},
+                {"enabled", d.info.enabled}, {"imuDisabled", d.info.imuDisabled}, {"battery", battery ? json(*battery) : json(nullptr)},
+                {"charging", u ? u->charging : d.info.charging}, {"state", StateName(pose.state)},
+                {"valid", pose.valid}, {"p", json::array({p[0], p[1], p[2]})},
+                {"q", json::array({q[0], q[1], q[2], q[3]})}, {"v", Vec(pose.velocity)},
+                {"primary", pose.primaryBase ? BaseName(pose.primaryBase) : ""}, {"bases", inFilter},
+                {"coverage", coverage}, {"basesSeen", seeing}, {"result", ResultName(pose.result)}};
+    if (d.info.role == DeviceRole::Controller) {
+      dev["controllerType"] = d.info.controllerType == ControllerType::Index      ? "index"
+                              : d.info.controllerType == ControllerType::ViveWand ? "wand"
+                                                                                  : "mapped";
+    }
+    const auto& optInput = (u && u->input) ? u->input : d.input;
+    if (d.info.role == DeviceRole::Controller && d.info.controllerType == ControllerType::Index && optInput) {
+      const ControllerInput& raw = *optInput;
+      const auto calIt = fingerCalibrations.find(d.info.serial);
+      const ControllerFingerCalibration cal =
+          calIt == fingerCalibrations.end() ? ControllerFingerCalibration::Default() : calIt->second;
+      const ControllerInput c = cal.Apply(raw);
+      const double curl = (c.fingerMiddle + c.fingerRing + c.fingerPinky) / 3.0;
+      const double gripThreshold = cal.enabled ? double(cal.gripTouchThreshold) : 0.7;
+      auto touchBits = [](const ControllerInput& in) {
+        return int(in.triggerTouch) | (int(in.thumbstickTouch) << 1) | (int(in.trackpadTouch) << 2) |
+               (int(in.aTouch) << 3) | (int(in.bTouch) << 4) | (int(in.systemTouch) << 5);
+      };
+      const int clicks = int(c.triggerClick) | (int(c.thumbstickClick) << 1) | (int(c.trackpadClick) << 2) |
+                         (int(c.aClick) << 3) | (int(c.bClick) << 4) | (int(c.systemClick) << 5);
+      dev["input"] = {
+          {"rawFingers", json::array({raw.fingerIndex, raw.fingerMiddle, raw.fingerRing, raw.fingerPinky})},
+          {"fingers", json::array({c.fingerIndex, c.fingerMiddle, c.fingerRing, c.fingerPinky})},
+          {"trigger", c.trigger},
+          {"rawGripForce", raw.gripForce},
+          {"gripForce", c.gripForce},
+          {"gripValue", std::max(curl, c.gripForce)},
+          {"gripTouch", curl > gripThreshold},
+          {"padForce", c.trackpadForce},
+          {"stick", json::array({c.thumbstickX, c.thumbstickY})},
+          {"pad", json::array({c.trackpadX, c.trackpadY})},
+          {"rawTouches", touchBits(raw)},
+          {"touches", touchBits(c)},
+          {"clicks", clicks},
+      };
+    }
+    if (const auto diagIt = fingerDiags.find(d.info.serial); diagIt != fingerDiags.end()) {
+      const FingerDiagState& fg = diagIt->second;
+      if (fg.mode != "off" || fg.active || !fg.lastAction.empty() || fg.frames > 0) {
+        json pads = json::array();
+        for (int v : fg.pads) pads.push_back(v);
+        dev["fingerDiag"] = {
+            {"mode", fg.mode},
+            {"active", fg.active},
+            {"age", fg.updatedAt > 0.0 && time >= fg.updatedAt ? time - fg.updatedAt : -1.0},
+            {"frames", fg.frames},
+            {"pads", std::move(pads)},
+            {"haveAdc", fg.haveControllerAdc},
+            {"triggerAdc", fg.triggerAdc},
+            {"fsrTopAdc", fg.fsrTopAdc},
+            {"fsrGripAdc", fg.fsrGripAdc},
+            {"stickRaw", json::array({fg.stickRawX, fg.stickRawY})},
+            {"lastAction", fg.lastAction},
+        };
+      }
+    }
+    devices.push_back(std::move(dev));
   }
   json rx = json::array();
   for (const auto& r : receivers) {

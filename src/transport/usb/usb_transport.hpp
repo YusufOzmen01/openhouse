@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "lh/input_sink.hpp"
+#include "lh/session.hpp"
 #include "radio_mode.hpp"
 #include "raw_capture.hpp"
 #include "report_parser.hpp"
@@ -255,6 +256,12 @@ class UsbTransport {
   // Whether its radio is in Bluetooth mode; nullopt if there is none or it didn't answer.
   std::optional<bool> BluetoothRadioOn();
 
+  // Opt-in live Index controller 42-pad capacitive & ADC diagnostics over feature 0x21.
+  // Leases expire automatically after ~3.5 s without refresh and toggle debug output off.
+  bool SetFingerDiagnosticMode(const std::string& serial, const std::string& mode, std::string* error = nullptr);
+  bool RunFingerConsoleAction(const std::string& serial, const std::string& action, std::string* error = nullptr);
+  std::map<std::string, FingerDiagState> FingerDiagnostics() const;
+
   // The radio serial of the device connected to an open receiver (dongle), 0 if none, or
   // nullopt if it didn't answer. A short query, for the watchdog (watchdog.cpp).
   static std::optional<uint32_t> ConnectedSerial(hid_device_* receiver);
@@ -435,6 +442,30 @@ class UsbTransport {
   std::map<std::string, Receiver> receivers_;
   void SetReceiver(const Open& o, const std::string& connected);
   void DropReceiver(const std::string& serial);
+
+  // Feature 0x21 console diagnostic worker (started lazily on first diagnostic request).
+  struct ConsoleEndpoint {
+    std::string wiredPath;
+    std::string wirelessPath;
+  };
+  struct PendingConsoleAction {
+    std::string serial;
+    std::string cmd;
+    std::string label;
+  };
+  void NoteConsoleEndpoint(const Open& o, bool added);
+  void EnsureDiagThreadLocked();
+  void DiagMain();
+  mutable std::mutex diagMutex_;
+  std::condition_variable diagCv_;
+  std::thread diagThread_;
+  bool diagStop_ = false;
+  std::map<std::string, ConsoleEndpoint> consoleEndpoints_;
+  std::string diagWantedSerial_;
+  std::string diagWantedMode_ = "off";
+  double diagLeaseUntil_ = 0.0;
+  std::vector<PendingConsoleAction> diagActions_;
+  std::map<std::string, FingerDiagState> fingerDiags_;
 };
 
 }  // namespace lh::usb
