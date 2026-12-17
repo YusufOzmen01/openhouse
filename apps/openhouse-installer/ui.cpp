@@ -2504,6 +2504,16 @@ void Ui::DonglePage() {
               j.Fail(NekoVrPageHint(restoreOnly));
               return false;
             }
+            // A lone "-nYX" that has company now was a receiver behind an unlisted hub.
+            if (lh::dfu::IsNekoVrAppSerial(serial)) {
+              auto radios = FindIndexRadios();
+              std::erase_if(radios, [&](const std::string& s) { return std::any_of(receiver.begin(), receiver.end(), [&](const NekoVrRadio& r) { return r.serial == s; }); });
+              if (PickIndexRadio(radios) != serial) {
+                j.Log("More than one -nYX radio now: not a lone NekoVR dongle");
+                j.Fail(NekoVrPageHint(restoreOnly));
+                return false;
+              }
+            }
             const std::string package = IndexRadioPackage(steam);
             const fs::path image = IndexImage();
             j.Log("Firmware: " + (restore ? "stock, from " + package.substr(package.find_last_of("/\\") + 1) : Utf8(image.filename())));

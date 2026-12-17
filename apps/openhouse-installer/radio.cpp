@@ -935,15 +935,13 @@ std::vector<std::string> FindIndexRadios() {
 
 // A headset's radios come in a pair: "-RYB" carries the Bluetooth (base station power), the other ("-LYM" on
 // an Index) the headset's microphone (its stock firmware is also the mic's USB audio). The Bluetooth one is
-// flashed: base station power through SteamVR is given up, the microphone kept. No "-RYB": a lone NekoVR dongle
-// ("-nYX", same chip and bootloader; the watcher already dropped any behind a receiver hub) is offered instead.
-// Only when it's the sole "-nYX": a receiver behind an unrecognised hub shows several, and two lone dongles get none.
-// Anything else (another Valve receiver) isn't offered.
+// flashed: base station power through SteamVR is given up, the microphone kept. No "-RYB": the sole "-nYX" (a lone
+// NekoVR dongle; several: a receiver behind an unlisted hub, or two dongles).
 std::string PickIndexRadio(const std::vector<std::string>& serials) {
   for (const auto& s : serials)
     if (s.size() >= 4 && s.compare(s.size() - 4, 4, "-RYB") == 0) return s;
-  const auto neko = [](const std::string& s) { return lh::dfu::IsNekoVrAppSerial(s); };
-  if (std::count_if(serials.begin(), serials.end(), neko) == 1) return *std::find_if(serials.begin(), serials.end(), neko);
+  if (std::count_if(serials.begin(), serials.end(), lh::dfu::IsNekoVrAppSerial) == 1)
+    return *std::find_if(serials.begin(), serials.end(), lh::dfu::IsNekoVrAppSerial);
   return "";
 }
 
