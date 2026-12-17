@@ -38,12 +38,6 @@ has been on hardware yet.
   bootloaders.
 * Untestable while pacing prevents the wedge.
 
-### 7. Single-radio NekoVR dongles (needs a probe first)
-* They're probably not behind a WCH or Terminus hub, so `FindNekoVrRadios` (hub + port) never finds them.
-* On NekoVR's app they show nowhere; on Valve's (`-RYB`) they show on the Valve Index page.
-* Probe a real one with `snap.ps1` in each state first: VID:PID, serial, parent.
-* Strap pins of NekoVR's 2021 single dongle: `nekovr.md` "Strap pins".
-
 ### 8. Other multi-radio boards could pass as a NekoVR receiver (needs a check)
 * Any board with `-<n>YX` or `-RYB` radios behind a WCH `1A86:8091`/`809E` or Terminus `1A40:0201` hub with 3+ radios is listed as a
   NekoVR receiver, and Flash all overwrites it.
@@ -60,6 +54,12 @@ has been on hardware yet.
     put a scope on the sync pins, and use SWD last.
 
 ## Done
+* **#7 Single-radio NekoVR dongles show on the Valve Index page.** A user's probe: `28DE:2102` "Valve VR Radio",
+  serial `01EA4D563C-1YX`, HID only, parent `USB\ROOT_HUB30` (no WCH/Terminus hub). `PickIndexRadio` now offers a
+  `-nYX` radio when there's no `-RYB` and it's the only `-nYX`; the watcher drops any `-nYX` still behind a receiver
+  hub. Flash writes the Index build; Restore installs SteamVR's Index app (not NekoVR's), after which it shows as
+  `-RYB` on the same page. Strap pins unchecked (`nekovr.md` "Strap pins": Index firmware may need P0.24/P1.3/P1.4
+  strapped; the dongle ships on P0.02/04/06). Not yet tested on a real lone dongle.
 * **Terminus `1A40:0201` hub** counts as a receiver hub (`ParseNekoVrHubPort`, unit test with the user's paths).
 * **Synced receivers:** board 24 `nekovr_sync.json` (3d55a18), the per-receiver sync choice (`NekoVrReceiverSynced`,
   asks when no radio says), `NekoSignVersion`, and the bundled restore image.

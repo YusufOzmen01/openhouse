@@ -51,6 +51,12 @@ inline int ParseNekoVrHubPort(std::string parent, const std::string& location) {
   return port > 0 ? port : 0;
 }
 
+// NekoVR's radio app names itself "<chip>-<digit>YX" (the digit: its strapped port; a lone dongle reads "-1YX").
+inline bool IsNekoVrAppSerial(const std::string& s) {
+  return s.size() >= 5 && s[s.size() - 4] == '-' && std::isdigit(static_cast<unsigned char>(s[s.size() - 3])) &&
+         s.compare(s.size() - 2, 2, "YX") == 0;
+}
+
 // Sends the image; the bootloader checks it and starts it. progress: 0..1. initPacket: a signed one
 // (Valve's bootloader); none: the unsigned packet Nordic's open bootloader takes.
 bool Flash(const std::string& port, const Image& image, const std::function<void(float)>& progress, std::string* error,

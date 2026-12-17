@@ -23,6 +23,7 @@ The 4-radio board's other 3 were overwritten on 12-05 without being read.
 | 4-radio  | `1A86:8091` | `41A64725E3-1YX`, `80B35AB0E0-2YX`, `03A54FC33C-3YX`, `C7B270B866-4YX`                                                       | all 4 on Doorman (Index build), NekoVR's app gone |
 | 7-radio  | `1A86:809E` | `C8721E2F1C-1YX`, `4F2971C39E-2YX`, `45284669CE-3YX`, `C2AE2470CE-4YX`, `C26D2C22E3-5YX`, `49B3D968F0-6YX`, `48C794238F-7YX` | all 7 on NekoVR's app, never written              |
 | 7-radio  | `1A40:0201` | `4A11EF7036-1YX`, `4C70D54E83-2YX`, `8541FC6C3C-3YX`, `0C37B7B0E0-4YX`, `08BF30F170-5YX`, `0D2AB5278B-6YX`, `CEA7703C76-7YX` | 12-11: a user's, all 7 on NekoVR's app (from their USB device dump) |
+| 1-radio  | none (root port) | `01EA4D563C-1YX`, HID only, parent `USB\ROOT_HUB30` | 12-17: a user's single dongle on NekoVR's app (probe); handled on the Valve Index page |
 
 
 **On USB with NekoVR's app** (checked on all 7 radios of the 7-radio receiver, 12-06):

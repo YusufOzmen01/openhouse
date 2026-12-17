@@ -2062,6 +2062,12 @@ void Ui::WatchDongles(int board) {
       for (const auto& r : s.neko) neko.insert(r.serial);
       std::erase_if(s.indexRadios, [&](const std::string& serial) { return neko.count(serial) > 0; });
       std::erase_if(s.indexBootloaders, [&](const std::string& serial) { return neko.count(serial) > 0; });
+      // Behind a receiver hub but not yet a receiver (still enumerating): not the Index page's.
+      // shortcut: a lone dongle behind a generic WCH/Terminus hub (e.g. FE1.1s 1A40:0101) is hidden everywhere; upgrade if a user reports one.
+      std::erase_if(s.indexRadios, [](const std::string& serial) {
+        std::string hub;
+        return lh::dfu::IsNekoVrAppSerial(serial) && lh::dfu::NekoVrHubPort(0x28DE, 0x2102, serial, &hub) != 0;
+      });
     } else if (b && std::strcmp(b->bootloader, "nordic_dfu") == 0) {
       s.ports = lh::dfu::FindBootloaderPortsWithIdentity();
     } else {

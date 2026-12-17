@@ -116,6 +116,8 @@ The Index has two radios inside. One of them gets Doorman, so the headset itself
 
 **Restore Firmware > Valve Index** puts SteamVR's firmware back on that radio
 
+A single-radio NekoVR dongle (plugged straight into the PC, not a NekoVR receiver) is flashed and restored from this same page.
+
 ## Flashing your devices
 
 **Every tracker and controller you want to use with your Doorman dongle has to be flashed!**

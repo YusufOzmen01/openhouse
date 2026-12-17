@@ -935,11 +935,15 @@ std::vector<std::string> FindIndexRadios() {
 
 // A headset's radios come in a pair: "-RYB" carries the Bluetooth (base station power), the other ("-LYM" on
 // an Index) the headset's microphone (its stock firmware is also the mic's USB audio). The Bluetooth one is
-// flashed: base station power through SteamVR is given up, the microphone kept. No "-RYB": not a headset's
-// radio (another Valve receiver), nothing offered.
+// flashed: base station power through SteamVR is given up, the microphone kept. No "-RYB": a lone NekoVR dongle
+// ("-nYX", same chip and bootloader; the watcher already dropped any behind a receiver hub) is offered instead.
+// Only when it's the sole "-nYX": a receiver behind an unrecognised hub shows several, and two lone dongles get none.
+// Anything else (another Valve receiver) isn't offered.
 std::string PickIndexRadio(const std::vector<std::string>& serials) {
   for (const auto& s : serials)
     if (s.size() >= 4 && s.compare(s.size() - 4, 4, "-RYB") == 0) return s;
+  const auto neko = [](const std::string& s) { return lh::dfu::IsNekoVrAppSerial(s); };
+  if (std::count_if(serials.begin(), serials.end(), neko) == 1) return *std::find_if(serials.begin(), serials.end(), neko);
   return "";
 }
 
@@ -961,8 +965,7 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
   // A NekoVR radio's Valve bootloader is "<chip>-RYB" too (nekovr.md), so a 28DE:2104 needs it as well.
   // shortcut: assumes no other Valve dongle app or bootloader names itself "-RYB"; upgrade if one is seen behind a WCH hub.
   for (const auto& s : stock) {
-    const bool neko = s.size() >= 4 && s[s.size() - 4] == '-' && std::isdigit(static_cast<unsigned char>(s[s.size() - 3])) &&
-                      s.compare(s.size() - 2, 2, "YX") == 0;
+    const bool neko = lh::dfu::IsNekoVrAppSerial(s);
     const bool valve = s.size() >= 4 && s.compare(s.size() - 4, 4, "-RYB") == 0;
     if (!neko && !valve) continue;
     NekoVrRadio r;
@@ -973,8 +976,7 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
   for (const auto& serial : bootloaders) {
     // Tundra SW radios keep their app's "<chip>-<n>YX" serial in the bootloader instead of "-RYB".
     const bool ryb = serial.size() >= 4 && serial.compare(serial.size() - 4, 4, "-RYB") == 0;
-    const bool nyx = serial.size() >= 4 && serial[serial.size() - 4] == '-' &&
-                     std::isdigit(static_cast<unsigned char>(serial[serial.size() - 3])) && serial.compare(serial.size() - 2, 2, "YX") == 0;
+    const bool nyx = lh::dfu::IsNekoVrAppSerial(serial);
     if (!ryb && !nyx) continue;
     NekoVrRadio r;
     r.serial = serial;

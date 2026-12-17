@@ -310,6 +310,16 @@ TEST(NekoVrHubTest, PortFromTheReceiverHubOnly) {
   EXPECT_EQ(ParseNekoVrHubPort("1a86:8091", ""), 0);
 }
 
+TEST(NekoVrHubTest, AppSerial) {
+  using lh::dfu::IsNekoVrAppSerial;
+  EXPECT_TRUE(IsNekoVrAppSerial("01EA4D563C-1YX"));   // a user's lone dongle
+  EXPECT_TRUE(IsNekoVrAppSerial("48C794238F-7YX"));
+  EXPECT_FALSE(IsNekoVrAppSerial("8F8AC370DB-LYX"));  // a Valve "Watchman dongle"
+  EXPECT_FALSE(IsNekoVrAppSerial("081B7D738F-RYB"));
+  EXPECT_FALSE(IsNekoVrAppSerial("-1YX"));
+  EXPECT_FALSE(IsNekoVrAppSerial("ABC"));
+}
+
 }  // namespace
 
 namespace {
