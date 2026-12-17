@@ -2504,15 +2504,15 @@ void Ui::DonglePage() {
               j.Fail(NekoVrPageHint(restoreOnly));
               return false;
             }
-            // A lone "-nYX" that has company now was a receiver behind an unlisted hub.
-            if (lh::dfu::IsNekoVrAppSerial(serial)) {
-              auto radios = FindIndexRadios();
-              std::erase_if(radios, [&](const std::string& s) { return std::any_of(receiver.begin(), receiver.end(), [&](const NekoVrRadio& r) { return r.serial == s; }); });
-              if (PickIndexRadio(radios) != serial) {
-                j.Log("More than one -nYX radio now: not a lone NekoVR dongle");
-                j.Fail(NekoVrPageHint(restoreOnly));
-                return false;
-              }
+            // A lone "-nYX" with company off the receiver hubs now (as the watcher counts) was a receiver behind an unlisted hub.
+            const auto radios = FindIndexRadios();
+            std::string hub;
+            if (lh::dfu::IsNekoVrAppSerial(serial) && std::count_if(radios.begin(), radios.end(), [&](const std::string& s) {
+                  return lh::dfu::IsNekoVrAppSerial(s) && lh::dfu::NekoVrHubPort(0x28DE, 0x2102, s, &hub) == 0;
+                }) > 1) {
+              j.Log("More than one -nYX radio now: not a lone NekoVR dongle");
+              j.Fail(NekoVrPageHint(restoreOnly));
+              return false;
             }
             const std::string package = IndexRadioPackage(steam);
             const fs::path image = IndexImage();

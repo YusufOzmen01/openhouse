@@ -41,7 +41,7 @@ has been on hardware yet.
 ### 7. Single-radio NekoVR dongles (on the Valve Index page; needs a hardware test)
 * Offered there when it's the sole `-nYX` and no `-RYB` (`PickIndexRadio`; the probe is in `nekovr.md`'s table).
 * Restore puts SteamVR's Index app on it, not NekoVR's (which build a lone dongle ships with is unread).
-* Strap pins unchecked: `nekovr.md` "Strap pins". Not yet tested on a real lone dongle.
+* Strap pins unchecked: `nekovr.md` "Strap pins".
 
 ### 8. Other multi-radio boards could pass as a NekoVR receiver (needs a check)
 * Any board with `-<n>YX` or `-RYB` radios behind a WCH `1A86:8091`/`809E` or Terminus `1A40:0201` hub with 3+ radios is listed as a
