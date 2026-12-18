@@ -54,6 +54,9 @@ struct UsbTransportOptions {
   // whether a radio too old to track with is updated on its own (the driver under a VR runtime).
   std::string radioImageDir;
   bool autoRadioUpdate = false;
+  // Keep SteamVR's device config cache (KeepSteamConfig) for devices whose config was read: the driver.
+  // Off for tools (lhcapture, lhtool) that only read the cache.
+  bool saveSteamConfig = false;
 };
 
 // Decodes a stream of raw reports (live or from a capture) into an IInputSink.

@@ -197,6 +197,7 @@ class DoormanDongle {
   bool StartRadioUpdate(int slot);
   // Devices whose radio isn't this openhouse's (radio::Outdated: older or newer) get their update started on their own.
   void SetAutoRadioUpdate(bool on) { autoRadioUpdate_ = on; }
+  void SetSaveSteamConfig(bool on) { saveSteamConfig_ = on; }   // KeepSteamConfig after a config read
 
  private:
   struct Slot {
@@ -397,6 +398,7 @@ class DoormanDongle {
   std::vector<SlotStat> statsCache_;   // under mutex_
   std::array<bool, kSlots> wantRadioUpdate_{};   // under mutex_: StartRadioUpdate, taken by Pump
   std::atomic<bool> autoRadioUpdate_{false};
+  std::atomic<bool> saveSteamConfig_{false};
   // Repeaters (dongle firmware 0x0031+): 0x3F is probed once after the dongle opens; if it answers status 1
   // (upstream firmware), nothing more is sent. The role is read again after a restart or role change, and the
   // status every second.

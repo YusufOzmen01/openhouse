@@ -1438,6 +1438,13 @@ void DoormanDongle::StartConfigFetch(int slot) {
     }
     if (ok) {
       w.fetchedConfig = json;
+      // SteamVR's cache follows the device (OnIdent attaches from it).
+      if (saveSteamConfig_) {
+        const std::string id = !serial.empty() ? serial : ConfigSerial(json);
+        bool warn = false;
+        const std::string note = id.empty() ? std::string() : DescribeCachedConfig(id, KeepSteamConfig(steamConfigDir_, id, json), &warn);
+        if (!note.empty()) log_(warn ? LogLevel::Warn : LogLevel::Info, note);
+      }
       if (serial.empty()) {
         if (w.fetchedGyro < 0 || w.fetchedAccel < 0) {
           // without the ranges its IMU can't be used: don't attach it yet, read again in 5 s

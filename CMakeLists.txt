@@ -178,6 +178,7 @@ if(LH_BUILD_USB)
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
   target_include_directories(lh_usb PRIVATE src doorman/common)   # doorman_versions.h
   target_link_libraries(lh_usb PUBLIC lh_common ${LH_HIDAPI_TARGET} Threads::Threads ZLIB::ZLIB)
+  target_link_libraries(lh_usb PRIVATE nlohmann_json::nlohmann_json)   # device_config.cpp: SteamVR's config cache
   if(WIN32)
     target_link_libraries(lh_usb PUBLIC advapi32)
   endif()

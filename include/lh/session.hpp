@@ -290,6 +290,9 @@ struct SessionOptions {
   // over-the-air updates (empty: none), and whether a radio too old to track with is updated on its own.
   std::string radioImageDir;
   bool autoRadioUpdate = false;
+  // Live USB: keep SteamVR's device config cache (steamConfigDir) for devices whose config was read, as the
+  // stock driver does: saved when missing, updated (old copy kept) when it differs.
+  bool saveSteamConfig = false;
   // 1.0 and 2.0 base stations together, from the start (SetMixedLight changes it). In a replay
   // it sorts the recorded LH1 pulses; the light modes are the recording's.
   MixedLightOptions mixedLight;

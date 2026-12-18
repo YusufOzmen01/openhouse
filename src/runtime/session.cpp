@@ -640,6 +640,7 @@ bool SessionImpl::Start(std::string* error) {
     o.recentCapture = options_.replayPath.empty() && options_.recentCapture;
     o.radioImageDir = options_.radioImageDir;
     o.autoRadioUpdate = options_.autoRadioUpdate;
+    o.saveSteamConfig = options_.saveSteamConfig;
     o.onCommandResult = [this](const usb::DeviceCommandResult& result) {
       // A power-off is rare and worth seeing in the host log whatever happened to it.
       const bool routine = std::string(result.status) == "written" && !result.powerOff;

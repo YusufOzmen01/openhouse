@@ -1488,6 +1488,7 @@ class Provider : public IServerTrackedDeviceProvider {
     if (options.replayPath.empty()) {
       options.radioImageDir = lh::platform::DataDirectory() + "/package/firmwares/radio";
       options.autoRadioUpdate = !std::getenv("LH_NO_AUTO_RADIO_UPDATE");
+      options.saveSteamConfig = true;   // SteamVR's device config cache, as the stock driver keeps it
     }
     // Keep the host's chaperone frame separate from our optimizable room frame.
     std::string reference;

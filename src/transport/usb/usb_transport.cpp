@@ -580,8 +580,18 @@ void UsbTransport::CompleteSetup(Open& o, bool supportsVersioning) {
                            &o.info.configJson, &error)) {
         Log(LogLevel::Info, "%s: read device config (%lu bytes) in %.0f ms\n", o.info.serial.c_str(), (unsigned long)o.info.configJson.size(),
                 (HostNow() - t0) * 1000);
-        std::lock_guard lock(configMutex_);
-        sessionConfigs_[o.info.serial] = o.info.configJson;
+        {
+          std::lock_guard lock(configMutex_);
+          sessionConfigs_[o.info.serial] = o.info.configJson;
+        }
+        // SteamVR's cache follows the device, as the stock driver keeps it: the fallbacks above, the
+        // Doorman attach and the watchdog read it.
+        if (opts_.saveSteamConfig) {
+          bool warn = false;
+          const std::string note = DescribeCachedConfig(
+              o.info.serial, KeepSteamConfig(opts_.steamLighthouseConfigDir, o.info.serial, o.info.configJson), &warn);
+          if (!note.empty()) Log(warn ? LogLevel::Warn : LogLevel::Info, "%s\n", note.c_str());
+        }
       } else {
         Log(LogLevel::Warn, "%s: device config unavailable (%s); using SteamVR's cached copy\n", o.info.serial.c_str(), error.c_str());
       }
@@ -756,6 +766,7 @@ void UsbTransport::PumpDoorman(double now) {
             f.serial, sink_, &decoder_, &capture_, &nextEp_, opts_.steamLighthouseConfigDir,
             [this](LogLevel level, const std::string& text) { Log(level, "%s\n", text.c_str()); }, &doormanCarriers_);
         dongle->SetAutoRadioUpdate(opts_.autoRadioUpdate);
+        dongle->SetSaveSteamConfig(opts_.saveSteamConfig);
         const auto bySerial = [](const auto& a, const auto& b) { return a->Serial() < b->Serial(); };
         dongles.insert(std::upper_bound(dongles.begin(), dongles.end(), dongle, bySerial), dongle);
         std::lock_guard lock(doormanMutex_);
