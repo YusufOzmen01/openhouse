@@ -71,6 +71,14 @@ bool RoomSettle::Update(const std::vector<Base>& bases, double now) {
   return settled;
 }
 
+RoomSettle::Base RoomSettle::Station(const BaseStationState& b, const Eigen::Isometry3d& rawFromWorld) {
+  Eigen::Isometry3d worldFromBase = Eigen::Isometry3d::Identity();
+  const auto& o = b.worldFromBase.orientation;
+  worldFromBase.linear() = Eigen::Quaterniond(o[0], o[1], o[2], o[3]).normalized().toRotationMatrix();
+  worldFromBase.translation() = Eigen::Vector3d(b.worldFromBase.position.data());
+  return {b.serial, b.seen, b.known, rawFromWorld * worldFromBase, b.sigma, b.locked, b.learned};
+}
+
 void RoomPublisher::Close() {
 #ifdef __linux__
   if (shm_) {
@@ -132,14 +140,7 @@ void RoomPublisher::Publish(const SessionSnapshot& snapshot, const Eigen::Isomet
                             unsigned long long roomResets) {
   if (roomResets != roomResets_) { roomResets_ = roomResets; settle_.Restart(); }
   std::vector<RoomSettle::Base> bases;
-  for (const auto& b : snapshot.bases) {
-    Eigen::Isometry3d worldFromBase = Eigen::Isometry3d::Identity();
-    const auto& o = b.worldFromBase.orientation;
-    worldFromBase.linear() = Eigen::Quaterniond(o[0], o[1], o[2], o[3]).normalized().toRotationMatrix();
-    worldFromBase.translation() = Eigen::Vector3d(b.worldFromBase.position.data());
-    bases.push_back({b.serial, b.seen, b.known, rawFromWorld * worldFromBase,
-                     b.sigma, b.locked, b.learned});
-  }
+  for (const auto& b : snapshot.bases) bases.push_back(RoomSettle::Station(b, rawFromWorld));
   // Not settled until its level is (RoomMap::LevelSettled): SteamVR's frame is levelled to it then
   // (RawAlignment), so a tool that aligns once the room is settled never sees it tilt afterwards.
   const bool settled = settle_.Update(bases, now) && snapshot.levelSettled;

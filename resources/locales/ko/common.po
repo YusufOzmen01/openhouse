@@ -98,7 +98,7 @@ msgstr "리피터"
 #: apps/doorman-dongle-manager/ui.cpp:632
 #: apps/doorman-dongle-manager/ui.cpp:4465
 #: apps/openhouse-overlay/ui.cpp:369
-#: apps/openhouse-overlay/ui.cpp:1846
+#: apps/openhouse-overlay/ui.cpp:2029
 msgid "About"
 msgstr "정보"
 
@@ -326,18 +326,18 @@ msgstr "firmwares 폴더에서 펌웨어를 찾을 수 없습니다"
 #: apps/openhouse-installer/ui.cpp:1865
 #: apps/openhouse-installer/ui.cpp:2487
 #: apps/openhouse-installer/ui.cpp:2520
-#: apps/openhouse-overlay/ui.cpp:2428
+#: apps/openhouse-overlay/ui.cpp:2620
 msgid "Next"
 msgstr "다음"
 
 #: apps/openhouse-installer/ui.cpp:1888
-#: apps/openhouse-overlay/ui.cpp:2422
+#: apps/openhouse-overlay/ui.cpp:2614
 msgid "Skip"
 msgstr "건너뛰기"
 
 #: apps/openhouse-installer/ui.cpp:1933
 #: apps/openhouse-installer/ui.cpp:1993
-#: apps/openhouse-overlay/ui.cpp:1866
+#: apps/openhouse-overlay/ui.cpp:2049
 msgid "Reinstall"
 msgstr "다시 설치"
 

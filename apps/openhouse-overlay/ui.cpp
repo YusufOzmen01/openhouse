@@ -1763,6 +1763,188 @@ void Ui::FloorCalibration() {
   }
 }
 
+void Ui::DoubleTrackers(const State& s) {
+  const auto st = Settings(s);
+  if (!st.contains("trackerGroups")) return;  // older driver
+  ImGui::SeparatorText(TR("Double trackers"));
+  const char* modes[] = {TR("Shadow"), TR("Fused")};
+  auto modePicker = [&](int& mode) {
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+    int choice = mode;
+    if (ImGui::Combo(TR("Mode"), &choice, modes, 2)) {
+      if (!choice) { mode = 0; return true; }
+      ImGui::OpenPopup(TR("Switch to Fused?"));
+    }
+    bool accepted = false;
+    if (ImGui::BeginPopupModal(TR("Switch to Fused?"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+      ImGui::TextColored(kWarn, "%s", TR("Fused can cause sudden tracking jumps."));
+      ImGui::TextUnformatted(TR("Switch only while standing still."));
+      ImGui::Spacing();
+      const float w = ImGui::GetFontSize() * 9;
+      if (BigButton(TR("Cancel"), w)) ImGui::CloseCurrentPopup();
+      ImGui::SameLine();
+      if (BigButton(TR("Switch to Fused"), w)) {
+        mode = 1;
+        accepted = true;
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::EndPopup();
+    }
+    return accepted;
+  };
+  ImGui::TextWrapped("%s", TR("Shadow sends only the primary to SteamVR. Fused sends the group pose. Both hide the second tracker."));
+  ImGui::TextWrapped("%s", TR("Keep the waist and chest roles on their respective primaries. Put each primary in good light. Check serials in Devices."));
+  auto warning = [](const std::string& text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+    ImGui::TextWrapped(TR("WARN  %s"), text.c_str());
+    ImGui::PopStyleColor();
+  };
+  for (const auto& msg : st.value("trackerGroupWarnings", std::vector<std::string>{})) warning(msg);
+  const auto primaries = st.value("trackerGroupPrimaries", std::set<std::string>{});
+  auto eligible = [&](const std::string& id, bool primary) {
+    if (primary && st.contains("trackerGroupPrimaries") && !primaries.count(id)) return false;
+    return std::any_of(s.devices.begin(), s.devices.end(), [&](const Device& d) {
+      return d.serial == id && d.role == "tracker" && d.connected && d.enabled;
+    });
+  };
+  auto titleFor = [&](const Device& d) {
+    std::string name = DeviceName(d);
+    if (std::any_of(s.devices.begin(), s.devices.end(), [&](const Device& other) {
+          return other.serial != d.serial && other.role == "tracker" && DeviceName(other) == name;
+        })) name += "  " + d.serial.substr(d.serial.size() > 4 ? d.serial.size() - 4 : 0);
+    return name;
+  };
+  const auto& groups = st.at("trackerGroups");
+  std::set<std::string> used;
+  bool haveHip = false, haveChest = false;
+  for (const auto& row : groups) {
+    for (const auto& id : row.at("serials")) used.insert(id.get<std::string>());
+    const auto& name = row.at("name").get_ref<const std::string&>();
+    haveHip |= name == "hip" || name == "Hip";
+    haveChest |= name == "chest" || name == "Chest";
+  }
+
+  auto pick = [&](const char* label, std::string& serial, const std::string& other, bool primary) {
+    std::string preview = serial.empty() ? TR("Choose tracker") : TR("Offline");
+    if (!serial.empty()) preview += std::string("  ") + serial.substr(serial.size() > 4 ? serial.size() - 4 : 0);
+    for (const auto& d : s.devices) if (d.serial == serial) preview = titleFor(d);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 15);
+    if (!ImGui::BeginCombo(label, preview.c_str())) return;
+    for (const auto& d : s.devices) {
+      if (!eligible(d.serial, primary) || d.serial == other ||
+          (used.count(d.serial) && d.serial != serial)) continue;
+      ImGui::PushID(d.serial.c_str());
+      std::string title = titleFor(d);
+      if (d.battery) title += "  " + std::to_string(*d.battery) + "%";
+      if (ImGui::Selectable(title.c_str(), d.serial == serial)) serial = d.serial;
+      ImGui::PopID();
+    }
+    ImGui::EndCombo();
+  };
+  auto save = [&](const json& old, const json& value) {
+    Send(json{{"cmd", "editTrackerGroup"}, {"previous", old}, {"group", value}}.dump(), TR("Double trackers"));
+  };
+  for (const auto& row : groups) {
+    const auto name = row.at("name").get<std::string>();
+    const auto ids = row.at("serials").get<std::array<std::string, 2>>();
+    bool enabled = row.at("enabled");
+    int mode = row.value("mode", "shadow") == "fused" ? 1 : 0;
+    const json old = {{"name", name}, {"serials", ids}, {"enabled", enabled}, {"mode", mode ? "fused" : "shadow"}};
+    ImGui::PushID(ids[0].c_str());
+    ImGui::Separator();
+    const char* title = name == "hip" ? TR("Hip") : name == "chest" ? TR("Chest") : name.c_str();
+    ImGui::TextColored(kAccent, "%s", title);
+    ImGui::SameLine();
+    const bool blocked = !enabled && (!eligible(ids[0], true) || !eligible(ids[1], false));
+    ImGui::BeginDisabled(blocked);
+    if (ImGui::Checkbox(TR("Enabled"), &enabled)) {
+      auto value = old;
+      value["enabled"] = enabled;
+      save(old, value);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (!enabled) {
+      if (ImGui::Button(TR("Remove group"))) save(old, nullptr);
+    } else if (!row.value("waiting", false) && !row.value("shadowFailed", false)) {
+      if (ImGui::Button(TR("Re-learn offset")))
+        Send(json{{"cmd", "relearnTrackerGroup"}, {"serial", ids[0]}}.dump(), TR("Re-learn offset"));
+    }
+    if (modePicker(mode)) {
+      auto value = old;
+      value["mode"] = mode ? "fused" : "shadow";
+      save(old, value);
+    }
+    if (row.value("shadowFailed", false))
+      warning(TR("Shadow calculation stopped for this pair. Primary tracking continues."));
+    else if (enabled && !mode)
+      ImGui::TextDisabled("%s", TR("Carrier and weights below are for analysis only."));
+    auto pair = ids;
+    pick(TR("Primary"), pair[0], pair[1], true);
+    pick(TR("Second"), pair[1], pair[0], false);
+    if (pair != ids) {
+      auto value = old;
+      value["serials"] = pair;
+      save(old, value);
+    }
+    if (blocked) warning(TR("Connect and enable both trackers. Put the primary in good light."));
+    const auto message = row.value("warning", std::string{});
+    if (!message.empty()) warning(name + ": " + message);
+    const bool learned = row.value("learned", false);
+    const bool checking = row.value("relearning", false);
+    const bool active = enabled && !row.value("shadowFailed", false) &&
+                        !row.value("waiting", false) && !row.value("wrongRole", false);
+    if (!enabled) ImGui::TextDisabled("%s", TR("Off"));
+    else if (!active && message.empty() && !row.value("shadowFailed", false)) ImGui::TextColored(kWarn, "%s", TR("Group ignored"));
+    else if (active && (!learned || checking) && message.empty()) {
+      if (!row.value("stationsReady", s.room.settled)) ImGui::TextWrapped("%s", TR("Waiting for the level and the stations used by this pair to settle."));
+      // A first learn needs a common turn, even after Re-learn on an unlearned pair.
+      else if (row.value("learnTurn", false)) ImGui::TextWrapped("%s", TR("Learning the pair: slowly turn your whole body, keeping both trackers firmly mounted."));
+      else if (checking) ImGui::TextWrapped("%s", TR("Checking new offset. Keep both trackers in view and firmly mounted."));
+      else ImGui::TextWrapped("%s", TR("Learning offset. Keep both trackers in view for half a second."));
+    }
+    if (active && learned) {
+      if (row.value("conflict", false)) warning(TR("Trackers disagree. Check both mounts and visibility."));
+      const auto& carrier = row.at("carrier");
+      const auto* label = carrier == "primary" ? TR("Primary") : carrier == "second" ? TR("Second") : TR("Lost");
+      const double primaryShare = row.value(NOTR("primary"), 0.), secondShare = row.value(NOTR("secondary"), 0.);
+      const double offset = row.value(NOTR("offset"), 0.);
+      ImGui::Text(TR("%s   %.0f%% / %.0f%%   offset %.1f cm"), label, 100 * primaryShare, 100 * secondShare, 100 * offset);
+      const double gap = row.value("distance", -1.), angle = row.value("degrees", -1.);
+      if (gap >= 0) ImGui::TextColored(gap > .03 || angle > 5 ? kWarn : kInfo,
+                                      TR("Difference %.1f cm / %.1f deg"), gap * 100, angle);
+      else ImGui::TextDisabled("%s", TR("Waiting for both trackers to compare poses"));
+    }
+    ImGui::PopID();
+  }
+  ImGui::Separator();
+  if (!(haveHip && haveChest) && ImGui::TreeNode(TR("Add group"))) {
+    const char* roles[] = {TR("Hip"), TR("Chest")};
+    // The overlay offers the two standard roles. Custom groups in the
+    // settings file remain editable and reserve their members as well.
+    if (haveHip != haveChest) {
+      newRole_ = haveHip ? 1 : 0;
+      ImGui::TextUnformatted(roles[newRole_]);
+    } else {
+      ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+      ImGui::Combo(TR("Group"), &newRole_, roles, 2);
+    }
+    modePicker(newMode_);
+    pick(TR("Primary"), newPair_[0], newPair_[1], true);
+    pick(TR("Second"), newPair_[1], newPair_[0], false);
+    ImGui::BeginDisabled(!eligible(newPair_[0], true) || !eligible(newPair_[1], false) ||
+                         used.count(newPair_[0]) || used.count(newPair_[1]));
+    if (ImGui::Button(TR("Enable pair"))) {
+      save(nullptr, json{{"name", newRole_ ? "chest" : "hip"}, {"serials", newPair_}, {"enabled", true},
+                         {"mode", newMode_ ? "fused" : "shadow"}});
+      newPair_ = {};
+      newRole_ = newMode_ = 0;
+    }
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
+}
+
 void Ui::SettingsPage() {
   Title(TR("Settings"), lh::ui::Icon::Settings);
   if (!client_.Connected() || !client_.HaveState()) { ImGui::TextDisabled(TR("Not connected")); return; }
@@ -1798,6 +1980,7 @@ void Ui::SettingsPage() {
   ImGui::EndDisabled();
   ImGui::SeparatorText(TR("Index controllers"));
   toggle("experimentalIndexFingers", TR("Experimental Index finger tracking"), TR("Smoother fingers that spread apart"));
+  DoubleTrackers(client_.Current());
   ImGui::SeparatorText(TR("Mixed basestations (experimental)"));
   toggle("mixedLight", TR("Enabled"));
   ImGui::BeginDisabled(!st.value("mixedLight", false));
@@ -1898,10 +2081,19 @@ const char* RoleText(const std::string& wire) {
   return TR("No role");
 }
 bool Live(const Device& d) { return d.connected && d.state != "disconnected"; }
+// The second tracker of a double-tracker pair that is on: hidden from SteamVR, so it takes no body role.
+bool PairedSecond(const json& st, const std::string& serial) {
+  const json groups = st.value("trackerGroups", json::array());
+  return groups.is_array() && std::any_of(groups.begin(), groups.end(), [&](const json& g) {
+    const json ids = g.value("serials", json::array());
+    return g.value("enabled", false) && !g.value("wrongRole", false) && ids.is_array() && ids.size() == 2 && ids[1] == serial;
+  });
+}
 std::vector<const Device*> Trackers(const State& s) {
+  const json st = Settings(s);
   std::vector<const Device*> out;
   for (const auto& d : s.devices)
-    if (d.role == "tracker" && Live(d)) out.push_back(&d);
+    if (d.role == "tracker" && Live(d) && !PairedSecond(st, d.serial)) out.push_back(&d);
   return out;
 }
 ImU32 Col(const ImVec4& c, float alpha = 1) { return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * alpha)); }
@@ -1969,7 +2161,7 @@ void Ui::RoleCombo(const State& s, const Device& d, float width) {
     for (const auto& r : RoleChoices()) {
       // a role another connected tracker has is greyed out
       const bool taken = std::any_of(s.devices.begin(), s.devices.end(), [&](const Device& o) {
-        return o.serial != d.serial && Live(o) && RoleOf(st, o.serial) == r.wire;
+        return o.serial != d.serial && Live(o) && !PairedSecond(st, o.serial) && RoleOf(st, o.serial) == r.wire;
       });
       if (ImGui::Selectable(r.text, mine == r.wire, taken ? ImGuiSelectableFlags_Disabled : 0)) choose(r.wire);
     }

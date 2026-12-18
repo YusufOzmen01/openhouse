@@ -24,7 +24,7 @@ Settings are in `~/.config/lh/` on Linux and `%APPDATA%\lh\` on Windows.
 If you used the openhouse page in SteamVR's settings in an older version, your settings there are moved into `settings.json` the first time the new version starts.
 
 ## settings.json
-openhouse-overlay's Settings page changes it for you, but you can also edit it by hand. Smoothing, prediction, the covered-device options (except the `slideCoveredDevices` and `holdCoveredExcept` lists) and the mixed options apply within a second, the rest after a restart.
+openhouse-overlay's Settings page changes it for you, but you can also edit it by hand. Smoothing, prediction, the covered-device options (except the `slideCoveredDevices` and `holdCoveredExcept` lists), double trackers and the mixed options apply within a second, the rest after a restart.
 
 ```json
 {
@@ -54,6 +54,7 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 | `roles` | Changes a device's role: `left_hand`, `right_hand` or `generic_tracker`. For example a Vive controller on your hip as a tracker |
 | `controllers` | Which controller is left and which is right |
 | `disabledDevices` | openhouse ignores these devices completely |
+| `trackerGroups` | Optional ordered pairs of trackers. See [Double trackers](#double-trackers) |
 | `disableImuDevices` | Ignores the IMU on these devices and tracks them optically only (useful for devices with a broken or noisy IMU) |
 | `positionSmoothingMs`, `rotationSmoothingMs` | How long a tracking correction takes to show up, 60 ms by default. Lower means less delay, but small corrections can show up as tiny jumps. 0 turns it off |
 | `hideLostDevices` | SteamVR only: hides a controller or tracker that loses tracking. Off keeps it where it was last seen until it's found again. On by default |
@@ -71,6 +72,122 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 | `ignoreUpdates` | Off by default. On: no check for new openhouse releases. Doorman dongle and device firmware still updates, since it has to match the driver |
 | `baseStations` | Turning base stations on and off over Bluetooth: `manage` turns it on, `autoPower` turns them on and off with SteamVR/Monado, `sleep` is `standby` or `off` for 2.0 base stations. See [Base stations](basestations.md#turning-base-stations-on-and-off) |
 | `mixedLight` | Mixed 1.0 and 2.0 base stations, off by default. `"mixedLight": true` is enough to turn it on. See [Base stations](basestations.md#mixed-10-and-20-base-stations-experimental) |
+
+### Double trackers
+
+Under **Settings > Double trackers > Add group**, choose **Hip** or **Chest**
+and pick two connected trackers. Keep the waist or chest role on the **primary**
+in SteamVR. Use a rigid belt for the hip and a secure harness for the chest,
+with the second chest tracker on the back or side of the same torso segment.
+Confirm the serials in Devices. Duplicate names show the last four characters.
+
+Enable either pair or both together before starting the game. The remaining
+role is offered automatically. Each group shows its own carrier, weights,
+spacing, pose difference and warnings. Disable a group to reveal **Remove group**.
+Changing its members or toggling it restarts only that group's calibration.
+
+Choose **Shadow** (default, including older settings without `mode`) to send
+the ordinary primary pose to SteamVR. A dark or offline primary behaves as it
+would on its own. The second stays hidden. Both batteries and physical poses
+remain available. Carrier, weights and disagreements describe what fusion
+would do. Record Session writes separate `shadow` rows in the driver sidecar,
+with the recording time `t` and pose time `pt`. The `pose` rows always describe
+the actual host output. If shadow calculation fails, that pair stops computing
+until toggled. Physical tracking and hiding continue.
+
+Choose **Fused** to send the group pose under the primary identity. This is
+experimental. Confirm the warning in the overlay to enable it. Switching modes keeps the same device set and learned offset.
+The corresponding top-level setting is
+
+```json
+{
+  "trackerGroups": [
+    { "name": "hip", "serials": ["example-hip-front", "example-hip-back"], "enabled": true, "mode": "shadow" },
+    { "name": "chest", "serials": ["example-chest-front", "example-chest-back"], "enabled": true, "mode": "shadow" }
+  ]
+}
+```
+
+Replace the examples with the exact device serials in order. Each entry needs a
+nonempty name, two different serials and a boolean enabled flag. If supplied,
+`mode` must be `"shadow"` or `"fused"`. A bad entry is
+ignored with a warning. Sharing a serial across pairs (even disabled ones)
+invalidates all pairs using it. Correct the shared serial in the file before
+using the overlay. Omit the key or use an empty list for normal
+operation. Keep both devices out of `disabledDevices`, which stops tracking.
+
+The primary keeps its SteamVR identity and pose frame. The second stays in the
+overlay and session recording. SteamVR skips adding it, or sees it disconnected
+if already added. Disabling a pair publishes the devices separately again.
+Names are labels only. SteamVR assigns the role.
+While a pair is on, the second is also left out of Tracker estimation: its
+body role stays in `tracker_roles.json` but is not used, so give the role to
+the primary.
+
+The overlay requires a valid tracking pose with recent accepted light before
+enabling a primary. A pair enabled at startup reserves the second serial
+immediately because SteamVR cannot remove a device once added. The overlay
+and driver log say "hip: waiting for Front to track" (using your group and
+tracker names, or the serial). A preinitialized primary may appear connected
+but uninitialized. That group has no usable pose until its primary tracks. A
+missing primary has no SteamVR device at all. Bring it into view or disable
+the pair. The second cannot supply a primary pose without a measured offset.
+
+The following behavior applies to the Fused output and to the separate
+Shadow calculation. Only the primary supplies a pose until both trackers have at least half
+a second of stable relative poses in good light. The first learn also
+needs both trackers to turn together by at least 10 degrees in that
+window: slowly turn your whole body (a chest pair can also turn just the upper body). A relearn needs no
+turn. A separation over 80 cm is never learned. If another station keeps
+the whole room from settling, learning can proceed once the level settles
+and the pair's own stations are stable for three seconds. A completed level
+trim in the active SteamVR room also counts as level readiness. These include
+both primary bases and any station used in the last half second.
+The relative transform must stay within 15 mm and 2.5 degrees of the start of
+that window. What matters is motion between the mounts. Calibration is session-only.
+Small drift is followed slowly. If a mount moves, check both trackers and use
+**Re-learn offset** on that group. The previous offset stays active during
+validation. A shift over 3 cm or 5 degrees
+requires this explicit request and two seconds of consistent observations.
+Check the new distance before calibrating in a game. Reflections can fool
+both devices.
+
+The secondary can take over only after three fresh, independent pairs agree
+within 3 cm and 5 degrees. A room revision, loss of the secondary or a
+conflict requires new paired evidence. See [failover rules](../ai/driver/tracker_groups.md).
+
+After joint loss, the host-facing correction beyond gyro motion is limited
+to 3 degrees per update and 300 degrees per second. By default SteamVR hides invalid
+poses. A valid hold during `lostGraceMs` does not count as hidden time.
+After half a second continuously hidden, two fresh trackers agreeing on
+a position more than 45 cm from the previous display start there directly.
+Expect a change across the invisible interval. Hosts that hold a visible
+pose retain the return glide.
+
+The secondary can keep the same SteamVR waist or chest moving if the learned
+primary powers off and its enabled device record remains. Look for the
+offline carrier warning. With an unknown or disabled primary, the second
+stays hidden and **that group has no usable pose**. The same applies if
+only the second arrives before calibration. A missing or disabled second
+leaves the primary on its own. Non-tracker roles or a hidden primary
+invalidate the pair. Roles here are configured roles, including controllers
+configured as generic trackers. Check WARN messages in Double trackers.
+
+Fused keeps a fresh primary unchanged until a failover. A fresh, confirmed
+secondary can take over when the primary is invalid, its report is dated
+1 s or more off, it has had no light for more than 170 ms, or it has been
+coasting for more than 50 ms. Report delay alone never starts a failover.
+When the primary returns, the secondary can
+carry through 60 ms of agreement, for at most three seconds after a fresh
+return. Losing confirmation ends the wait immediately. The primary then
+supplies the motion while any remaining position and rotation error is
+corrected gradually. Both trackers can drift together.
+
+A failed settings reload retains the last good pairs and their offsets.
+A valid object with no group key (or an empty list) turns grouping off.
+With an unreadable file at first startup there is no previous configuration.
+Check the file before relying on grouping. SteamVR cannot remove a device
+registered earlier in the session, even if it later shows disconnected.
 
 ## Tracker roles
 `tracker_roles.json` holds the body role of each tracker for **Move covered body** and **Move covered arms**, set on the overlay's Tracker estimation page: `{"LHR-XXXXXXXX": "left foot"}`. The roles are `chest`, `waist`, `left elbow`, `right elbow`, `left hand`, `right hand`, `left knee`, `right knee`, `left foot` and `right foot`; an unknown one is ignored. It's kept by serial, so a role follows its tracker when you swap one. It works under SteamVR, Monado and WiVRn.

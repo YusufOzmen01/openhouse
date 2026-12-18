@@ -64,6 +64,16 @@
 // when the room is reset (SteamVR settings, or its file deleted while running).
 #pragma once
 
+// Tracker group settings and commands:
+//                       "trackerGroups":[{"name","serials","enabled","mode","wrongRole","learned","confirmed","carrier",
+//                                         "primary","secondary","offset","distance","degrees",
+//                                         "relearning","warning","conflict","waiting","shadowFailed",
+//                                         "stationsReady","learnTurn"}],
+//                       "trackerGroupWarnings":[...],"trackerGroupPrimaries":[...],
+//   {"type":"command","id":N,"cmd":"editTrackerGroup","previous":row|null,"group":row|null}
+//       A row contains name, serials and enabled, with optional mode. Null adds (previous) or removes (group).
+//   {"type":"command","id":N,"cmd":"relearnTrackerGroup","serial":"example-primary"}  primary serial
+
 #include <cstddef>
 
 namespace lh::telemetry {

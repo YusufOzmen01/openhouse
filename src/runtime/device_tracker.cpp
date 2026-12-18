@@ -196,6 +196,7 @@ void DeviceTracker::ResetFilter() {
   supportPrimary_ = {};
   outvoted_.clear();
   ++lightDiag_.resets;
+  if (groupHealth_) ++trackingEpoch_;
   filter_ = std::make_unique<LighthouseDirect>(model_);
   refusedLit_ = 0;
   calibratedAt_ = 0;
@@ -595,6 +596,7 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
     }
   }
   if (frame.baseSerial && usedLight) {
+    if (groupHealth_) ++acceptedLight_[frame.baseSerial];
     lastUsed_[frame.baseSerial] = frame.syncTime;
     std::set<int> lit;
     for (const auto& s : frame.samples) lit.insert(s.sensor);
@@ -1132,6 +1134,18 @@ void DeviceTracker::CheckHealth() {
   }
   if (reason.find("no optical samples") != std::string::npos) StartHoldDark("covered");
   ResetFilter();
+}
+
+void DeviceTracker::FillPoseHealth(DevicePose& pose) const {
+  pose.trackingEpoch = trackingEpoch_;
+  if (!pose.valid || !filter_->Bootstrapped()) return;
+  // Same acceptance clock as the coast anchor. The still hold and unsmoothed
+  // paths may bypass that anchor, so only use its timestamp for the same hit.
+  const double hit = filter_->LastOpticalTime();
+  const double accepted = hit == lastOpticalSeen_ ? std::max(hit, lastOpticalTaken_) : hit;
+  pose.lightAge = std::max(0.0, Now() - accepted);
+  const auto& f = filter_->Filter();
+  pose.positionVariance = std::max(0.0, f.P(0, 0) + f.P(1, 1) + f.P(2, 2));
 }
 
 TrackerOutput DeviceTracker::RawOutput() const {

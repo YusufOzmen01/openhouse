@@ -15,6 +15,11 @@ class RawAlignment {
   const std::string& RoomId() const { return roomId_; }
   // How far SteamVR's level was off ours (deg), once decided this session; < 0 until then.
   double LevelTrimDegrees() const { return trimDecided_ ? trimDegrees_ : -1; }
+  // A decision can precede completion by many snapshots. A missing anchor
+  // clears roomId_ even though the last trim decision is retained.
+  bool LevelTrimApplied() const {
+    return !roomId_.empty() && trimDecided_ && Eigen::AngleAxisd(trimTarget_ * trim_.transpose()).angle() <= 1e-9;
+  }
   int LevelTrimDecisions() const { return trimDecisions_; }  // one per room this session
   // On the next Update, the frame is turned to our room's level at once and held there (openhouse-level).
   // false: no anchor yet.

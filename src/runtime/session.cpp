@@ -23,6 +23,7 @@
 
 #include "common/doorman_channel_settings.hpp"
 #include "device_role.hpp"
+#include "update_connection.hpp"
 #include "device_tracker.hpp"
 #include "covered_legs.hpp"
 #include "index_input.hpp"
@@ -203,8 +204,18 @@ class SessionImpl final : public Session, public InputSinkBase {
   void Stop() override;
   bool Running() const override { return running_; }
   bool Finished() const override { return finished_; }
-  SessionSnapshot Snapshot() const override;
-  std::vector<DeviceUpdate> Updates() const override;
+  SessionSnapshot Snapshot() const override { return SnapshotImpl(false); }
+  SessionSnapshot GroupSnapshot() const override { return SnapshotImpl(true); }
+  SessionSnapshot SnapshotImpl(bool checkPrimary) const;
+  void SetTrackerGroupsEnabled(bool enabled) override {
+    std::lock_guard lock(mutex_);
+    groupsEnabled_ = enabled;
+    for (auto& [id, d] : devices_)
+      if (d.tracker) d.tracker->SetGroupHealth(enabled);
+  }
+  std::vector<DeviceUpdate> Updates() const override { return UpdatesImpl(nullptr); }
+  std::vector<DeviceUpdate> RecordedUpdates(RecordedRoom& room) const override { return UpdatesImpl(&room); }
+  std::vector<DeviceUpdate> UpdatesImpl(RecordedRoom* recording) const;
   double HostNow() const override {
     std::lock_guard lock(mutex_);
     if (options_.replayPath.empty() && running_) now_ = std::max(now_, SteadyNow());
@@ -491,6 +502,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   DevicePose MakePose(const Device& d) const;
   double HostTime(const Device& d, double deviceTime) const { return deviceTime + d.clockOffset; }
 
+  bool groupsEnabled_ = false;
   SessionOptions options_;
   mutable std::mutex mutex_;
   std::map<DeviceId, Device> devices_;
@@ -779,15 +791,21 @@ void SessionImpl::ReplayMain() {
                      nextTrace = std::max(nextTrace + 1.0 / options_.replayTraceRate, r.hostTime);
                      for (const auto& u : Updates()) {
                        const auto& p = u.pose;
+                       char health[256]{};
+                       if (options_.replayTraceHealth)
+                         std::snprintf(health, sizeof health,
+                                       ",\"age\":%.9g,\"variance\":%.9g,\"omega\":[%.9g,%.9g,%.9g]",
+                                       p.lightAge, p.positionVariance, p.angularVelocity[0],
+                                       p.angularVelocity[1], p.angularVelocity[2]);
                        std::fprintf(trace,
                                     "{\"t\":%.6f,\"serial\":\"%s\",\"valid\":%d,\"state\":\"%s\",\"result\":%d,"
-                                    "\"position\":[%.6f,%.6f,%.6f],\"orientation\":[%.7f,%.7f,%.7f,%.7f],\"velocity\":[%.5f,%.5f,%.5f],\"acceleration\":[%.3f,%.3f,%.3f],\"ft\":%.6f,\"fp\":[%.6f,%.6f,%.6f],\"pt\":%.6f}\n",
+                                    "\"position\":[%.6f,%.6f,%.6f],\"orientation\":[%.7f,%.7f,%.7f,%.7f],\"velocity\":[%.5f,%.5f,%.5f],\"acceleration\":[%.3f,%.3f,%.3f],\"ft\":%.6f,\"fp\":[%.6f,%.6f,%.6f],\"pt\":%.6f%s}\n",
                                     r.hostTime, u.serial.c_str(), int(p.valid), ToString(p.state), int(p.result),
                                     p.worldFromImu.position[0], p.worldFromImu.position[1], p.worldFromImu.position[2],
                                     p.worldFromImu.orientation[0], p.worldFromImu.orientation[1], p.worldFromImu.orientation[2],
                                     p.worldFromImu.orientation[3], p.velocity[0], p.velocity[1], p.velocity[2],
                                     p.acceleration[0], p.acceleration[1], p.acceleration[2],
-                                    p.filterTime, p.filterPosition[0], p.filterPosition[1], p.filterPosition[2], p.hostTime);
+                                    p.filterTime, p.filterPosition[0], p.filterPosition[1], p.filterPosition[2], p.hostTime, health);
                      }
                    }
                  });
@@ -906,6 +924,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.imuFromHead = objectFromImu.inverse() * objectFromHead;
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
+    d.tracker->SetGroupHealth(groupsEnabled_);
     d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
     d.tracker->SetReportAcceleration(reportAcceleration_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
@@ -1977,7 +1996,7 @@ DevicePose SessionImpl::MakePose(const Device& d) const {
   return pose;
 }
 
-SessionSnapshot SessionImpl::Snapshot() const {
+SessionSnapshot SessionImpl::SnapshotImpl(bool checkPrimary) const {
   std::lock_guard lock(mutex_);
   SessionSnapshot snap;
   if (options_.replayPath.empty() && running_) now_ = std::max(now_, SteadyNow());
@@ -1995,6 +2014,8 @@ SessionSnapshot SessionImpl::Snapshot() const {
     s.info.imuDisabled = disableImuDevices_.count(id) > 0;
     s.info.holdCovered = !holdCoveredExcept_.count(id);
     s.pose = MakePose(d);
+    if ((groupsEnabled_ || checkPrimary) && d.info.role == DeviceRole::Tracker)
+      d.tracker->FillPoseHealth(s.pose);
     if (!s.info.connected || !s.info.enabled || d.preinitConnected) {
       s.pose.state = TrackingState::Disconnected;
       s.pose.valid = false;
@@ -2042,9 +2063,17 @@ SessionSnapshot SessionImpl::Snapshot() const {
   return snap;
 }
 
-std::vector<DeviceUpdate> SessionImpl::Updates() const {
+std::vector<DeviceUpdate> SessionImpl::UpdatesImpl(RecordedRoom* recording) const {
   std::lock_guard lock(mutex_);
   if (options_.replayPath.empty() && running_) now_ = std::max(now_, SteadyNow());
+  if (recording) {
+    recording->stations.reset();
+    if (recording->revision != room_.Revision()) {
+      recording->revision = room_.Revision();
+      auto& stations = recording->stations.emplace();
+      for (const auto& b : room_.Bases()) stations.emplace(b.serial, ToPose(b.worldFromBase));
+    }
+  }
   std::vector<DeviceUpdate> out;
   out.reserve(devices_.size());
   for (const auto& [id, d] : devices_) {
@@ -2052,17 +2081,18 @@ std::vector<DeviceUpdate> SessionImpl::Updates() const {
     DeviceUpdate u;
     u.serial = id;
     u.role = d.info.role;
-    // As Snapshot(): a preinitialized device shows connected (not tracking) before it attaches.
-    u.connected = d.preinitConnected || (d.attached && now_ - d.lastData < 1.0);
     u.enabled = Enabled(id);
     u.batteryPercent = d.info.batteryPercent;
     u.charging = d.info.charging;
-    u.pose = MakePose(d);
-    if (!u.connected || !u.enabled || d.preinitConnected) {
-      u.pose.state = TrackingState::Disconnected;
-      u.pose.valid = false;
-      u.pose.result = TrackingResult::Uninitialized;
+    if (groupsEnabled_) u.roomRevision = room_.Revision();
+    if (recording) {
+      const auto& counts = d.tracker->AcceptedLight();
+      u.acceptedLight.assign(counts.begin(), counts.end());
     }
+    u.pose = MakePose(d);
+    if (options_.replayTraceHealth || (groupsEnabled_ && u.role == DeviceRole::Tracker))
+      d.tracker->FillPoseHealth(u.pose);
+    runtime::ApplyConnection(u, d.preinitConnected, d.attached, now_ - d.lastData);
     if (d.input && u.enabled) u.input = d.input->State();
     out.push_back(std::move(u));
   }
@@ -2417,6 +2447,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       ApplyLearnedImu(serial, d.info.configJson, &model);
       model.serial = serial;
       d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_);
+      d.tracker->SetGroupHealth(groupsEnabled_);
       d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
       d.tracker->SetReportAcceleration(reportAcceleration_);
       d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
@@ -2460,6 +2491,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     ApplyLearnedImu(id, d.info.configJson, &model);
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
+    d.tracker->SetGroupHealth(groupsEnabled_);
     d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
     d.tracker->SetReportAcceleration(reportAcceleration_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
