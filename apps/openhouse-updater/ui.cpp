@@ -1,10 +1,12 @@
 #include "ui.hpp"
+#include "sw3.hpp"
 #include "common/i18n.hpp"
 #include "common/ui_language.hpp"
 #include "common/ui_fonts.hpp"
 #include "platform/platform.hpp"
 
 #include <imgui.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -373,14 +375,38 @@ void Ui::StartRadio(DongleView& v, int slot) {
       });
 }
 
+// Reject a missing or mislabelled SW3 package before requesting a bank erase.
+static uint16_t Sw3Version(const fs::path& dir) {
+  const auto* board = lh::doorman_boards::Named("sw3");
+  std::vector<uint8_t> data;
+  if (!board || dir.empty() || !lh::dongle_firmware::Read(dir, *board, "board.json", &data)) return 0;
+  auto meta = nlohmann::json::parse(data, nullptr, false);
+  if (!meta.is_object() || meta["name"] != board->name || meta["id"] != board->id ||
+      meta["softdevice"] != true || meta["flash"] != "valve") return 0;
+  return lh::dongle_firmware::Version(dir, *board);
+}
+
 // The driver lets go of the dongle first (it would keep sending its own commands between ours, and
 // the dongle's erase stalls them): the firmware goes in once it has.
-void Ui::StartDongleUpdate(DongleView& v) {
+void Ui::StartDongleUpdate(DongleView& v, bool installSw3) {
   const std::string serial = v.state.serial;
-  if (DriverRunning()) {
-    telemetry_.SendCommand("{\"cmd\":\"holdDongle\",\"receiver\":\"" + serial + "\",\"seconds\":120}");
+  const bool hold = DriverRunning();
+  DongleJob next{"holding", 0, "", now_, hold};
+  if (installSw3 || v.state.Sw3Radio()) {
+    next.sw3Version = Sw3Version(PackageFolder("dongle"));
+    if (!next.sw3Version || (v.state.bank != 1 && v.state.bank != 2)) {
+      std::lock_guard lock(*jobMutex_);
+      dongleJobs_[serial] = {"failed", 0, TR("Check the SW3 firmware package and reconnect the receiver"), now_};
+      return;
+    }
+    next.sw3Bank = 3 - v.state.bank;
+  }
+  {
     std::lock_guard lock(*jobMutex_);
-    dongleJobs_[serial] = {"holding", 0, "", now_, true};
+    dongleJobs_[serial] = next;
+  }
+  if (hold) {
+    telemetry_.SendCommand("{\"cmd\":\"holdDongle\",\"receiver\":\"" + serial + "\",\"seconds\":120}");
     return;
   }
   WriteDongle(v);
@@ -393,15 +419,23 @@ void Ui::ReleaseDongle(const std::string& serial) {
 void Ui::WriteDongle(DongleView& v) {
   if (v.state.ValveSingleImage()) { MigrateRadio(v); return; }
   const std::string serial = v.state.serial;
-  bool held = false;
+  DongleJob pending;
   {
     std::lock_guard lock(*jobMutex_);
-    held = dongleJobs_[serial].held;
+    pending = dongleJobs_[serial];
   }
-  const auto* board = lh::doorman_boards::Find(v.state.board, v.state.softdeviceVariant);
+  const bool held = pending.held;
+  const auto* board = pending.sw3Bank ? lh::doorman_boards::Named("sw3")
+                                     : lh::doorman_boards::Find(v.state.board, v.state.softdeviceVariant);
   const fs::path dir = PackageFolder("dongle");
   std::vector<uint8_t> image;
   auto& job = dongleJobs_[serial];
+  if (pending.sw3Bank && ((!v.state.Sw3Radio() && !(v.state.NekoSync() && v.state.tundraHub)) || !v.state.softdeviceVariant ||
+                          v.state.bank != 3 - pending.sw3Bank || Sw3Version(dir) != pending.sw3Version)) {
+    std::lock_guard lock(*jobMutex_);
+    job = {"failed", 0, TR("The receiver changed during the update"), now_, held};
+    return;
+  }
   if (!board || dir.empty() || !lh::dongle_firmware::Read(dir, *board, lh::doorman_boards::BankEntry(v.state.bank), &image) || image.size() < 1024) {
     std::lock_guard lock(*jobMutex_);
     job = {"failed", 0, TR("The dongle's firmware is missing next to the app"), now_, held};
@@ -409,7 +443,8 @@ void Ui::WriteDongle(DongleView& v) {
   }
   {
     std::lock_guard lock(*jobMutex_);
-    job = {"writing", 0, "", now_, held};
+    job.state = "writing";
+    job.startT = now_;
   }
   v.dongle->BankUpdate(
       std::move(image),
@@ -562,7 +597,11 @@ void Ui::AdvanceRuns(double now) {
       auto it = dongleJobs_.find(v.state.serial);
       if (it != dongleJobs_.end() && it->second.state == "holding" && now - it->second.startT > 1.5) write = true;
       // The dongle back after its restart.
-      if (it != dongleJobs_.end() && it->second.state == "restarting" && !v.firmwareOld) it->second.state = "done";
+      if (it != dongleJobs_.end() && it->second.state == "restarting") {
+        auto& j = it->second;
+        if (j.sw3Bank ? v.state.Sw3Radio() && v.state.bank == j.sw3Bank && v.state.firmware == j.sw3Version
+                      : !v.firmwareOld) j.state = "done";
+      }
     }
     if (write) WriteDongle(v);
   }
@@ -791,6 +830,42 @@ void Ui::DrawDongle(DongleView& v, float width) {
   ImGui::PopTextWrapPos();
 }
 
+void Ui::DrawSw3Install(const std::vector<DongleView*>& radios, const fs::path& dir) {
+  if (options_.automatic || !options_.device.empty() || dir.empty() || Busy()) return;
+  std::vector<const dongle::DongleState*> states;
+  std::string identity;
+  for (const auto* v : radios) {
+    if (runs_[v->state.serial].active) return;
+    states.push_back(&v->state);
+    identity += "/" + v->state.serial;
+  }
+  const auto* sw3 = lh::doorman_boards::Named("sw3");
+  if (!CanInstallSw3(states) || !sw3 || !lh::dongle_firmware::Has(dir, *sw3)) return;
+
+  // Bind the confirmation to this hub and these exact radios.
+  ImGui::PushID(selected_.c_str());
+  ImGui::PushID(identity.c_str());
+  if (ImGui::Button(TR("Install Tundra SW3 firmware..."))) ImGui::OpenPopup("sw3");
+  if (ImGui::BeginPopupModal("sw3", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24);
+    ImGui::TextColored(kWarn, "%s", TR("Is this a Tundra SW3?"));
+    ImGui::TextUnformatted(TR("Only install this on a Tundra SW3. Other receivers can report the same board ID. "
+                              "This changes the receiver firmware and leaves paired devices alone."));
+    ImGui::PopTextWrapPos();
+    for (const auto* r : states) ImGui::TextUnformatted(r->serial.c_str());
+    if (ImGui::Button(TR("Cancel"))) ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    if (ImGui::Button(TR("Install on this SW3"))) {
+      for (auto* v : radios)
+        if (!v->state.Sw3Radio()) StartDongleUpdate(*v, true);
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+  ImGui::PopID();
+  ImGui::PopID();
+}
+
 void Ui::DrawReceiver(const std::vector<DongleView*>& radios, float width) {
   const float fs = ImGui::GetFontSize();
   const auto& first = radios.front()->state;
@@ -834,6 +909,7 @@ void Ui::DrawReceiver(const std::vector<DongleView*>& radios, float width) {
     CardEnd();
     ImGui::PopID();
   }
+  DrawSw3Install(radios, dongleDir);
   if (installer) ImGui::TextColored(kMuted, "%s", TR("Update it from openhouse-installer"));
   ImGui::SeparatorText(TR("Devices"));
   bool none = true;

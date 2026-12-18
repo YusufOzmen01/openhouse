@@ -184,6 +184,10 @@ If you don't want a dongle to ever become a repeater (for example two PCs in the
 
 - **Channels**: loss per channel. The dongle skips bad channels for a while (shown grey), the blue ones are in use. You can block channels yourself, scan the 2.4 GHz band from the dongle and tune when the dongle drops a channel
 
+On a [Tundra SW3 with hybrid sync](../doorman/SW3-wired-sync.md), **Keep SW3 channel groups fixed**
+reserves a group for each radio even when its trackers are off. This option applies only when the three
+SW3 radios are the only Doorman dongles connected.
+
 <img src="../images/dongle-manager-channels.png" alt="The dongle manager's channels" width="720">
 
 - **Timing**: how the dongle schedules its calls to the devices. **3 Adaptive** is the default and the one to use. Pin a mode to have it set again whenever the dongle connects. Generally, you don't have to touch this

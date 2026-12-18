@@ -56,6 +56,7 @@ inline constexpr Board kBoards[] = {
   {"etee_dongle", 22, false, "etee Dongle", "SlimeVR receiver (UF2)", "nrf52840", "uf2", false, false, false, false, "etee_dongle_uf2"},
   {"nekovr", 23, true, "Multi Receiver (Index HMD)", "An Index HMD multi receiver's radio", "nrf52840", "valve_serial", false, true, false, false, ""},
   {"nekovr_sync", 24, true, "Multi Receiver (Valve VR Radio)", "A synced multi receiver's radio", "nrf52840", "valve_serial", false, true, true, false, ""},
+  {"sw3", 25, true, "Tundra SW3", "Three-radio Tundra SW3 receiver", "nrf52840", "valve_serial", false, false, false, false, ""},
 };
 
 // The board a dongle runs: by its id, and for boards sharing one, whether its bootloader keeps a SoftDevice.

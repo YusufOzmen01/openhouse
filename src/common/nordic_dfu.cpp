@@ -470,7 +470,8 @@ std::string DoormanUsbLocation(const std::string& serial) {
   return {};
 }
 
-int NekoVrHubPort(uint16_t vid, uint16_t pid, const std::string& serial, std::string* hub) {
+int NekoVrHubPort(uint16_t vid, uint16_t pid, const std::string& serial, std::string* hub, bool* tundraHub) {
+  if (tundraHub) *tundraHub = false;
   // The USB serial, given as it is or as openhouse names a dongle ("OHDG-<serial>")
   const std::string want = lh::slimevr_flash::NormalizeSerial(serial);
   if (want.empty()) return 0;
@@ -483,7 +484,7 @@ int NekoVrHubPort(uint16_t vid, uint16_t pid, const std::string& serial, std::st
       CM_Get_Device_IDA(parent, parentId, sizeof parentId - 1, 0) != CR_SUCCESS)
     return 0;
   *hub = parentId;
-  return ParseNekoVrHubPort(parentId, UsbLocation(node));
+  return ParseNekoVrHubPort(parentId, UsbLocation(node), tundraHub);
 #else
   char wantVid[8], wantPid[8];
   std::snprintf(wantVid, sizeof wantVid, "%04x", vid);
@@ -500,7 +501,7 @@ int NekoVrHubPort(uint16_t vid, uint16_t pid, const std::string& serial, std::st
     std::ifstream(dev.parent_path() / "idVendor") >> hubVid;
     std::ifstream(dev.parent_path() / "idProduct") >> hubPid;
     *hub = dev.parent_path().string();
-    return ParseNekoVrHubPort(hubVid + ":" + hubPid, dev.string());
+    return ParseNekoVrHubPort(hubVid + ":" + hubPid, dev.string(), tundraHub);
   }
   return 0;
 #endif

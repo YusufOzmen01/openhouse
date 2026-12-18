@@ -1211,6 +1211,38 @@ void Ui::ReceiverOverview(const std::vector<RadioView>& radios) {
 
   ImGui::BeginChild("##receiver", ImVec2(0, 0), ImGuiChildFlags_None);   // scrolls below the tiles
   ImGui::SeparatorText(TR("Radios"));
+  if (std::any_of(radios.begin(), radios.end(), [](const auto& r) { return r.state.wire.id != 0; })) {
+    std::array<const RadioView*, 5> group{};
+    bool ready = radios.size() == 3;
+    for (const auto& rv : radios) {
+      const auto& w = rv.state.wire;
+      if ((w.id != 1 && w.id != 3 && w.id != 4) || group[w.id]) { ready = false; continue; }
+      group[w.id] = &rv;
+      ready &= rv.state.open && !w.pending && w.base && rv.state.role == 0;
+    }
+    const auto base = [&](int id) { return group[id] ? group[id]->state.wire.base : 0u; };
+    ready &= base(1) && base(3) && base(4) && base(1) != base(3) && base(1) != base(4) && base(3) != base(4);
+    bool hybrid = true, off = true;
+    for (const auto& rv : radios) {
+      const auto& w = rv.state.wire;
+      hybrid &= w.mode == 6 && w.saved;
+      off &= w.mode == 0 && !w.saved;
+    }
+    const bool mixed = !hybrid && !off;
+    ImGui::BeginDisabled(!ready || pairing);
+    if (ImGui::Checkbox(TR("Wired sync"), &hybrid)) {
+      for (int id : {3, 4, 1})
+        group[id]->dongle->SetHybrid(uint8_t(id), base(1), base(3), hybrid, Report(lh::i18n::Fmt(TR("Radio %d"), group[id]->radio)));
+    }
+    ImGui::EndDisabled();
+    if (ready && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+      ImGui::SetTooltip(TR("Radio %d leads. Radio %d takes over by RF if needed.\nSaved on the receiver."),
+                        group[1]->radio, group[3]->radio);
+    if (!ready || mixed) {
+      ImGui::SameLine();
+      ImGui::TextColored(kWarn, "%s", !ready ? TR("Waiting for three main radios") : TR("Mixed or temporary settings"));
+    }
+  }
   // One small card per radio: its number, devices on it, in step or not. Picking one opens its own pages.
   const float fs = ImGui::GetFontSize();
   const float avail = ImGui::GetContentRegionAvail().x;
@@ -1230,10 +1262,31 @@ void Ui::ReceiverOverview(const std::vector<RadioView>& radios) {
     ImGui::TextDisabled("%s", lh::i18n::Fmt(TR("%d of %d on"), d.joined, d.paired).c_str());
     const std::string step = d.syncMode == 1 ? std::string(TR("Leading")) : d.syncMode == 2 ? lh::i18n::Fmt(TR("In step, %d"), d.syncRank)
                            : d.syncMode == 0 ? std::string(TR("On its own")) : std::string("-");
-    ImGui::TextColored(d.syncMode == 1 || d.syncMode == 2 ? kInfo : kOff, "%s", step.c_str());
+    const auto& w = d.wire;
+    if (w.mode == 6) {
+      const char* label = !w.role ? TR("Searching") : w.backup ? (w.role == 1 ? TR("RF lead") : TR("RF backup")) :
+                          w.role == 1 ? TR("Wired lead") : w.grid == 3 ? TR("Wired") : TR("RF sync");
+      ImGui::TextColored(!w.role || w.backup ? kWarn : kInfo, "%s", label);
+    } else {
+      ImGui::TextColored(d.syncMode == 1 || d.syncMode == 2 ? kInfo : kOff, "%s", step.c_str());
+    }
     ImGui::EndChild();
     if (ImGui::IsItemClicked()) dongle_ = d.serial;   // its own pages
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", lh::i18n::Fmt(TR("Open Radio %d"), radios[k].radio).c_str());
+    if (ImGui::IsItemHovered()) {
+      ImGui::BeginTooltip();
+      ImGui::TextUnformatted(lh::i18n::Fmt(TR("Open Radio %d"), radios[k].radio).c_str());
+      if (w.id) {
+        ImGui::TextDisabled(TR("Hardware ID %d"), w.id);
+        ImGui::TextUnformatted(w.pending ? TR("Saving…") : w.saved ? TR("Hybrid at startup") : TR("RF at startup"));
+        if (w.mode == 6 && w.id != 1) {
+          ImGui::Separator();
+          ImGui::Text(TR("Wired samples  %u"), w.used);
+          ImGui::Text(TR("RF corrections  %u"), w.fallback);
+          ImGui::Text(TR("Failovers  %u"), w.failures);
+        }
+      }
+      ImGui::EndTooltip();
+    }
     ImGui::PopID();
   }
 
@@ -2023,6 +2076,11 @@ void Ui::Channels(const DongleState& d) {
   // Four-way split (driver side, saved in settings.json): for receivers with 4+ radios side by side.
   ImGui::Spacing();
   ImGui::SeparatorText(TR("Several dongles side by side"));
+  if (d.wire.id && ImGui::Checkbox(TR("Keep SW3 channel groups fixed"), &channelPolicy_.stableMultiReceiver))
+    ApplyChannelPolicy(channelPolicy_.stableMultiReceiver ? TR("Fixed SW3 groups on") : TR("Automatic channel groups restored"));
+  if (d.wire.id && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    ImGui::SetTooltip("%s", TR("Reserve channels for all three radios when this wired SW3 is the only receiver. "
+                               "Each radio can still skip noisy channels."));
   if (ImGui::Checkbox(TR("Split channels four ways (4 channels each instead of 3 shared blocks)"), &channelPolicy_.fourWaySplit))
     ApplyChannelPolicy(channelPolicy_.fourWaySplit ? TR("Four-way channel split on") : TR("Three-way channel split restored"));
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))

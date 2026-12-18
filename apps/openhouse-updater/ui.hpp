@@ -78,6 +78,8 @@ class Ui {
     double startT = 0;
     bool held = false;   // asked the driver to let go of it (given back when it's over)
     bool valve = false;  // an Index or NekoVR radio moving onto its bank build through Valve's bootloader
+    int sw3Bank = 0;   // expected bank after an explicit conversion or a regular SW3 update
+    uint16_t sw3Version = 0;
   };
   // A radio update run here (no driver): the dongle's worker sends it, then we watch the slot.
   struct LocalRadioJob {
@@ -118,7 +120,8 @@ class Ui {
   double deviceT_ = -1;   // when the --device request came
   void StartRun(DongleView& v, bool ask, bool automatic = false);
   void StartRadio(DongleView& v, int slot);
-  void StartDongleUpdate(DongleView& v);
+  void DrawSw3Install(const std::vector<DongleView*>& radios, const fs::path& dir);
+  void StartDongleUpdate(DongleView& v, bool installSw3 = false);
   void WriteDongle(DongleView& v);
   void MigrateRadio(DongleView& v);
   void ReleaseDongle(const std::string& serial);

@@ -753,6 +753,135 @@ TEST_F(Doorman, TwoDonglesSplitTheChannelsAndOneLeftGetsThemAllBack) {
   EXPECT_EQ(LastHome("B0"), 0xFFFF);
 }
 
+uint8_t LastSeq(const std::string& path, uint8_t cmd);
+
+struct Sw3 : Doorman {
+  void OpenGroup(bool fixed, int board = 25) {
+    lh::DoormanChannelPolicy policy;
+    policy.stableMultiReceiver = fixed;
+    transport->SetDoormanChannelPolicy(policy);
+    Plug("A", L"TESTA");
+    Plug("B", L"TESTB");
+    Plug("C", L"TESTC");
+    Step();
+    auto info = Info(0x0058);
+    info[60] = board;
+    for (auto path : {"A0", "B0", "C0"}) Queue(path, info);
+    Step();
+    Step();
+  }
+
+  void SyncGroup(int lastId = 4, int lastMaster = 1, bool enabled = true) {
+    t += 1.1;
+    Step();
+    const auto report = [&](const char* path, int id, int master) {
+      std::vector<uint8_t> r(63, 0);
+      r[0] = 0x44;
+      r[1] = LastSeq(path, 0x44);
+      ASSERT_NE(r[1], 0);
+      auto* d = r.data() + 3;
+      std::memcpy(d + 34, "SW3\1", 4);
+      d[38] = id;
+      d[39] = enabled ? master : 0;
+      d[43] = id;
+      Queue(path, std::move(r));
+    };
+    report("A0", 1, 1);
+    report("B0", 3, 1);
+    report("C0", lastId, lastMaster);
+    Step();
+    Step();
+  }
+};
+
+TEST_F(Sw3, Board24AloneDoesNotChangeChannelPlanning) {
+  OpenGroup(true, 24);
+  SyncGroup();
+  Queue("A0", Live(1));
+  Queue("B0", Live(1));
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  EXPECT_EQ(LastHome("B0"), 0xFFFF);
+}
+
+TEST_F(Sw3, FixedSplitNeedsOneCompleteGroupAndNoOtherDongles) {
+  OpenGroup(true);
+  SyncGroup(3);
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  SyncGroup(4, 7);
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  SyncGroup();
+  EXPECT_EQ(LastHome("A0"), 0x001F);
+  EXPECT_EQ(LastHome("B0"), 0x03E0);
+  EXPECT_EQ(LastHome("C0"), 0xFC00);
+  SyncGroup(4, 1, false);
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  SyncGroup();
+  EXPECT_EQ(LastHome("A0"), 0x001F);
+  Plug("D", L"TESTD");
+  Step();
+  Queue("D0", Info(0x0057));
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  EXPECT_EQ(LastHome("D0"), 0xFFFF);
+  fake::Unplug("D");
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0x001F);
+  fake::Unplug("B");
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+}
+
+TEST_F(Sw3, HybridReservesLiveSlotsThroughBriefLoss) {
+  OpenGroup(false);
+  SyncGroup();
+  Queue("A0", Live(1));
+  Queue("B0", Live(4));
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0x00FF);
+  EXPECT_EQ(LastHome("B0"), 0xFF00);
+  Queue("B0", Live(0));
+  Step();
+  t += 9;
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0x00FF);
+  t += 4;
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+}
+
+TEST(DoormanHomesPlan, StableBoundariesRespectMasksAndResumeBalancingWhenDisabled) {
+  lh::usb::DoormanHomePlanner planner;
+  std::vector<std::string> names{"A", "B"};
+  const auto initial = planner.Homes(names, 0, true);
+  for (int t = 2; t <= 90; t += 2) {
+    planner.Observe("A", 0x00E0, Flat(3), t);
+    planner.Observe("B", 0xFF00, Flat(3), t);
+    EXPECT_EQ(planner.Homes(names, t, true), initial);
+  }
+  planner.Homes(names, 91);
+  for (int t = 92; t <= 180; t += 2) {
+    planner.Observe("A", 0x00E0, Flat(3), t);
+    planner.Observe("B", 0xFF00, Flat(3), t);
+    planner.Homes(names, t);
+  }
+  EXPECT_NE(planner.Homes(names, 181), initial);
+  lh::DoormanChannelPolicy policy;
+  policy.globalBlacklist = 0x8000;
+  policy.dongles["A"] = {lh::DoormanChannelPolicy::Mode::Whitelist, 0x03E0};
+  planner.SetPolicy(policy);
+  auto homes = planner.Homes(names, 182, true);
+  EXPECT_EQ(homes[0], 0x03E0);
+  EXPECT_EQ(homes[1] & 0x83E0, 0);
+}
+
 TEST_F(Doorman, ADongleTooOldForItsShareKeepsAllChannelsAndIsReported) {
   Plug("A", L"TESTA");
   Plug("B", L"TESTB");

@@ -61,6 +61,8 @@ inline DoormanChannelPolicy ParsePolicy(const nlohmann::json& settings) {
   const nlohmann::json& c = *it;
   if (const auto bl = c.find("blacklist"); bl != c.end()) policy.globalBlacklist = MaskFromMHzArray(*bl);
   if (const auto fw = c.find("fourWaySplit"); fw != c.end() && fw->is_boolean()) policy.fourWaySplit = fw->get<bool>();
+  if (const auto stable = c.find("stableMultiReceiver"); stable != c.end() && stable->is_boolean())
+    policy.stableMultiReceiver = stable->get<bool>();
   if (const auto t = c.find("tuning"); t != c.end() && t->is_object()) {
     auto clampInt = [&](const char* key, int lo, int hi, int fallback) -> uint8_t {
       const auto jt = t->find(key);
@@ -100,7 +102,7 @@ inline DoormanChannelPolicy ParsePolicy(const nlohmann::json& settings) {
 }
 
 inline bool IsDefaultPolicy(const DoormanChannelPolicy& policy) {
-  if (policy.globalBlacklist != 0 || policy.fourWaySplit) return false;
+  if (policy.globalBlacklist != 0 || policy.fourWaySplit || policy.stableMultiReceiver) return false;
   if (policy.tuning != DoormanChannelPolicy::HopTuning{}) return false;
   for (const auto& [serial, rule] : policy.dongles)
     if (rule.mode != DoormanChannelPolicy::Mode::Auto) return false;
@@ -115,6 +117,7 @@ inline void WritePolicy(nlohmann::json& settings, const DoormanChannelPolicy& po
   }
   nlohmann::json obj = nlohmann::json::object();
   if (policy.globalBlacklist != 0) obj["blacklist"] = MHzArrayFromMask(policy.globalBlacklist);
+  if (policy.stableMultiReceiver) obj["stableMultiReceiver"] = true;
   if (policy.fourWaySplit) obj["fourWaySplit"] = true;
   if (policy.tuning != DoormanChannelPolicy::HopTuning{}) {
     nlohmann::json t = nlohmann::json::object();

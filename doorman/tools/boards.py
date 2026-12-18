@@ -26,7 +26,7 @@ build/doorman_dongle_<name>*, its zip <name>.zip):
   fem         {"ctx": "P0.24", "crx": "P0.22", "txpower": "Neg4dBm"}: a SKY66112-style front-end amplifier
   regout0_3v0 sets the GPIO supply to 3.0 V once (UICR REGOUT0), for a board running off VDDH
   pair_page   the flash page that keeps pairings
-  kind        dongle (default) | index_radio | nekovr_radio | check (built in CI, never shipped)
+  kind        dongle (default) | index_radio | nekovr_radio | sw3_radio | check (built in CI, never shipped)
   dfu_by_pads its bootloader only starts from its pads
   sync        a NekoVR receiver radio on a synced receiver (radio 1 drives the board's sync line; Valve VR Radio)
 """
@@ -56,7 +56,7 @@ def load():
             sys.exit(f'boards: {p.name}: no "layout": it follows from "softdevice"')
         b.setdefault('softdevice', False)
         # the flash layout built (banks.h, ld/): the Valve radios' (Valve's bootloader), the nRF52833's own, sd or std
-        if b['kind'] in ('index_radio', 'nekovr_radio'): b['flash'] = 'valve'
+        if b['kind'] in ('index_radio', 'nekovr_radio', 'sw3_radio'): b['flash'] = 'valve'
         elif b['soc'] == 'nrf52833': b['flash'] = '833_sd' if b['softdevice'] else '833_uf2'
         else: b['flash'] = 'sd' if b['softdevice'] else 'std'
 
@@ -106,6 +106,7 @@ def header(b):
         f'#define BANK_LAYOUT_VALVE {int(b["flash"] == "valve")}',
         f'#define BOARD_NORDIC_DFU {int(b["bootloader"] != "uf2")}',
         f'#define BOARD_PAIR_PAGE {b["pair_page"]}u',
+        f'#define BOARD_SW3 {int(b["kind"] == "sw3_radio")}',
         f'#define BOARD_NEKO_SYNC {int(bool(b.get("sync")))}',
         f'#define BOARD_NEKO_RADIO {int(b["kind"] == "nekovr_radio")}',
         f'#define GPREGRET_UF2_DFU 0x{uf2:02X}',

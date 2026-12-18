@@ -2071,7 +2071,7 @@ void Ui::WatchDongles(int board) {
     const bool indexPage = b && b->indexRadio;
     for (const auto& d : dongles)
       if (d.board == board && !neko.count(d.serial) && (indexPage || (d.product != "Doorman Valve Index Radio" && d.product != "Doorman NekoVR Radio" &&
-                                                                         d.product != "Doorman NekoVR Sync Radio"))) s.dongles.push_back(d);
+                                                                         d.product != "Doorman NekoVR Sync Radio" && d.product != "Doorman Tundra SW3 Radio"))) s.dongles.push_back(d);
     // receivers still on SlimeVR's firmware, for a board that has a SlimeVR build
     for (const auto& e : lh::doorman_boards::kBoards)
       if (e.id == board && e.slimevrBoard && e.slimevrBoard[0]) { s.slimeReceivers = lh::dfu::FindSlimeVrReceivers(); break; }
@@ -2296,7 +2296,7 @@ void Ui::DonglePage() {
       std::vector<Row> rows;
       for (const auto& b : lh::doorman_boards::kBoards) {
         if (!lh::doorman_boards::Other(b)) continue;
-        if (b.indexRadio || b.nekoRadio) continue;   // the Index and NekoVR radios flash from their own menu entries
+        if (std::strcmp(b.bootloader, "valve_serial") == 0) continue;   // receiver radios are not UF2 dongles
         if ((b.slimevrBoard[0] != '\0') != slime) continue;
         const char* layout = b.softdevice ? "sd" : "std";   // (the chip has its own column)
         auto it = std::find_if(rows.begin(), rows.end(), [&](const Row& r) {

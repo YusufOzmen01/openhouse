@@ -240,6 +240,8 @@ struct DoormanChannelPolicy {
   // Four or more dongles side by side (a multi-radio receiver): 4 channels each instead of 3 homes of 5+ shared.
   // No spare channel to drop for Wi-Fi, so it's opt-in; needs firmware 0x003A.
   bool fourWaySplit = false;
+  // Reserve a fixed home for each radio of a standalone wired SW3, even without a tracker.
+  bool stableMultiReceiver = false;
   bool operator==(const DoormanChannelPolicy&) const = default;
 };
 
