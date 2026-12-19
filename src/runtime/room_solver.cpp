@@ -106,7 +106,8 @@ struct AngleResidual {
   int axis;
   const double* cal;             // the base's 14 values (both axes)
   double angle;
-  int model = 1;                 // base measurement model
+  int model;
+  const model::SweepTilt* tilt;  // owned by the solve, one per base and axis
 
   template <typename T>
   bool operator()(const T* base, const T* device, T* residual) const {
@@ -121,7 +122,7 @@ struct AngleResidual {
     const T inv[4] = {bq[0], -bq[1], -bq[2], -bq[3]};
     T b[3];
     ceres::QuaternionRotatePoint(inv, w, b);
-    residual[0] = (model::BaseAngle(model, axis, b[0], b[1], b[2], cal) - T(angle)) / T(kSigma);
+    residual[0] = (model::BaseAngle(model, axis, b[0], b[1], b[2], cal, tilt) - T(angle)) / T(kSigma);
     return true;
   }
 };
@@ -144,28 +145,35 @@ class AngleCost : public ceres::SizedCostFunction<1, 7, 7> {
     const Eigen::Vector3d rotated = rd * r_.sensor;
     const Eigen::Vector3d w = rotated + Eigen::Vector3d(dt[0], dt[1], dt[2]) + r_.offset - Eigen::Vector3d(bt[0], bt[1], bt[2]);
     const Eigen::Vector3d b = rb.transpose() * w;
+    if (!jacobians || (!jacobians[0] && !jacobians[1])) {
+      // Keep Jet's multiply-by-reciprocal division even in cost-only passes.
+      // Plain double division can round the angle differently.
+      using Value = ceres::Jet<double, 0>;
+      const auto angle = model::BaseAngle(r_.model, r_.axis, Value(b.x()), Value(b.y()), Value(b.z()), r_.cal, r_.tilt);
+      residuals[0] = std::isfinite(angle.a) ? (angle.a - r_.angle) / kSigma : 0;
+      return true;
+    }
     using J3 = ceres::Jet<double, 3>;
-    const J3 angle = model::BaseAngle(r_.model, r_.axis, J3(b.x(), 0), J3(b.y(), 1), J3(b.z(), 2), r_.cal);
+    const J3 angle = model::BaseAngle(r_.model, r_.axis, J3(b.x(), 0), J3(b.y(), 1), J3(b.z(), 2), r_.cal, r_.tilt);
     if (!std::isfinite(angle.a)) {  // LH2: outside the plane model's domain; no information
       residuals[0] = 0;
       for (int k = 0; k < 2; ++k)
-        if (jacobians && jacobians[k]) std::fill(jacobians[k], jacobians[k] + 7, 0.0);
+        if (jacobians[k]) std::fill(jacobians[k], jacobians[k] + 7, 0.0);
       return true;
     }
     residuals[0] = (angle.a - r_.angle) / kSigma;
-    if (!jacobians) return true;
     const Eigen::RowVector3d dAngle = angle.v.transpose() / kSigma;  // d residual / d b
+    const Eigen::RowVector3d dW = dAngle * rb.transpose();
     if (jacobians[0]) {  // base: b = Rb^T (w), via conj(qb) rotating w; and -Rb^T for its translation
       const Eigen::Matrix<double, 3, 4> dq4 =
           RotateJacobian(Eigen::Quaterniond(qb.w(), -qb.x(), -qb.y(), -qb.z()), w) *
           Eigen::Vector4d(1, -1, -1, -1).asDiagonal();
       Eigen::Map<Eigen::Matrix<double, 1, 7>> j(jacobians[0]);
       j.head<4>() = dAngle * dq4;
-      j.tail<3>() = -dAngle * rb.transpose();
+      j.tail<3>() = -dW;
     }
     if (jacobians[1]) {  // device: w = Rd s + t
       Eigen::Map<Eigen::Matrix<double, 1, 7>> j(jacobians[1]);
-      const Eigen::RowVector3d dW = dAngle * rb.transpose();
       j.head<4>() = dW * RotateJacobian(qd, r_.sensor);
       j.tail<3>() = dW;
     }
@@ -254,6 +262,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
     bool ok = false;
   };
   std::vector<KF> kfs;
+  kfs.reserve(in.keyframes.size());
   const size_t firstFresh = in.fresh < 0 ? 0 : in.keyframes.size() - std::min(in.keyframes.size(), size_t(in.fresh));
   for (size_t index = 0; index < in.keyframes.size(); ++index) {
     const auto& kp = in.keyframes[index];
@@ -314,11 +323,31 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
   }
 
   // ---- bundle adjustment ------------------------------------------------------------------
+  std::map<uint32_t, std::array<model::SweepTilt, 2>> tilts;
+  for (const auto& [base, cal] : in.calibration) {
+    const auto bm = in.baseModels.find(base);
+    const int type = bm == in.baseModels.end() ? 1 : bm->second;
+    tilts[base] = {model::PrepareTilt(type, 0, cal.data()), model::PrepareTilt(type, 1, cal.data())};
+  }
+  // Fixed slots give Ceres stable pointers. A retry may drop keyframes and
+  // change the facing gate, but the sample at each slot is always the same.
+  std::vector<size_t> firstSample{0};
+  firstSample.reserve(kfs.size() + 1);
+  for (const auto& kf : kfs) {
+    size_t next = firstSample.back();
+    for (const auto& [base, samples] : kf.k->samples)
+      if (bases.count(base)) next += samples.size();
+    firstSample.push_back(next);
+  }
+  std::vector<std::optional<AngleCost>> costs(firstSample.back());
+  ceres::HuberLoss loss(kHuber);
   auto solve = [&](const std::vector<char>& use, std::vector<double>* kfRms) {
+    ceres::ProductManifold<ceres::QuaternionManifold, ceres::EuclideanManifold<3>> poseManifold;
     ceres::Problem::Options po;
     po.manifold_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+    po.cost_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+    po.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
     ceres::Problem problem(po);
-    ceres::ProductManifold<ceres::QuaternionManifold, ceres::EuclideanManifold<3>> poseManifold;
     auto* ordering = new ceres::ParameterBlockOrdering;
     std::set<uint32_t> used;
     int observations = 0;
@@ -329,14 +358,18 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
       int linked = 0;
       for (const auto& [base, s] : kf.k->samples) linked += bases.count(base) != 0;
       if (linked < 2) continue;
+      size_t slot = firstSample[i];
+      ids[i].reserve(firstSample[i + 1] - slot);
       for (const auto& [base, samples] : kf.k->samples) {
         auto b = bases.find(base);
         if (b == bases.end()) continue;
         const auto& cal = in.calibration.at(base);
+        const auto& tilt = tilts.at(base);
         const auto bm = in.baseModels.find(base);
         const int baseModel = bm == in.baseModels.end() ? 1 : bm->second;
         const Eigen::Isometry3d worldFromBase = b->second.Get(), worldFromDevice = kf.pose.Get();
         for (const auto& ks : samples) {
+          auto& cost = costs[slot++];
           const auto& s = ks.sample;
           if (s.axis < 0 || s.axis > 1) continue;
           // Same facing gate as the filter (0x36f740, cos >= 0.3): back-facing hits
@@ -345,9 +378,9 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
           const Eigen::Vector3d normal = worldFromDevice.rotation() * ks.normal;
           const Eigen::Vector3d toSensor = (point - worldFromBase.translation()).normalized();
           if (-normal.dot(toSensor) < 0.3) continue;
-          const AngleResidual residual{ks.point, Eigen::Vector3d::Zero(), s.axis, cal.data(), s.angle, baseModel};
-          auto* cost = new AngleCost(residual);
-          ids[i].push_back(problem.AddResidualBlock(cost, new ceres::HuberLoss(kHuber), b->second.v, kf.pose.v));
+          if (!cost) cost.emplace(AngleResidual{ks.point, Eigen::Vector3d::Zero(), s.axis, cal.data(),
+                                                s.angle, baseModel, &tilt[s.axis]});
+          ids[i].push_back(problem.AddResidualBlock(&*cost, &loss, b->second.v, kf.pose.v));
           ++observations;
           // Only a base with a residual is in the problem: one whose samples all failed the
           // facing gate isn't, and SetManifold on it was a fatal Ceres error (abort).
@@ -499,6 +532,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
   auto deviceSupport = [&](uint32_t base, const Eigen::Isometry3d& known, int* checked, int* supporting) {
     std::map<std::string, std::array<double, 3>> acc;  // device -> (sum at solved, sum at known, keyframes)
     const auto& cal = in.calibration.at(base);
+    const auto& tilt = tilts.at(base);
     const auto bm = in.baseModels.find(base);
     const int baseModel = bm == in.baseModels.end() ? 1 : bm->second;
     Block knownBlock;
@@ -512,7 +546,8 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
       a[2] += 1;
       for (const auto& ks : s->second) {
         if (ks.sample.axis < 0 || ks.sample.axis > 1) continue;
-        const AngleCost cost(AngleResidual{ks.point, Eigen::Vector3d::Zero(), ks.sample.axis, cal.data(), ks.sample.angle, baseModel});
+        const AngleCost cost(AngleResidual{ks.point, Eigen::Vector3d::Zero(), ks.sample.axis, cal.data(),
+                                          ks.sample.angle, baseModel, &tilt[ks.sample.axis]});
         double r = 0;
         const double* p1[2] = {solvedV, kfs[i].pose.v};
         cost.Evaluate(p1, &r, nullptr);

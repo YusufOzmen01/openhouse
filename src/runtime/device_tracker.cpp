@@ -657,9 +657,10 @@ void DeviceTracker::CollectKeyframe(const OpticalFrame& frame) {
   double frameTime = 1e300;
   for (const auto& s : frame.samples) frameTime = std::min(frameTime, s.time + 0.5 * s.width);
   BufferedFrame bf{frameTime, frame.baseSerial, frame.axis, primary, poseAt(frameTime), {}};
+  bf.samples.reserve(std::min<size_t>(frame.samples.size(), 64));
   for (const auto& s : frame.samples) {
     if (s.sensor < 0 || s.sensor >= 32 || s.axis < 0 || s.axis > 1 || counts[s.axis][s.sensor] != 1) continue;
-    const int idx = imuModel_->IndexOf(s.sensor);
+    const int idx = filter_->SensorIndex(s.sensor);
     if (idx < 0 || !std::isfinite(s.angle) || !std::isfinite(s.time)) continue;
     if (!(1.0610329539459692e-6 <= s.width && s.width <= 0.00013262911924324613)) continue;
     const Eigen::Isometry3d pose = poseAt(s.time + 0.5 * s.width);

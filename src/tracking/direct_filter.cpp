@@ -144,7 +144,8 @@ void DirectFilter::Predict(double dtPos, double dtRot) {
     if (!identity) ++moving;
   }
   const auto Pn = P.topLeftCorner(n, n);
-  Mat A = Pn;  // F P
+  Mat& A = predictedRows_;
+  A = Pn;  // F P
   for (int k = 0; k < moving; k++) {
     const Row& row = rows[k];
     A.row(row.i).setZero();
@@ -225,15 +226,16 @@ bool DirectFilter::RejectCorrection(const Vec& dx) {
   return false;
 }
 
-bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, const Vec& z, bool gate) {
+bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, Eigen::Ref<const Vec> z, bool gate) {
   int m = 0;
   for (auto& r : res) m += r.m;
-  Mat H(m, n);
-  Vec h(m);
+  auto& [H, PHt, S, Sinv, K, h, y, ldlt] = imuUpdate ? imuScratch_ : opticalScratch_;
+  H.resize(m, n);
+  h.resize(m);
   Jet xj[kStateSize];
   for (int i = 0; i < kStateSize; i++) xj[i] = Jet(xLin[i], i);
   int row = 0;
-  std::vector<Jet> out;
+  auto& out = outputs_;
   for (auto& r : res) {
     out.resize(size_t(r.m));
     r.evalJet(xj, out.data());
@@ -242,10 +244,10 @@ bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, const 
       for (int j = 0; j < n; j++) H(row, j) = out[size_t(k)].v[j];
     }
   }
-  Mat PHt = Ppred * H.transpose();
-  Mat S = H * PHt + R;
-  Vec y = z - h;
-  Mat Rk = R;
+  PHt.noalias() = Ppred * H.transpose();
+  S.noalias() = H * PHt + R;
+  y = z - h;
+  Mat gatedR;
   lastOutliers = 0; lastWorstSigma = 0;
   const int opticalRows = m - (res.empty() ? 0 : res.back().m);
   for (int i = 0; i < opticalRows; ++i) {
@@ -255,9 +257,11 @@ bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, const 
   }
   if (gate && gateSigma > 0 && m >= 4) {
     // Rows of the last residual block are not optical (normalizers): never gated.
-    std::vector<int> keep;
+    auto& keep = keptRows_;
+    keep.clear();
+    keep.reserve(size_t(m));
     int outliers = 0;
-    const int optical = m - (res.empty() ? 0 : res.back().m);
+    const int optical = opticalRows;
     for (int i = 0; i < m; ++i) {
       const bool out = i < optical && y[i] * y[i] > gateSigma * gateSigma * S(i, i);
       outliers += out;
@@ -265,20 +269,23 @@ bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, const 
     }
     if (outliers > 0 && 2 * outliers <= optical && optical - outliers >= 3) {
       const int k = int(keep.size());
-      Mat H2(k, n), R2(k, k);
+      Mat H2(k, n);
+      gatedR.resize(k, k);
       Vec y2(k);
       for (int a = 0; a < k; ++a) {
         H2.row(a) = H.row(keep[size_t(a)]);
         y2[a] = y[keep[size_t(a)]];
-        for (int b = 0; b < k; ++b) R2(a, b) = R(keep[size_t(a)], keep[size_t(b)]);
+        for (int b = 0; b < k; ++b) gatedR(a, b) = R(keep[size_t(a)], keep[size_t(b)]);
       }
-      H = std::move(H2); y = std::move(y2); Rk = std::move(R2);
-      PHt = Ppred * H.transpose();
-      S = H * PHt + Rk;
+      H = std::move(H2); y = std::move(y2);
+      PHt.noalias() = Ppred * H.transpose();
+      S.noalias() = H * PHt + gatedR;
       gatedRows += uint64_t(outliers);
     }
   }
-  const Mat Sinv = S.ldlt().solve(Mat::Identity(S.rows(), S.cols()));
+  const Mat& Rk = gatedR.size() ? gatedR : R;
+  ldlt.compute(S);
+  Sinv = ldlt.solve(Mat::Identity(S.rows(), S.cols()));
   if (holdSlowStates && !imuUpdate) {
     // Held, the other bases' per-update limits (altTrans, altRot) no longer catch a
     // wrong frame: its whole correction would land in the device pose (one reflected
@@ -293,7 +300,7 @@ bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, const 
       return false;
     }
   }
-  Mat K = PHt * Sinv;
+  K.noalias() = PHt * Sinv;
   // Not stock (Schmidt "consider" states): during violent motion the slow states (base
   // tilt and gravity, IMU calibration, the other bases' poses) are held: their gain
   // rows are zeroed, so the update corrects the device's motion only and the Joseph
@@ -307,7 +314,8 @@ bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, const 
   } else if (holdImuCalibration && n > 30) {
     K.middleRows(18, 13).setZero();
   }
-  Vec dx = K * y;
+  Vec& dx = correction_;
+  dx.noalias() = K * y;
   // Not stock: a relearning (knocked) base whose light asks for more than the
   // per-update limit moves only itself, by the largest step the limit allows, and
   // keeps its uncertainty: it walks to its new place without dragging the device
