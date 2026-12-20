@@ -18,6 +18,7 @@
 #include <set>
 
 #include "common/nordic_dfu.hpp"
+#include "common/standing_height.hpp"
 #include "common/tracker_names.hpp"
 #include "common/ui_fonts.hpp"
 #include "common/ui_scale.hpp"
@@ -89,9 +90,10 @@ ImVec4 DeviceColor(const Device& d) {
   return kBad;
 }
 
-const char* DeviceStateText(const Device& d) {
+std::string DeviceStateText(const Device& d) {
   if (!d.connected) return TR("Off");
   if (!d.enabled) return TR("Disabled");
+  if (d.holdLeft > 0) return TR("Estimated (covered)");
   if (d.state == "tracking") return TR("Tracking");
   if (d.state == "coasting") return TR("Coasting");
   if (d.state == "lost") return TR("Lost");
@@ -179,6 +181,27 @@ json Settings(const State& s) {
   json j = json::parse(s.settingsJson, nullptr, false);
   return j.is_object() ? j : json::object();
 }
+
+// The headset's eye height above SteamVR's Room Setup floor and its up axis's vertical component, when a covered body
+// uses a height, the room is trusted (200-202 aren't) and the headset is worn (a proximity sensor, or recent motion);
+// else {0, 0}.
+std::pair<double, double> WornHeadset(const json& st) {
+  auto* sys = vr::VRSystem();
+  auto* ch = vr::VRChaperone();
+  if (!sys || !ch || !(st.value("moveCoveredBody", false) || st.value("moveCoveredArms", false)) || !st.contains("bodyHeightMeasuredCm"))
+    return {0, 0};
+  const auto c = ch->GetCalibrationState();
+  if (c >= vr::ChaperoneCalibrationState_Error && c < vr::ChaperoneCalibrationState_Error_PlayAreaInvalid) return {0, 0};
+  const auto lvl = sys->GetTrackedDeviceActivityLevel(vr::k_unTrackedDeviceIndex_Hmd);
+  if (lvl != vr::k_EDeviceActivityLevel_UserInteraction &&
+      (lvl != vr::k_EDeviceActivityLevel_UserInteraction_Timeout ||
+       sys->GetBoolTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_ContainsProximitySensor_Bool)))
+    return {0, 0};
+  vr::TrackedDevicePose_t pose{};
+  sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &pose, 1);
+  if (!pose.bPoseIsValid || pose.eTrackingResult != vr::TrackingResult_Running_OK) return {0, 0};
+  return {pose.mDeviceToAbsoluteTracking.m[1][3], pose.mDeviceToAbsoluteTracking.m[1][1]};
+}
 }  // namespace
 
 Ui::Ui(int port) : client_(port) {
@@ -193,7 +216,12 @@ Ui::Ui(int port) : client_(port) {
   if (const char* page = std::getenv("OPENHOUSE_OVERLAY_PAGE")) {
     const std::string p = page;
     if (p == "confirm") { offered_ = true; confirm_ = true; }  // the confirmation popup instead of the first one
-    page_ = p == "devices" ? Page::Devices : p == "bases" ? Page::Bases : p == "dongles" ? Page::Dongles : p == "map" ? Page::Map
+    if (p == "estimation-intro") estimationIntro_ = true;
+    if (p == "estimation-setup") setupStep_ = 0, setupOpen_ = true;
+    // the VRChat step, with its data in, or still waiting past the minute
+    if (p == "estimation-setup-vrchat") setupStep_ = 1, setupMode_ = 0, setupOpen_ = true;
+    if (p == "estimation-setup-waiting") setupStep_ = 1, setupMode_ = 0, setupOpen_ = true, setupWaitFrom_ = 1;
+    page_ = p.rfind("estimation", 0) == 0 ? Page::Estimation : p == "devices" ? Page::Devices : p == "bases" ? Page::Bases : p == "dongles" ? Page::Dongles : p == "map" ? Page::Map
           : p == "settings" ? Page::Settings : p == "debug" ? Page::Debug : p == "about" ? Page::About : Page::Overview;
   }
 }
@@ -255,6 +283,22 @@ void Ui::Poll(double now) {
     if (r.ok) Toast(what);
     else Toast(r.error.empty() ? lh::i18n::Fmt(TR("%s failed"), what.c_str()) : lh::i18n::Fmt(TR("%s failed: %s"), what.c_str(), r.error.c_str()), true);
   }
+  if (inVR_) {
+    // The covered body's height, measured standing: the worn headset's eye height, upright and still. The driver
+    // publishes bodyHeightMeasuredCm, so an older one (which would refuse it) is never sent it.
+    // shortcut: raise-only, so a high reading (tiptoe, a step, kneeling on a bed, a raised playspace offset) stays
+    // until the slider fixes it; require two matching stands if users report it.
+    static lh::StandingHeight standing;
+    const json st = Settings(client_.Current());
+    const auto [eye, up] = WornHeadset(st);
+    if (const double e = standing.Add(now, eye, up); e > 0) {
+      const double cm = e / 0.936 * 100;  // the usual eye height to stature ratio
+      if (cm >= 145 && cm <= 220 && cm >= st.value("bodyHeightMeasuredCm", 0.0) + 2) {
+        Send(json{{"cmd", "set"}, {"key", "bodyHeightMeasuredCm"}, {"value", std::lround(cm)}}.dump(), TR("Your height"));
+        standing.Add(now, 0, 0);  // the next needs another 2 s still, by when the driver has republished it
+      }
+    }
+  }
 }
 
 void Ui::Draw(float width, float height) {
@@ -275,6 +319,7 @@ void Ui::Draw(float width, float height) {
   switch (page_) {
     case Page::Overview: Overview(); break;
     case Page::Devices: Devices(); break;
+    case Page::Estimation: Estimation(); break;
     case Page::Bases: Bases(); break;
     case Page::Dongles: Dongles(); break;
     case Page::Map: Map(); break;
@@ -299,6 +344,9 @@ void Ui::Sidebar(float height) {
   // And for the room buttons' labels, which some languages make long.
   for (const char* label : {TR("Save last 5 minutes"), TR("Saving recording..."), TR("Record session"), TR("Stop recording"), TR("Reset room")})
     w = std::max(w, ImGui::CalcTextSize(label).x + (ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().WindowPadding.x) * 2 + 2);
+  // And the page names beside their icons (NavItem: icon at 0.9 em, up to 1.35 em wide, then 0.75 em).
+  for (const char* label : {TR("Tracker estimation"), TR("Base stations")})
+    w = std::max(w, ImGui::CalcTextSize(label).x + ImGui::GetFontSize() * 3.6f + ImGui::GetStyle().WindowPadding.x * 2);
   ImGui::BeginChild("sidebar", ImVec2(w, height), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
   if (logo_) {
     ImGui::Image(static_cast<ImTextureID>(logo_), ImVec2(logoSide, logoSide));
@@ -317,10 +365,11 @@ void Ui::Sidebar(float height) {
   ImGui::Spacing();
   using lh::ui::Icon;
   struct Item { Page page; const char* label; Icon icon; };
-  const Item items[] = {{Page::Overview, TR("Overview"), Icon::Overview}, {Page::Devices, TR("Devices"), Icon::Tracker},
-                               {Page::Bases, TR("Base stations"), Icon::BaseStation}, {Page::Dongles, TR("Dongles"), Icon::Dongle},
-                               {Page::Map, TR("Room map"), Icon::Map},          {Page::Settings, TR("Settings"), Icon::Settings},
-                               {Page::Debug, TR("Debug"), Icon::Debug},         {Page::About, TR("About"), Icon::About}};
+  const Item items[] = {{Page::Overview, TR("Overview"), Icon::Overview},   {Page::Devices, TR("Devices"), Icon::Tracker},
+                        {Page::Bases, TR("Base stations"), Icon::BaseStation}, {Page::Dongles, TR("Dongles"), Icon::Dongle},
+                        {Page::Map, TR("Room map"), Icon::Map},           {Page::Estimation, TR("Tracker estimation"), Icon::Body},
+                        {Page::Settings, TR("Settings"), Icon::Settings}, {Page::Debug, TR("Debug"), Icon::Debug},
+                        {Page::About, TR("About"), Icon::About}};
   // Tall rows (easy to hit with a laser pointer), as tall as fits above the room actions.
   const float gap = 4 * lh::ui::Scale();
   const float bottom = ImGui::GetTextLineHeightWithSpacing() * 2.2f + ImGui::GetFrameHeight() * 1.25f * 3 +
@@ -548,10 +597,21 @@ void Ui::StatusBar() {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("");
   }
+  // The installer's menu (flashing, updates, tools), easy to find again: bottom right, as in the dongle manager.
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const char* instLabel = TR("Open openhouse installer");
+  const float instW = ImGui::CalcTextSize(instLabel).x + ImGui::GetStyle().FramePadding.x * 2;
+  const float w = instW + (inVR_ ? 0 : gap + lh::ui::LanguageComboWidth() + (drawScale_ ? gap + lh::ui::ScaleComboWidth() : 0));
+  ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - w));
+  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.36f, 0.62f, 1));
+  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.44f, 0.74f, 1));
+  if (ImGui::Button(instLabel)) {
+    std::string error;
+    if (!OpenInstaller(&error)) Toast(error, true);
+  }
+  ImGui::PopStyleColor(2);
   if (!inVR_) {
-    const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const float w = lh::ui::LanguageComboWidth() + (drawScale_ ? gap + lh::ui::ScaleComboWidth() : 0);
-    ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - w));
+    ImGui::SameLine(0, gap);
     lh::ui::LanguageCombo();
     if (drawScale_) {
       ImGui::SameLine(0, gap);
@@ -613,7 +673,7 @@ void Ui::Overview() {
         page_ = Page::Devices;
       }
       ImGui::TableNextColumn(); ImGui::TextUnformatted(d.serial.c_str());
-      ImGui::TableNextColumn(); ImGui::TextColored(DeviceColor(d), "%s", DeviceStateText(d));
+      ImGui::TableNextColumn(); ImGui::TextColored(DeviceColor(d), "%s", DeviceStateText(d).c_str());
       ImGui::TableNextColumn();
       if (d.battery) {
         char text[24];
@@ -728,7 +788,7 @@ void Ui::Devices() {
     ImGui::TableNextColumn();
     ImGui::TextDisabled(TR("State"));
     ImGui::TableNextColumn();
-    ImGui::TextColored(DeviceColor(*d), "%s", DeviceStateText(*d));
+    ImGui::TextColored(DeviceColor(*d), "%s", DeviceStateText(*d).c_str());
     if (d->battery) Row(TR("Battery"), "%s", (d->charging ? lh::i18n::Fmt(TR("%d%% (charging)"), *d->battery) : lh::i18n::Fmt("%d%%", *d->battery)).c_str());
     else Row(TR("Battery"), "-");
     Row(TR("Primary base"), "%s", d->primary.empty() ? "-" : BaseName(s, d->primary).c_str());
@@ -796,6 +856,15 @@ void Ui::Devices() {
     if (ImGui::Checkbox(TR("Disable IMU (optical only, use only if faulty IMU)"), &imuOff))
       Send(json{{"cmd", "imu"}, {"serial", d->serial}, {"enabled", !imuOff}}.dump(), lh::i18n::Fmt(imuOff ? TR("IMU off %s") : TR("IMU on %s"), d->serial.c_str()));
     Tip(TR("For a device with a broken IMU"));
+    // grayed out while its group's "Keep covered" is off
+    const json st = Settings(s);
+    ImGui::BeginDisabled(!st.value(d->role == "controller" ? "holdCoveredControllers" : d->role == "tracker" ? "holdCoveredTrackers" : "", false));
+    bool hold = d->holdCovered;
+    if (ImGui::Checkbox(TR("Keep when covered"), &hold))
+      Send(json{{"cmd", "holdCovered"}, {"serial", d->serial}, {"enabled", hold}}.dump(),
+           lh::i18n::Fmt(hold ? TR("Keep %s when covered") : TR("Don't keep %s when covered"), d->serial.c_str()));
+    Tip(TR("Off: it's lost when covered"));
+    ImGui::EndDisabled();
   }
   ImGui::SeparatorText(TR("Light"));
   if (d->coverage.empty()) ImGui::TextDisabled(TR("None"));
@@ -1203,7 +1272,8 @@ const char* BoardName(int board) {
     case 2: return TR("PCA10059");
     case 3: return TR("Kuroshin");
     case 23:
-    case 24: return TR("Multi Receiver");
+    case 24: return TR("NekoVR Receiver");
+    case 25: return TR("Tundra Receiver");
     default: return TR("Dongle");
   }
 }
@@ -1544,7 +1614,11 @@ void Ui::ReceiverCard(const std::string& hub, const std::vector<std::string>& ra
   }
   ImGui::PushID(hub.c_str());
   char head[256];
-  const std::string name = TR("Multi Receiver");
+  // Named after its radios' board: a Tundra receiver's build says so (stock-firmware radios don't show here).
+  bool tundra = false;
+  for (const auto& dongle : radios)
+    if (const auto it = s.dongles.find(dongle); it != s.dongles.end()) tundra |= it->second.board == 25;
+  const std::string name = tundra ? TR("Tundra Receiver") : TR("NekoVR Receiver");
   if (linked) std::snprintf(head, sizeof head, TR("%s   %d connected, %.1f kB/s###card"), name.c_str(), linked, kbps);
   else std::snprintf(head, sizeof head, TR("%s   none connected###card"), name.c_str());
   if (!ImGui::CollapsingHeader(head, ImGuiTreeNodeFlags_DefaultOpen)) { ImGui::PopID(); return; }
@@ -1612,7 +1686,7 @@ void Ui::ReceiverCard(const std::string& hub, const std::vector<std::string>& ra
   if (pairOn) {
     ImGui::SameLine();
     if (ImGui::SmallButton(TR("Pair")))
-      Send(json{{"cmd", "pair"}, {"receiver", pairOn->serial}, {"seconds", 30}}.dump(), TR("Pairing on the Multi Receiver"));
+      Send(json{{"cmd", "pair"}, {"receiver", pairOn->serial}, {"seconds", 30}}.dump(), tundra ? TR("Pairing on the Tundra Receiver") : TR("Pairing on the NekoVR Receiver"));
     Tip(TR("Hold the device's power button until it blinks"));
   }
   if (old) ImGui::TextColored(kWarn, "%s", TR("Firmware needs an update"));
@@ -1705,25 +1779,28 @@ void Ui::SettingsPage() {
     if (ImGui::Checkbox(label, &v)) set(key, v, label);
     if (help) Tip(help);
   };
-  auto slider = [&](const char* key, const char* label, const char* help, float max, float fallback) {
+  auto slider = [&](const char* key, const char* label, const char* help, float min = 0, float max = 150,
+                    const char* format = nullptr, float fallback = 60, float step = 5) {
     static std::map<std::string, float> editing;
     float v = editing.count(key) ? editing[key] : st.value(key, fallback);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
-    if (ImGui::SliderFloat(label, &v, 0, max, TR("%.0f ms"))) editing[key] = std::round(v / 5) * 5;
+    if (ImGui::SliderFloat(label, &v, min, max, format ? format : TR("%.0f ms"))) editing[key] = std::round(v / step) * step;
     Tip(help);
     if (ImGui::IsItemDeactivatedAfterEdit()) { set(key, editing[key], label); editing.erase(key); }
   };
   ImGui::SeparatorText(TR("Output"));
-  slider("positionSmoothingMs", TR("Position smoothing"), TR("Higher is steadier, lower reacts faster"), 150, 60);
-  slider("rotationSmoothingMs", TR("Rotation smoothing"), TR("Higher is steadier, lower reacts faster"), 150, 60);
+  slider("positionSmoothingMs", TR("Position smoothing"), TR("Higher is steadier, lower reacts faster"));
+  slider("rotationSmoothingMs", TR("Rotation smoothing"), TR("Higher is steadier, lower reacts faster"));
   toggle("predictWithAcceleration", TR("Acceleration prediction"), TR("Less lag on fast moves"));
   ImGui::BeginDisabled(!steamvr);  // only SteamVR hides a lost device
   toggle("hideLostDevices", TR("Hide lost controllers and trackers"), TR("Off keeps them where they were last seen"));
   ImGui::BeginDisabled(!st.value("hideLostDevices", false));
-  slider("lostGraceMs", TR("Hide after"), TR("Short dropouts don't make them blink out"), 500, 0);
+  slider("lostGraceMs", TR("Hide after"), TR("Short dropouts don't make them blink out"), 0, 500, nullptr, 0);
   ImGui::EndDisabled();
   toggle("showRepeatersInSteamVR", TR("Show repeaters in SteamVR"), TR("Restart SteamVR after changing it"));
   ImGui::EndDisabled();
+  ImGui::SeparatorText(TR("Index controllers"));
+  toggle("experimentalIndexFingers", TR("Experimental Index finger tracking"), TR("Smoother fingers that spread apart"));
   ImGui::SeparatorText(TR("Mixed basestations (experimental)"));
   toggle("mixedLight", TR("Enabled"));
   ImGui::BeginDisabled(!st.value("mixedLight", false));
@@ -1797,6 +1874,722 @@ void Ui::About() {
     ImGui::Spacing();
     if (BigButton(TR("Quit"))) quit_ = true;
   }
+}
+
+// ---- Tracker estimation ----
+// Covered trackers (and controllers) kept and moved with the body: the holdCovered and moveCovered settings, the
+// body roles in tracker_roles.json (setBodyRole) and the height. One switch turns the main ones on.
+
+namespace {
+struct RoleChoice { const char* wire; const char* text; };
+// The driver's names (covered_legs.hpp BodyRoleName): a wrong one is refused there.
+std::vector<RoleChoice> RoleChoices() {
+  return {{"chest", TR("Chest")},           {"waist", TR("Waist")},
+          {"left elbow", TR("Left elbow")}, {"right elbow", TR("Right elbow")},
+          {"left hand", TR("Left hand")},   {"right hand", TR("Right hand")},
+          {"left knee", TR("Left knee")},   {"right knee", TR("Right knee")},
+          {"left foot", TR("Left foot")},   {"right foot", TR("Right foot")}};
+}
+std::string RoleOf(const json& st, const std::string& serial) {
+  const json set = st.value("trackerRoles", json::object());
+  const auto it = set.find(serial);
+  return it != set.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+const char* RoleText(const std::string& wire) {
+  for (const auto& r : RoleChoices())
+    if (wire == r.wire) return r.text;
+  return TR("No role");
+}
+bool Live(const Device& d) { return d.connected && d.state != "disconnected"; }
+double UnixNow() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+// Roles and the body calibration from VRChat's own calibration (the driver reads its log).
+bool FromVrchat(const json& st) { return st.value("vrchatCalibration", false); }
+json VrchatStatus(const json& st) { return st.value("vrchat", json::object()); }
+std::string Ago(double when) {
+  const double s = UnixNow() - when;
+  if (s < 60) return TR("just now");
+  if (s < 3600) return lh::i18n::Fmt(TR("%.0f min ago"), s / 60);
+  return lh::i18n::Fmt(TR("%.0f h ago"), s / 3600);
+}
+std::vector<const Device*> Trackers(const State& s) {
+  std::vector<const Device*> out;
+  for (const auto& d : s.devices)
+    if (d.role == "tracker" && Live(d)) out.push_back(&d);
+  return out;
+}
+std::string RoleOf(const json& st, const std::string& serial);
+// From VRChat, only the trackers it gave a role.
+std::vector<const Device*> ShownTrackers(const State& s, const json& st) {
+  auto out = Trackers(s);
+  if (FromVrchat(st)) out.erase(std::remove_if(out.begin(), out.end(), [&](const Device* d) { return RoleOf(st, d->serial).empty(); }), out.end());
+  return out;
+}
+ImU32 Col(const ImVec4& c, float alpha = 1) { return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * alpha)); }
+ImVec4 Mix(const ImVec4& a, const ImVec4& b, float t) {
+  return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+const ImVec4 kBlue{0.43f, 0.66f, 1.00f, 1};
+// A rounded panel with a little title, filling the width given (0: what's left).
+void BeginPanel(const char* id, ImVec2 size) {
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ImGui::GetFontSize() * 0.9f, ImGui::GetFontSize() * 0.7f));
+  ImGui::BeginChild(id, size, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding |
+                                  (size.y == 0 ? ImGuiChildFlags_AutoResizeY : 0));
+  ImGui::PopStyleVar();
+}
+void PanelTitle(const char* text) {
+  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.65f, 0.72f, 1));
+  ImGui::TextUnformatted(text);
+  ImGui::PopStyleColor();
+  ImGui::Spacing();
+}
+}  // namespace
+
+bool Ui::EstimationOn(const State& s) const {
+  const json st = Settings(s);
+  return st.value("holdCoveredTrackers", false) || st.value("holdCoveredControllers", false);
+}
+
+void Ui::SetEstimation(bool on) {
+  const auto set = [&](const char* key, bool v) { Send(json{{"cmd", "set"}, {"key", key}, {"value", v}}.dump(), on ? TR("Tracker estimation on") : TR("Tracker estimation off")); };
+  set("holdCoveredTrackers", on);
+  set("moveCoveredBody", on);
+  set("moveCoveredArms", on);
+  if (!on) set("holdCoveredControllers", false);
+}
+
+// How much each tracker moves: its speed and turn rate, eased off over half a second, so the one you pick up
+// lights up in the list.
+void Ui::UpdateMotion(const State& s) {
+  for (const auto& d : s.devices) {
+    Motion& m = motion_[d.serial];
+    if (m.t < 0) { m.q = d.q; m.t = now_; continue; }
+    const double dt = now_ - m.t;
+    if (dt < 0.1) continue;
+    double dot = 0;
+    for (int i = 0; i < 4; ++i) dot += m.q[i] * d.q[i];
+    const double turn = 2 * std::acos(std::min(1.0, std::abs(dot))) / dt;  // rad/s
+    const double speed = std::sqrt(d.v[0] * d.v[0] + d.v[1] * d.v[1] + d.v[2] * d.v[2]);
+    const double now = Live(d) ? std::clamp(std::max(speed / 0.6, turn / 2.5), 0.0, 1.0) : 0;
+    m.level = std::max(now, m.level * std::exp(-dt / 0.5));
+    m.q = d.q;
+    m.t = now_;
+  }
+}
+
+void Ui::RoleCombo(const State& s, const Device& d, float width) {
+  const json st = Settings(s);
+  const std::string mine = RoleOf(st, d.serial);
+  ImGui::SetNextItemWidth(width);
+  ImGui::PushID(d.serial.c_str());
+  const auto choose = [&](const std::string& role) {
+    Send(json{{"cmd", "setBodyRole"}, {"serial", d.serial}, {"role", role}}.dump(), lh::i18n::Fmt(TR("Role of %s"), DeviceName(d).c_str()));
+  };
+  if (ImGui::BeginCombo("##role", RoleText(mine))) {
+    if (ImGui::Selectable(TR("No role"), mine.empty())) choose("");
+    for (const auto& r : RoleChoices()) {
+      // a role another connected tracker has is greyed out
+      const bool taken = std::any_of(s.devices.begin(), s.devices.end(), [&](const Device& o) {
+        return o.serial != d.serial && Live(o) && RoleOf(st, o.serial) == r.wire;
+      });
+      if (ImGui::Selectable(r.text, mine == r.wire, taken ? ImGuiSelectableFlags_Disabled : 0)) choose(r.wire);
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::PopID();
+}
+
+// One tracker: a glow that follows how much it moves, its name, what it's doing and its role.
+bool Ui::TrackerRow(const State& s, const Device& d, float width) {
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), h = std::max(ImGui::GetFrameHeight(), lh * 2) + fs * 0.7f;
+  const float level = float(motion_[d.serial].level);
+  const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + width, a.y + h);
+  const float r = fs * 0.45f;
+  dl->AddRectFilled(a, b, Col(ImVec4(1, 1, 1, 0.035f)), r);
+  if (level > 0.02f) {
+    dl->AddRectFilled(a, b, Col(kBlue, 0.07f + 0.25f * level), r);
+    dl->AddRect(a, b, Col(kBlue, 0.25f + 0.75f * level), r, 0, std::max(1.f, fs * 0.09f));
+  }
+  // the light: brighter the more it moves
+  const ImVec2 lc(a.x + fs * 1.0f, a.y + h / 2);
+  dl->AddCircleFilled(lc, fs * (0.5f + 0.35f * level), Col(kBlue, 0.12f + 0.3f * level), 24);
+  dl->AddCircleFilled(lc, fs * 0.3f, Col(Mix(ImVec4(0.30f, 0.33f, 0.40f, 1), kBlue, level)), 20);
+  const json st = Settings(s);
+  const std::string role = RoleOf(st, d.serial);
+  const float comboW = std::min(fs * 10.5f, width * 0.42f);
+  const float tx = a.x + fs * 2.1f, ty = a.y + (h - lh * 2) / 2;
+  dl->PushClipRect(a, ImVec2(b.x - comboW - fs, b.y), true);
+  dl->AddText(ImVec2(tx, ty), Col(ImVec4(0.93f, 0.94f, 0.97f, 1)), DeviceName(d).c_str());
+  const json unused = st.value("bodyRoles", json::object());
+  std::string sub = d.serial;
+  ImVec4 subCol(0.58f, 0.61f, 0.68f, 1);
+  if (const auto u = unused.find(d.serial); u != unused.end() && u->is_object()) {
+    sub = lh::i18n::Fmt(TR("Not used, %s has this role"), u->value(NOTR("unusedBy"), std::string()).c_str());
+    subCol = kWarn;
+  } else if (d.holdLeft > 0) {
+    sub = TR("Covered, estimated");
+    subCol = kWarn;
+  } else if (level > 0.15f) {
+    subCol = Mix(subCol, kBlue, std::min(1.f, level * 1.5f));
+  }
+  dl->AddText(ImVec2(tx, ty + lh), Col(subCol), sub.c_str());
+  dl->PopClipRect();
+  ImGui::PushID(d.serial.c_str());
+  ImGui::InvisibleButton("##row", ImVec2(width - comboW - fs * 0.6f, h));
+  const bool hovered = ImGui::IsItemHovered();
+  ImGui::PopID();
+  ImGui::SameLine(0, 0);
+  ImGui::SetCursorScreenPos(ImVec2(b.x - comboW - fs * 0.5f, a.y + (h - ImGui::GetFrameHeight()) / 2));
+  if (FromVrchat(st)) {
+    // set by VRChat: shown, not picked
+    const char* text = RoleText(role);
+    ImGui::SetCursorScreenPos(ImVec2(b.x - fs * 0.5f - ImGui::CalcTextSize(text).x, a.y + (h - lh) / 2));
+    ImGui::TextColored(kGood, "%s", text);
+  } else {
+    RoleCombo(s, d, comboW);
+  }
+  const bool comboHovered = ImGui::IsItemHovered();
+  ImGui::SetCursorScreenPos(ImVec2(a.x, b.y + fs * 0.35f));
+  ImGui::Dummy(ImVec2(0, 0));
+  (void)role;
+  return hovered || comboHovered;
+}
+
+// A person from the front, a dot on each joint a tracker can go on: lit with a tracker on it, brighter as it moves.
+void Ui::BodyFigure(const State& s, ImVec2 size) {
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const ImVec2 o = ImGui::GetCursorScreenPos();
+  ImGui::Dummy(size);
+  const float u = std::min(size.x / 1.5f, size.y / 2.1f);   // body units: 2.1 tall, 1.5 wide
+  const ImVec2 c(o.x + size.x / 2, o.y + (size.y - 2.0f * u) / 2);
+  const auto P = [&](float x, float y) { return ImVec2(c.x + x * u, c.y + y * u); };
+  const json st = Settings(s);
+  std::map<std::string, const Device*> on;   // role -> its tracker
+  for (const Device* d : Trackers(s)) if (const std::string r = RoleOf(st, d->serial); !r.empty() && !on.count(r)) on[r] = d;
+  const ImU32 bone = Col(ImVec4(0.35f, 0.38f, 0.46f, 1));
+  const float th = std::max(1.5f, u * 0.035f);
+  const ImVec2 head = P(0, 0.17f), neck = P(0, 0.36f), chest = P(0, 0.55f), waist = P(0, 0.95f);
+  const ImVec2 sl = P(-0.27f, 0.42f), sr = P(0.27f, 0.42f), el = P(-0.42f, 0.72f), er = P(0.42f, 0.72f);
+  const ImVec2 hl = P(-0.5f, 1.0f), hr = P(0.5f, 1.0f), pl = P(-0.15f, 1.02f), pr = P(0.15f, 1.02f);
+  const ImVec2 kl = P(-0.19f, 1.45f), kr = P(0.19f, 1.45f), fl = P(-0.22f, 1.9f), fr = P(0.22f, 1.9f);
+  for (const auto& [x, y] : std::initializer_list<std::pair<ImVec2, ImVec2>>{
+           {neck, waist}, {sl, sr}, {sl, el}, {el, hl}, {sr, er}, {er, hr}, {pl, pr}, {waist, pl}, {waist, pr}, {pl, kl}, {kl, fl}, {pr, kr}, {kr, fr}})
+    dl->AddLine(x, y, bone, th);
+  // the head: the headset
+  bool headset = false;
+  for (const auto& d : s.devices) headset |= d.role == "hmd" && Live(d);
+  const bool streamed = !headset && Settings(s).value("steamvr", false);
+  dl->AddCircle(head, u * 0.13f, Col(headset ? kGood : streamed ? kBlue : ImVec4(0.45f, 0.48f, 0.55f, 1)), 32, th * 1.2f);
+  struct Joint { const char* role; ImVec2 at; };
+  // drawn mirrored: the person faces you, so their left is on your right
+  const Joint joints[] = {{"chest", chest}, {"waist", waist}, {"left elbow", er}, {"right elbow", el}, {"left hand", hr},
+                          {"right hand", hl}, {"left knee", kr}, {"right knee", kl}, {"left foot", fr}, {"right foot", fl}};
+  const float jr = u * 0.055f;
+  for (const auto& j : joints) {
+    const auto it = on.find(j.role);
+    if (it == on.end()) {
+      dl->AddCircleFilled(j.at, jr, Col(ImVec4(0.09f, 0.10f, 0.13f, 1)), 20);
+      dl->AddCircle(j.at, jr, Col(ImVec4(0.42f, 0.45f, 0.52f, 1)), 20, th * 0.8f);
+      continue;
+    }
+    const float level = float(motion_[it->second->serial].level);
+    const bool hovered = it->second->serial == hoveredTracker_;
+    const ImVec4 col = it->second->holdLeft > 0 ? kWarn : Mix(kGood, kBlue, level);
+    dl->AddCircleFilled(j.at, jr * (1.9f + 0.9f * level + (hovered ? 0.6f : 0)), Col(col, 0.16f + 0.25f * level + (hovered ? 0.2f : 0)), 24);
+    dl->AddCircleFilled(j.at, jr * 1.15f, Col(col), 20);
+  }
+}
+
+// What the feature can do right now with what's on: a line per part, and how much of it is ready.
+void Ui::Readiness(const State& s) {
+  const json st = Settings(s);
+  std::set<std::string> roles;
+  int withRole = 0;
+  const auto trackers = Trackers(s);
+  for (const Device* d : trackers) if (const std::string r = RoleOf(st, d->serial); !r.empty()) roles.insert(r), ++withRole;
+  bool headset = false;
+  for (const auto& d : s.devices) headset |= d.role == "hmd" && Live(d);
+  headset |= Settings(s).value("hostHeadset", false);
+  const bool steamvr = st.value("steamvr", false);
+  struct Line { bool ok; bool warn; std::string text; };
+  std::vector<Line> lines;
+  lines.push_back({EstimationOn(s), false, EstimationOn(s) ? TR("Covered trackers are kept") : TR("Turned off")});
+  if (trackers.empty()) lines.push_back({false, true, TR("No trackers connected")});
+  else if (withRole == 0) lines.push_back({false, true, TR("No roles yet, trackers only stay in place")});
+  else lines.push_back({withRole == int(trackers.size()), withRole < int(trackers.size()),
+                        lh::i18n::Fmt(TR("%d of %d trackers have a role"), withRole, int(trackers.size()))});
+  if (headset) lines.push_back({true, false, TR("Headset found")});
+  else if (steamvr) lines.push_back({true, false, TR("Using your streamed headset")});
+  else lines.push_back({false, true, TR("No headset, the chest, waist and arms won't move")});
+  if ((roles.count("left knee") || roles.count("right knee")) && !roles.count("waist"))
+    lines.push_back({false, true, TR("Knees need a waist tracker to move")});
+  if ((roles.count("left foot") || roles.count("right foot")) && !roles.count("waist") && !roles.count("left knee") && !roles.count("right knee"))
+    lines.push_back({false, true, TR("Feet need a knee or waist tracker to move")});
+  if (const json unused = st.value("bodyRoles", json::object()); unused.is_object() && !unused.empty())
+    lines.push_back({false, true, TR("Two trackers share a role")});
+  const json vr = VrchatStatus(st);
+  if (FromVrchat(st)) {
+    if (!vr.value("found", false)) lines.push_back({false, true, TR("VRChat's logs not found")});
+    else if (vr.value("calibratedAt", 0.0) > 0)
+      lines.push_back({true, false, lh::i18n::Fmt(TR("Calibrated in VRChat %s"), Ago(vr.value("calibratedAt", 0.0)).c_str())});
+    else lines.push_back({false, true, TR("Calibrate FBT in VRChat")});
+  }
+  const json cal = st.value("bodyCalibration", json::object());
+  if (cal.contains("legs")) lines.push_back({true, false, TR("Legs measured")});
+  else lines.push_back({false, true, TR("Stand up straight once to measure your legs")});
+  const double cm = st.value("bodyHeightCm", 0.0);
+  if (cm > 0)
+    lines.push_back({true, false, st.value("bodyHeightSource", std::string()) == "VRChat" ? lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), cm)
+                                                                                         : lh::i18n::Fmt(TR("Height %.0f cm"), cm)});
+  int ok = 0;
+  for (const auto& l : lines) ok += l.ok;
+  const float ready = lines.empty() ? 0 : float(ok) / float(lines.size());
+  // a bar first: how ready it is
+  const ImVec4 col = ready > 0.99f ? kGood : ready > 0.5f ? kBlue : kWarn;
+  ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
+  ImGui::ProgressBar(ready, ImVec2(-1, ImGui::GetFontSize() * 0.55f), "");
+  ImGui::PopStyleColor();
+  ImGui::TextColored(col, "%s", ready > 0.99f ? TR("Ready") : ready > 0.5f ? TR("Almost ready") : TR("Not ready yet"));
+  ImGui::Spacing();
+  for (const auto& l : lines) {
+    Dot(l.ok ? kGood : l.warn ? kWarn : kOff, ImGui::GetFontSize() * 0.28f);
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextUnformatted(l.text.c_str());
+    ImGui::PopTextWrapPos();
+  }
+}
+
+void Ui::Estimation() {
+  const float fs = ImGui::GetFontSize();
+  const State& s = client_.Current();
+  UpdateMotion(s);
+  const bool connected = client_.Connected() && client_.HaveState();
+  const bool on = connected && EstimationOn(s);
+  const auto pill = [&](const char* label, const ImVec4& c, float w, float h) {
+    ImGui::PushStyleColor(ImGuiCol_Button, c);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Mix(c, ImVec4(1, 1, 1, 1), 0.12f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Mix(c, ImVec4(0, 0, 0, 1), 0.15f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, h / 2);
+    const bool pressed = ImGui::Button(label, ImVec2(w, h));
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(3);
+    return pressed;
+  };
+  if (!on) {
+    // Off: only the feature and a way to turn it on, in the middle of the page.
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float icon = fs * 5, h = ImGui::GetFrameHeight() * 1.4f;
+    ImGui::PushFont(nullptr, lh::ui::kTitleSize);
+    const char* title = TR("Tracker estimation");
+    const float titleW = ImGui::CalcTextSize(title).x, titleH = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const char* sub = connected ? TR("Enable to get started") : TR("Not connected");
+    const float total = icon + fs * 1.2f + titleH + fs * 0.4f + ImGui::GetTextLineHeight() + fs * 1.4f + h;
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    float y = o.y + std::max(0.f, (avail.y - total) / 2 - fs * 2);
+    const float cx = o.x + avail.x / 2;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddCircleFilled(ImVec2(cx, y + icon / 2), icon * 0.62f, Col(kBlue, 0.10f), 48);
+    lh::ui::DrawIcon(dl, lh::ui::Icon::Body, ImVec2(cx, y + icon / 2), icon * 0.75f, lh::ui::kAccent);
+    y += icon + fs * 1.2f;
+    ImGui::SetCursorScreenPos(ImVec2(cx - titleW / 2, y));
+    ImGui::PushFont(nullptr, lh::ui::kTitleSize);
+    ImGui::TextUnformatted(title);
+    ImGui::PopFont();
+    y += titleH + fs * 0.4f;
+    ImGui::SetCursorScreenPos(ImVec2(cx - ImGui::CalcTextSize(sub).x / 2, y));
+    ImGui::TextDisabled("%s", sub);
+    y += ImGui::GetTextLineHeight() + fs * 1.4f;
+    const char* label = TR("Enable");
+    const float w = std::max(fs * 10, ImGui::CalcTextSize(label).x + fs * 3);
+    ImGui::SetCursorScreenPos(ImVec2(cx - w / 2, y));
+    ImGui::BeginDisabled(!connected);
+    if (pill(label, ImVec4(0.16f, 0.45f, 0.28f, 1), w, h)) estimationIntro_ = true;
+    ImGui::EndDisabled();
+    EstimationIntro();
+    EstimationSetup();
+    return;
+  }
+  // On: the title, and Disable on the right of it
+  const ImVec2 top = ImGui::GetCursorPos();
+  Title(TR("Tracker estimation"), lh::ui::Icon::Body);
+  const ImVec2 below = ImGui::GetCursorPos();
+  {
+    const char* label = TR("Disable");
+    const float w = std::max(fs * 8, ImGui::CalcTextSize(label).x + fs * 3), h = ImGui::GetFrameHeight() * 1.3f;
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - w, top.y));
+    if (pill(label, ImVec4(0.32f, 0.18f, 0.20f, 1), w, h)) SetEstimation(false);
+    ImGui::SetCursorPos(below);
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.65f, 0.72f, 1));
+  ImGui::PushTextWrapPos(0);
+  ImGui::TextUnformatted(TR("Keeps trackers that lose tracking, like under a blanket, and moves them with your body."));
+  ImGui::PopTextWrapPos();
+  ImGui::PopStyleColor();
+  ImGui::Spacing();
+
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const bool wide = avail > fs * 52;   // at 200 % the same window is half as wide in text, so it stacks
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float left = wide ? avail * 0.56f : avail;
+  const auto trackers = ShownTrackers(s, Settings(s));
+  std::string hovered;
+
+  ImGui::BeginGroup();
+  BeginPanel("trackers", ImVec2(left, 0));
+  PanelTitle(TR("TRACKERS"));
+  if (trackers.empty())
+    ImGui::TextDisabled("%s", FromVrchat(Settings(s)) ? TR("Waiting for VRChat calibration") : TR("Turn your trackers on to see them here"));
+  else {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.61f, 0.68f, 1));
+    ImGui::TextUnformatted(TR("Move a tracker to find it, it lights up here."));
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+  }
+  for (const Device* d : trackers)
+    if (TrackerRow(s, *d, ImGui::GetContentRegionAvail().x)) hovered = d->serial;
+  ImGui::EndChild();
+  ImGui::EndGroup();
+  hoveredTracker_ = hovered;
+
+  if (wide) ImGui::SameLine(0, gap);
+  ImGui::BeginGroup();
+  const float right = wide ? avail - left - gap : avail;
+  if (wide) {
+    BeginPanel("body", ImVec2(right, 0));
+    PanelTitle(TR("BODY"));
+    BodyFigure(s, ImVec2(ImGui::GetContentRegionAvail().x, fs * 15));
+    ImGui::Spacing();
+    Readiness(s);
+    ImGui::EndChild();
+  } else {
+    // stacked: the figure and the status side by side under the list
+    BeginPanel("body", ImVec2(right, 0));
+    PanelTitle(TR("BODY"));
+    const float fw = std::min(fs * 11, right * 0.42f);
+    BodyFigure(s, ImVec2(fw, fw * 1.4f));
+    ImGui::SameLine(0, fs);
+    ImGui::BeginGroup();
+    Readiness(s);
+    ImGui::EndGroup();
+    ImGui::EndChild();
+  }
+  ImGui::EndGroup();
+
+  // the details
+  const json st = Settings(s);
+  const auto set = [&](const char* key, const json& value, const std::string& what) {
+    Send(json{{"cmd", "set"}, {"key", key}, {"value", value}}.dump(), what);
+  };
+  ImGui::Spacing();
+  BeginPanel("options", ImVec2(avail, 0));
+  PanelTitle(TR("OPTIONS"));
+  const auto toggle = [&](const char* key, const char* label, const char* help) {
+    bool v = st.value(key, false);
+    if (ImGui::Checkbox(label, &v)) set(key, v, label);
+    Tip(help);
+  };
+  static std::map<std::string, float> editing;
+  const auto slider = [&](const char* key, const char* label, const char* help, float min, float max, const char* format, float fallback, float step) {
+    ImGui::TextUnformatted(label);
+    float v = editing.count(key) ? editing[key] : st.value(key, fallback);
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderFloat((std::string("##") + key).c_str(), &v, min, max, format)) editing[key] = std::round(v / step) * step;
+    Tip(help);
+    if (ImGui::IsItemDeactivatedAfterEdit()) { set(key, editing[key], label); editing.erase(key); }
+  };
+  if (ImGui::BeginTable("options", wide ? 2 : 1, ImGuiTableFlags_SizingStretchSame)) {
+    ImGui::TableNextColumn();
+    toggle("moveCoveredBody", TR("Move covered body"), TR("A covered chest, waist, knee or foot moves with the joint above it"));
+    toggle("vrchatCalibration", TR("Roles from VRChat"), TR("Roles, height and legs come from your FBT calibration in VRChat"));
+    toggle("moveCoveredArms", TR("Move covered arms"), TR("A covered elbow, hand or controller moves with the joint above it"));
+    toggle("holdCoveredControllers", TR("Keep covered controllers"), TR("Controllers are kept the same way"));
+    ImGui::TableNextColumn();
+    if (!wide) ImGui::Spacing();
+    const json opts = Settings(s);
+    if (FromVrchat(opts) && opts.value("bodyHeightSource", std::string()) == "VRChat")
+      ImGui::Text("%s", lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), opts.value("bodyHeightCm", 0.0)).c_str());
+    else
+      slider("bodyHeightCm", TR("Your height"), TR("Sizes your shoulders and arms. It's measured when you stand up straight in VR"),
+           120, 220, TR("%.0f cm"), 175, 1);
+    ImGui::EndTable();
+  }
+  ImGui::Spacing();
+  if (ImGui::Button(TR("Run the setup again"))) {
+    setupStep_ = 0;
+    setupMode_ = -1;
+    setupOpen_ = true;
+  }
+  ImGui::SameLine();
+  if (ImGui::Button(TR("Measure my legs"))) Send(json{{"cmd", "calibrateBody"}}.dump(), TR("Stand up straight and still"));
+  Tip(TR("Stand up straight and still for a moment"));
+  ImGui::EndChild();
+  EstimationIntro();
+  EstimationSetup();
+}
+
+// The popup before turning it on: what it does and what to expect.
+void Ui::EstimationIntro() {
+  const char* id = NOTR("##estimation-intro");
+  if (estimationIntro_) { ImGui::OpenPopup(id); estimationIntro_ = false; }
+  const float fs = ImGui::GetFontSize();
+  const ImVec2 vp = ImGui::GetMainViewport()->Size;
+  ImGui::SetNextWindowSize(ImVec2(std::min(fs * 38, vp.x * 0.9f), 0));
+  ImGui::SetNextWindowPos(ImVec2(vp.x / 2, vp.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(fs * 1.4f, fs * 1.2f));
+  if (ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
+    Title(TR("Tracker estimation"), lh::ui::Icon::Body);
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextUnformatted(TR("When a tracker loses tracking, like when you're under a blanket or lying on it, openhouse "
+                              "keeps it where it was and keeps turning it with its IMU instead of losing it."));
+    ImGui::Spacing();
+    ImGui::TextUnformatted(TR("If you set your tracker roles, covered trackers also move with your body. A covered foot "
+                              "follows your knee, a knee follows your waist and so on."));
+    ImGui::Spacing();
+    ImGui::SeparatorText(TR("What to expect"));
+    for (const char* line : {TR("It's an estimate, so the longer a tracker is covered, the more it drifts"),
+                             TR("Trackers are kept for 2 minutes, you can change it later"),
+                             TR("Your chest, waist and arms need a headset. A streamed headset only works on SteamVR"),
+                             TR("Once light is back, the tracker slides back to where it really is")}) {
+      Dot(kBlue, fs * 0.22f);
+      ImGui::TextUnformatted(line);
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    ImGui::Spacing();
+    const float w = fs * 8, h = ImGui::GetFrameHeight() * 1.3f;
+    ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - w * 2 - ImGui::GetStyle().ItemSpacing.x);
+    if (ImGui::Button(TR("Cancel"), ImVec2(w, h))) ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.45f, 0.28f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.21f, 0.55f, 0.35f, 1));
+    if (ImGui::Button(TR("Enable"), ImVec2(w, h))) {
+      SetEstimation(true);
+      setupStep_ = 0;
+      setupOpen_ = true;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::EndPopup();
+  }
+  ImGui::PopStyleVar();
+}
+
+// The guided setup right after turning it on: roles, height, done.
+void Ui::EstimationSetup() {
+  const char* id = NOTR("##estimation-setup");
+  const State& s = client_.Current();
+  const json st = Settings(s);
+  if (setupOpen_) {
+    ImGui::OpenPopup(id);
+    setupOpen_ = false;
+    setupHeight_ = float(std::clamp(st.value("bodyHeightCm", 175.0), 120.0, 220.0));
+  }
+  const float fs = ImGui::GetFontSize();
+  const ImVec2 vp = ImGui::GetMainViewport()->Size;
+  ImGui::SetNextWindowSize(ImVec2(std::min(fs * 42, vp.x * 0.92f), std::min(fs * 32, vp.y * 0.9f)));
+  ImGui::SetNextWindowPos(ImVec2(vp.x / 2, vp.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(fs * 1.4f, fs * 1.2f));
+  if (ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                                             ImGuiWindowFlags_NoScrollbar)) {
+    UpdateMotion(s);
+    // From VRChat: how, VRChat's calibration, done. By hand: how, roles, height, legs, done.
+    const int kSteps = setupMode_ == 1 ? 5 : 3;
+    // which page a step is
+    enum Page { kHow, kVrchat, kRoles, kHeight, kLegs, kDone };
+    const Page page = setupStep_ == 0 ? kHow
+                      : setupMode_ == 0 ? (setupStep_ == 1 ? kVrchat : kDone)
+                      : setupStep_ == 1 ? kRoles : setupStep_ == 2 ? kHeight : setupStep_ == 3 ? kLegs : kDone;
+    // the steps as dots along the top
+    {
+      ImDrawList* dl = ImGui::GetWindowDrawList();
+      const ImVec2 p = ImGui::GetCursorScreenPos();
+      const float r = fs * 0.32f, step = fs * 1.6f;
+      for (int i = 0; i < kSteps; ++i) {
+        const ImVec2 c(p.x + r + step * float(i), p.y + r);
+        if (i) dl->AddLine(ImVec2(c.x - step + r * 1.4f, c.y), ImVec2(c.x - r * 1.4f, c.y), Col(i <= setupStep_ ? kBlue : kOff, 0.6f), fs * 0.1f);
+        if (i <= setupStep_) dl->AddCircleFilled(c, r, Col(kBlue), 16);
+        else dl->AddCircle(c, r, Col(kOff), 16, fs * 0.1f);
+      }
+      ImGui::Dummy(ImVec2(step * kSteps, r * 2));
+      ImGui::SameLine(0, fs);
+      ImGui::TextDisabled("%s", lh::i18n::Fmt(TR("Step %d of %d"), setupStep_ + 1, kSteps).c_str());
+    }
+    ImGui::Spacing();
+    const float footer = ImGui::GetFrameHeight() * 1.3f + ImGui::GetStyle().ItemSpacing.y * 3;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::BeginChild("step", ImVec2(0, -footer), ImGuiChildFlags_None);
+    const auto heading = [&](const char* title, const char* text) {
+      ImGui::PushFont(nullptr, lh::ui::kTitleSize);
+      ImGui::TextUnformatted(title);
+      ImGui::PopFont();
+      ImGui::PushTextWrapPos(0);
+      if (text) ImGui::TextDisabled("%s", text);
+      ImGui::PopTextWrapPos();
+      ImGui::Spacing();
+    };
+    const json vr = VrchatStatus(st);
+    const json cal = st.value("bodyCalibration", json::object());
+    bool canGoOn = true;
+    // a big choice, as the installer's tiles: title, a line under it, a tag in the corner
+    const auto choice = [&](const char* title, const char* line, const char* tag, bool picked, ImVec4 tint, float w) {
+      const ImVec2 a = ImGui::GetCursorScreenPos(), size(w, fs * 7);
+      ImGui::PushID(title);
+      const bool clicked = ImGui::InvisibleButton("##choice", size);
+      const bool hovered = ImGui::IsItemHovered();
+      ImGui::PopID();
+      ImDrawList* dl = ImGui::GetWindowDrawList();
+      const ImVec2 b(a.x + size.x, a.y + size.y);
+      dl->AddRectFilled(a, b, Col(tint, picked ? 0.30f : hovered ? 0.20f : 0.10f), fs * 0.5f);
+      dl->AddRect(a, b, Col(tint, picked || hovered ? 1.f : 0.5f), fs * 0.5f, 0, fs * (picked ? 0.14f : 0.08f));
+      ImGui::PushFont(nullptr, lh::ui::kTitleSize);
+      dl->AddText(ImVec2(a.x + fs, a.y + fs * 1.2f), Col(ImVec4(0.95f, 0.96f, 0.98f, 1)), title);
+      ImGui::PopFont();
+      dl->AddText(nullptr, 0, ImVec2(a.x + fs, a.y + fs * 3.4f), Col(ImVec4(0.70f, 0.73f, 0.80f, 1)), line, nullptr, w - fs * 2);
+      if (tag) {
+        const ImVec2 ts = ImGui::CalcTextSize(tag);
+        const ImVec2 ta(b.x - ts.x - fs * 1.2f, a.y + fs * 0.5f);
+        dl->AddRectFilled(ta, ImVec2(ta.x + ts.x + fs * 0.8f, ta.y + ts.y + fs * 0.3f), Col(tint, 0.85f), fs * 0.3f);
+        dl->AddText(ImVec2(ta.x + fs * 0.4f, ta.y + fs * 0.15f), Col(ImVec4(0.05f, 0.06f, 0.08f, 1)), tag);
+      }
+      return clicked;
+    };
+    const auto pick = [&](int mode) {
+      setupMode_ = mode;
+      Send(json{{"cmd", "set"}, {"key", "vrchatCalibration"}, {"value", mode == 0}}.dump(), TR("Roles from VRChat"));
+      setupStep_ = 1;
+      setupWaitFrom_ = UnixNow();
+    };
+    if (page == kHow) {
+      heading(TR("How should your body be set up?"), TR("Automatic takes your roles, height and legs from your FBT calibration in VRChat. Manual works anywhere."));
+      const bool found = vr.value("found", false);
+      const float w = (ImGui::GetContentRegionAvail().x - fs) / 2;
+      if (choice(TR("Automatic"), TR("From VRChat"), found ? TR("Recommended") : nullptr, setupMode_ == 0, kGood, w)) pick(0);
+      ImGui::SameLine(0, fs);
+      if (choice(TR("Manual"), TR("Pick roles yourself"), nullptr, setupMode_ == 1, kBlue, w)) pick(1);
+      if (!found) {
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(kWarn, "%s", TR("VRChat's logs weren't found. Run VRChat once to use Automatic."));
+        ImGui::PopTextWrapPos();
+      }
+      canGoOn = setupMode_ >= 0;
+    } else if (page == kVrchat) {
+      const double at = vr.value("calibratedAt", 0.0);
+      const bool got = at > 0 && at >= setupWaitFrom_ - 1;
+      if (!vr.value("found", false)) {
+        heading(TR("Looking for VRChat"), nullptr);
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(kWarn, "%s", TR("VRChat's logs weren't found. Start VRChat, then calibrate FBT."));
+        ImGui::PopTextWrapPos();
+        canGoOn = false;
+      } else if (!got) {
+        heading(TR("Calibrate FBT in VRChat"), TR("Stand up straight in the T-pose and confirm the calibration in VRChat."));
+        const double waited = UnixNow() - setupWaitFrom_;
+        const int dots = int(waited * 2) % 4;
+        ImGui::TextColored(kBlue, "%s%s", TR("Waiting for VRChat"), std::string(size_t(dots), '.').c_str());
+        if (waited > 60) {
+          ImGui::Spacing();
+          ImGui::PushTextWrapPos(0);
+          ImGui::TextColored(kWarn, "%s", TR("Nothing from VRChat yet. Turn on IK debug logging in VRChat's debug settings, restart VRChat, then calibrate again."));
+          ImGui::PopTextWrapPos();
+          if (ImGui::Button(TR("Wait again"))) setupWaitFrom_ = UnixNow();
+          ImGui::SameLine();
+          if (ImGui::Button(TR("Set up manually"))) pick(1);
+        }
+        canGoOn = false;
+      } else {
+        heading(TR("Got your calibration from VRChat"), nullptr);
+        Dot(kGood, fs * 0.28f);
+        ImGui::TextUnformatted(TR("VRChat's data is coming in"));
+        const json roles = vr.value("roles", json::object());
+        for (const Device* d : Trackers(s)) {
+          const auto it = roles.find(d->serial);
+          if (it == roles.end()) continue;
+          Dot(kGood, fs * 0.28f);
+          ImGui::Text("%s: %s", DeviceName(*d).c_str(), RoleText(it->get<std::string>()));
+        }
+        if (vr.value("eyeHeight", 0.0) > 0) {
+          Dot(kGood, fs * 0.28f);
+          ImGui::TextUnformatted(lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), st.value("bodyHeightCm", 0.0)).c_str());
+        }
+        Dot(cal.contains("legs") ? kGood : kWarn, fs * 0.28f);
+        ImGui::TextUnformatted(cal.contains("legs") ? TR("Legs measured") : TR("Legs not measured, stand still when you calibrate"));
+      }
+    } else if (page == kRoles) {
+      heading(TR("Pick your tracker roles"), TR("Stand up straight and press Detect roles, or pick them yourself. Move a tracker to find it, it lights up in the list."));
+      if (ImGui::Button(TR("Detect roles"))) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Detect roles"));
+      ImGui::Spacing();
+      const auto trackers = Trackers(s);
+      if (trackers.empty()) ImGui::TextColored(kWarn, "%s", TR("No trackers connected. Turn them on and they show up here."));
+      for (const Device* d : trackers) TrackerRow(s, *d, ImGui::GetContentRegionAvail().x);
+    } else if (page == kHeight) {
+      heading(TR("How tall are you?"), TR("This sizes your body. It doesn't have to be exact."));
+      ImGui::Spacing();
+      ImGui::PushFont(nullptr, lh::ui::kTitleSize);
+      ImGui::SetNextItemWidth(-1);
+      ImGui::SliderFloat("##height", &setupHeight_, 120, 220, TR("%.0f cm"));
+      ImGui::PopFont();
+      setupHeight_ = std::round(setupHeight_);
+      const float bw = fs * 3;
+      if (ImGui::Button("-", ImVec2(bw, 0))) setupHeight_ = std::max(120.f, setupHeight_ - 1);
+      ImGui::SameLine();
+      if (ImGui::Button("+", ImVec2(bw, 0))) setupHeight_ = std::min(220.f, setupHeight_ + 1);
+      if (const double measured = st.value("bodyHeightMeasuredCm", 0.0); measured > 0) {
+        ImGui::SameLine(0, fs);
+        if (ImGui::Button(lh::i18n::Fmt(TR("Use the measured %.0f cm"), measured).c_str())) setupHeight_ = float(measured);
+      }
+    } else if (page == kLegs) {
+      heading(TR("Measure your legs"), TR("Stand up straight and still, then press Measure."));
+      if (ImGui::Button(TR("Measure"), ImVec2(fs * 8, ImGui::GetFrameHeight() * 1.3f))) {
+        setupWaitFrom_ = UnixNow();
+        Send(json{{"cmd", "calibrateBody"}}.dump(), TR("Measure"));
+      }
+      ImGui::Spacing();
+      if (cal.contains("legs") && cal.value("at", 0.0) >= setupWaitFrom_ - 1) {
+        Dot(kGood, fs * 0.28f);
+        ImGui::TextUnformatted(TR("Legs measured"));
+      } else if (cal.contains("legs")) {
+        Dot(kGood, fs * 0.28f);
+        ImGui::TextUnformatted(TR("Measured before, you can measure again"));
+      } else {
+        Dot(kWarn, fs * 0.28f);
+        ImGui::TextUnformatted(TR("Not measured yet"));
+      }
+    } else {
+      heading(TR("You're all set"), TR("You can change all of this on the Tracker estimation page later."));
+      const float fw = std::min(fs * 10, ImGui::GetContentRegionAvail().x * 0.4f);
+      BodyFigure(s, ImVec2(fw, fw * 1.4f));
+      ImGui::SameLine(0, fs);
+      ImGui::BeginGroup();
+      Readiness(s);
+      ImGui::EndGroup();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+    ImGui::Spacing();
+    const float w = fs * 7, h = ImGui::GetFrameHeight() * 1.3f;
+    if (setupStep_ > 0) {
+      if (ImGui::Button(TR("Back"), ImVec2(w, h))) --setupStep_;
+    } else if (ImGui::Button(TR("Skip"), ImVec2(w, h))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - w);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.36f, 0.62f, 1));
+    ImGui::BeginDisabled(!canGoOn);
+    if (ImGui::Button(setupStep_ + 1 < kSteps ? TR("Next") : TR("Done"), ImVec2(w, h))) {
+      if (page == kHeight)
+        Send(json{{"cmd", "set"}, {"key", "bodyHeightCm"}, {"value", std::lround(setupHeight_)}}.dump(), TR("Your height"));
+      if (++setupStep_ >= kSteps) ImGui::CloseCurrentPopup();
+      setupWaitFrom_ = UnixNow();
+    }
+    ImGui::EndDisabled();
+    ImGui::PopStyleColor();
+    ImGui::EndPopup();
+  }
+  ImGui::PopStyleVar();
 }
 
 }  // namespace openhouse::overlay

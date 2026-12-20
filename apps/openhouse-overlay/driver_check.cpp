@@ -117,7 +117,7 @@ bool StartInstaller(const std::string& mode, std::string* error) {
 #endif
   Log("starting " + lh::platform::PathUtf8(installer) + " " + mode);
 #ifdef _WIN32
-  std::wstring command = L"\"" + installer.wstring() + L"\" " + std::wstring(mode.begin(), mode.end());
+  std::wstring command = L"\"" + installer.wstring() + L"\"" + (mode.empty() ? L"" : L" " + std::wstring(mode.begin(), mode.end()));
   STARTUPINFOW si{sizeof si};
   PROCESS_INFORMATION pi{};
   // Out of SteamVR's job, if it has one: closing SteamVR mustn't take the installer with it.
@@ -141,7 +141,7 @@ bool StartInstaller(const std::string& mode, std::string* error) {
   for (auto& kv : env) envp.push_back(kv.data());
   envp.push_back(nullptr);
   const std::string path = lh::platform::PathUtf8(installer);
-  char* argv[] = {const_cast<char*>(path.c_str()), const_cast<char*>(mode.c_str()), nullptr};
+  char* argv[] = {const_cast<char*>(path.c_str()), mode.empty() ? nullptr : const_cast<char*>(mode.c_str()), nullptr};
   posix_spawnattr_t attr;
   posix_spawnattr_init(&attr);
   posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
@@ -359,6 +359,8 @@ void Set(NoticeKind kind, const std::string& tag) {
   g_notice.tag = tag;
 }
 }  // namespace
+
+bool OpenInstaller(std::string* error) { return StartInstaller("", error); }
 
 NoticeState Notice() {
   std::lock_guard lock(g_mutex);

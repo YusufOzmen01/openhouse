@@ -1,8 +1,8 @@
 {
   "id": 23,
-  "display": "Multi Receiver (Index HMD)",
+  "display": "NekoVR Receiver (Index HMD)",
   "product": "NekoVR Radio",
-  "note": "An Index HMD multi receiver's radio",
+  "note": "An Index HMD NekoVR receiver's radio",
   "kind": "nekovr_radio",
   "soc": "nrf52840",
   "bootloader": "valve_serial",

@@ -134,6 +134,7 @@ To read more about doorman, head to [docs/doorman.md](docs/doorman.md)!
 | Room learning | Each device solves the room by itself, which can cause situations where a device is at a completely different place than it actually is | Every device contributes to the same room and they all use the same base station poses. Once a base station is well learned, it's locked, so the room doesn't drift over time |
 | Tracking loss | After a tracking loss, the device only comes back after bootstrapping a base station again (on 1.0 base stations it has to be the master first), which can take many seconds in the worst cases | As soon as the device sees any base station in the learned room, tracking resumes without waiting for a bootstrap |
 | Non ideal tracking conditions | Reflections or poor sensor coverage can throw the device's pose off completely | Reflections are handled and bad light hits are rejected, which reduces jumps and keeps the device tracking in cases where SteamVR loses it entirely. Devices that only see a few sensors (sitting, lying down, a hand partly covered) no longer get thrown between base stations |
+| Covered trackers | A tracker that can't see the base stations, like one under a blanket or behind a desk, freezes in place and then disappears until it sees them again | Optional: a covered tracker stays for a set time (2 minutes by default, up to 5) and keeps turning with you instead of disappearing at once, and can move along with the rest of your body, so your legs keep up with you while you lie under a blanket or sit at a desk (see [Configuration](docs/configuration.md)) |
 | Fast motion | Swinging a device too fast can ruin the runtime IMU calibration or reach the limits of the IMU, causing the device to lose tracking | The filter holds back the slow parts of itself during violent motion, which reduces tracking loss immensely in games like Beat Saber |
 | Jitter and stutters | Tracking corrections cause jitter and sudden movements | Output is predicted and smoothed, late wireless light is used instead of dropped, and still devices are held still |
 | Lighthouse 1.0 base stations | Up to 2 | Up to 4 with the lhbs firmware (included) |
@@ -208,7 +209,7 @@ Under Monado/WiVRn you only get the desktop warning, and only with one of the in
 
 lhbs is a custom open source firmware for HTC 1.0 basestations. It implements the base functionality such as using A/b/c channels and **using more than 2 basestations together with the multi-station mode**
 
-In the installer, go to **Install or Update Firmware > 1.0 Base Stations**:
+In the installer, go to **Flash Firmware > 1.0 Base Stations**:
 
 1. Confirm that it's a 1.0 base station.
 2. Unplug the base station's power cable.
@@ -216,7 +217,7 @@ In the installer, go to **Install or Update Firmware > 1.0 Base Stations**:
 4. The installer finds it and writes the firmware.
 5. When it asks, hold the button again and plug the power back in, so it can check what was written.
 
-A 1.0 base station can't be bricked this way and **Restore Firmware > 1.0 Base Stations** restores the original firmware.
+A 1.0 base station can't be bricked this way and **Advanced > Restore Stock Firmware > 1.0 Base Stations** restores the original firmware.
 
 After flashing, set the channels. One base station on `1` (the master) and the others on `2`, `3`, `4`. Every base station has to see the master's light. To read about it in more detail, check out [docs/basestations.md](docs/basestations.md)
 
@@ -225,7 +226,7 @@ After flashing, set the channels. One base station on `1` (the master) and the o
 > [!IMPORTANT]
 > **You need to flash both your devices and your dongles!** First, flash your dongle and then flash your devices ([below](#doorman-radio-firmware-for-trackers-and-controllers)). Your devices won't connect to the Doorman dongle until both are flashed with Doorman firmware!
 
-1. In the installer, go to **Install or Update Firmware > Doorman > Dongle** and pick your dongle.
+1. In the installer, go to **Flash Firmware > Doorman > Dongle** and pick your dongle.
 2. Plug it in. If it doesn't show up by itself, put it into update mode the way the installer shows for that dongle:
    - **Holyiot-21017:** bring a magnet (they come with one) close to the dongle's USB port while it is plugged in
    - **PCA10059:** press the RESET button
@@ -239,11 +240,11 @@ After flashing, set the channels. One base station on `1` (the master) and the o
 <img src="images/installer-dongle-boards.png" alt="Choosing the dongle to flash" width="640">
 </div>
 
-You only have to do this once. After that, dongles update themselves over USB. When a new release has newer dongle firmware, **Update Dongles** on the installer's main page opens `openhouse-updater`, which updates the dongles, their devices and their repeaters! See [Updating](docs/doorman.md#updating) for more detail
+You only have to do this once. After that, dongles update themselves over USB. When a new release has newer dongle firmware, **Update Devices** on the installer's main page opens `openhouse-updater`, which updates the dongles, their devices and their repeaters! See [Updating](docs/doorman.md#updating) for more detail
 
 ### Doorman radio firmware for trackers and controllers
 
-1. In the installer, go to **Install or Update Firmware > Doorman > Trackers & Controllers**.
+1. In the installer, go to **Flash Firmware > Doorman > Trackers & Controllers**.
 2. Pick **Wired** and plug your devices in with a USB cable.
 3. Select the devices and flash them.
 

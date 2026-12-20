@@ -84,6 +84,7 @@ void DeviceTracker::SetImuDisabled(bool on) {
     still_ = false;
     quietSince_.reset();
     heldPose_.reset();
+    EndHoldDark("IMU disabled");
   }
 }
 
@@ -151,6 +152,47 @@ int DeviceTracker::FittingBasesBesides(uint32_t base) const {
   return fitting;
 }
 
+void DeviceTracker::EndHoldDark(const std::string& why) {
+  if (!darkPose_) return;
+  char text[320];
+  // The restarts tell which check kept it from rest; the noise (per axis), the accelerometer's filter setting.
+  std::snprintf(text, sizeof text, "%s: hold ended (%s) after %.1f s, turned %.1f deg, bias moved %.2f deg/s, rested %.1f s "
+                "(restarts: gyro %d, accel %d, saturated %d, turning %d; accel noise %.1f mg)",
+                darkKind_, why.c_str(), Now() - darkSince_, darkTurn_ * kDegreesPerRadian, (darkBias_ - darkBias0_).norm() * kDegreesPerRadian,
+                darkRested_, darkRestarts_[0], darkRestarts_[1], darkRestarts_[2], darkRestarts_[3],
+                darkSamples_ ? std::sqrt(darkAccelSq_ / (3.0 * darkSamples_)) / 9.80665 * 1000 : 0.0);
+  Log(text);
+  darkPose_.reset();
+  coveredImu_.reset();
+  // Rest found while holding mustn't pin the held pose once light is back.
+  still_ = false;
+  quietSince_.reset();
+}
+
+// Holds the output (SetHoldDark) as the filter resets: covered (2 s without light) or flew off (light refused).
+// shortcut: a fly-off hold is a covered hold (moved, labelled and capped like one); give it its own kind if live logs show long fly-off holds.
+void DeviceTracker::StartHoldDark(const char* kind) {
+  if (!holdDark_ || darkPose_ || imuDisabled_ || !output_.valid || !carry_) return;
+  darkPose_ = darkStart_ = output_.worldFromImu;
+  heldMovedBySession_ = false;
+  darkSince_ = Now();
+  darkTurn_ = darkRested_ = darkAccelSq_ = 0;
+  darkOffset_.setZero();
+  darkOffsetAt_ = Now();
+  restFrom_.reset();
+  slideFrom_.reset();
+  restLength_ = 0;
+  darkSamples_ = 0;
+  std::fill(std::begin(darkRestarts_), std::end(darkRestarts_), 0);
+  darkBias0_ = darkBias_ = Eigen::Vector3d(carry_->x[19], carry_->x[20], carry_->x[21]);
+  darkRate_.reset();
+  char text[192];
+  std::snprintf(text, sizeof text, "%s: holding the pose on the gyro for up to %.0f s (gyro bias %.5f %.5f %.5f rad/s)", kind,
+                holdDarkFor_, carry_->x[19], carry_->x[20], carry_->x[21]);
+  Log(text);
+  darkKind_ = kind;
+}
+
 void DeviceTracker::ResetFilter() {
   opticalSupport_.clear();
   supportPrimary_ = {};
@@ -188,9 +230,112 @@ void DeviceTracker::OnBaseConfig(const BaseConfig& config, const BaseDynamicStat
 
 void DeviceTracker::OnImu(const ImuSample& sample) {
   if (latestImu_ && sample.time < *latestImu_) return;
+  const double dt = sample.time - latestImu_.value_or(sample.time);
   latestImu_ = sample.time;
-  if (!imuDisabled_) TrackStillness(sample);
+  const Eigen::Vector3d gyro(sample.gyro[0], sample.gyro[1], sample.gyro[2]);
+  if (darkPose_) {
+    if (!darkRate_) darkRate_ = gyro - darkBias_;
+    *darkRate_ += std::min(1.0, dt / 0.5) * (gyro - darkBias_ - *darkRate_);
+  }
+  if (!imuDisabled_) TrackStillness(sample, dt);
+  if (coveredImu_)
+    coveredImu_->Step(sample.time, Eigen::Vector3d(sample.accel[0], sample.accel[1], sample.accel[2]), gyro, sample.saturated);
+  if (darkPose_) {
+    if (dt > 0.25) EndHoldDark("IMU gap");  // nothing else fills a gap in: integrate up to the filter's own limit
+    else if (sample.time - darkSince_ > holdDarkFor_) EndHoldDark("time limit");
+    else if (sample.saturated & 0x38) EndHoldDark("gyro clipped");
+    else if (!carry_) EndHoldDark("calibration dropped");
+    else {
+      HoldDarkStep(sample, dt, gyro);
+      // Placed by the accelerometer unless the session places it (the covered body), which it gets 0.2 s to claim. Its
+      // estimate runs from the light's last pose, so the first placement can jump from the filter's coast: that glides,
+      // as MoveHeld's do.
+      if (coveredImu_ && !heldMovedBySession_ && !slideFrom_ && sample.time - darkSince_ > 0.2) {
+        const Eigen::Vector3d p = coveredImu_->Pose().translation(), step = p - darkPose_->translation();
+        if (step.norm() > 0.05) darkOffset_ -= step;
+        darkPose_->translation() = p;
+        output_.worldFromImu.translation() = p + darkOffset_;
+      }
+    }
+  }
   source_.OnImu(sample);
+}
+
+// One IMU sample of a covered hold (SetHoldDark): turned by the gyro, or at rest learning its bias and levelled.
+void DeviceTracker::HoldDarkStep(const ImuSample& sample, double dt, const Eigen::Vector3d& gyro) {
+  const auto& x = carry_->x;
+  const Eigen::Vector3d aa(x[28], x[29], x[30]);
+  const Eigen::Matrix3d imuRot = aa.norm() > 1e-12 ? Eigen::AngleAxisd(aa.norm(), aa.normalized()).toRotationMatrix()
+                                                   : Eigen::Matrix3d::Identity();
+  const Eigen::Vector3d f = imuRot.transpose() * Eigen::Vector3d((sample.accel[0] - x[22]) * x[25], (sample.accel[1] - x[23]) * x[26],
+                                                                 (sample.accel[2] - x[24]) * x[27]);
+  if (still_) {
+    if (!restFrom_) restFrom_ = sample.time;
+    if (slideFrom_) EndSlide(sample.time, true);
+    darkRested_ += dt;
+    // At rest the gyro reads only its bias: learn it (10 s), within 0.2 deg/s of the carried one.
+    constexpr double kBiasMove = 0.2 * kRadiansPerDegree;
+    darkBias_ += std::min(1.0, dt / 10) * (gyro - darkBias_);
+    const Eigen::Vector3d moved = darkBias_ - darkBias0_;
+    if (moved.norm() > kBiasMove) darkBias_ = darkBias0_ + moved.normalized() * kBiasMove;
+    // And the accelerometer reads only gravity: level the held pose to it (3 s), about a horizontal
+    // axis so the heading stays. The filter's accelerometer model (LighthouseDirect's PredictNow).
+    if (room_->LevelSettled()) {
+      const Eigen::Vector3d up = darkPose_->linear() * f.normalized(), axis = up.cross(Eigen::Vector3d::UnitY());
+      if (std::abs(f.norm() - x[18]) < 0.05 * 9.80665 && axis.norm() > 1e-12) {
+        const double angle = std::atan2(axis.norm(), up.y());
+        darkPose_->linear() = Eigen::AngleAxisd(std::min(1.0, dt / 3) * angle, axis.normalized()).toRotationMatrix() * darkPose_->linear();
+      }
+    }
+  } else {
+    // PredictNow's body rate: the gyro less its bias, IMU frame -> body (x[28..30]).
+    const Eigen::Vector3d w = imuRot.transpose() * (gyro - darkBias_);
+    if (w.norm() > 0) darkPose_->rotate(Eigen::AngleAxisd(w.norm() * dt, w.normalized()));
+    darkTurn_ += w.norm() * dt;
+    if (restFrom_) {
+      restLength_ = sample.time - *restFrom_;
+      restEnded_ = sample.time;
+      restFrom_.reset();
+    }
+    // The slide: moved by the accelerometer, flat, within 2 s of a rest of 4 s or more. Levelling (3 s) leaves ~26%
+    // of the tilt then, which leaks gravity into it (1 deg: 14 cm over 1.5 s unlevelled); hence the limits.
+    if (slide_ && !coveredImu_ && !slideFrom_ && restLength_ >= 4 && sample.time - restEnded_ <= 2 && room_->LevelSettled()) {
+      slideFrom_ = sample.time;
+      slideV_.setZero();
+      slideStart_ = darkPose_->translation();
+      restLength_ = 0;
+      Log("covered: sliding on the accelerometer");
+    }
+    if (slideFrom_ && sample.time - *slideFrom_ > 1.5) EndSlide(sample.time, false);
+    if (slideFrom_) {
+      Eigen::Vector3d a = darkPose_->linear() * f;
+      a.y() = 0;  // the vertical, gravity and all, isn't slid
+      slideV_ += a * dt;
+      darkPose_->translation() = ClampSlide(darkPose_->translation() + slideV_ * dt);
+    }
+  }
+}
+
+// At most 0.3 m in one slide and 0.5 m from where it was covered.
+Eigen::Vector3d DeviceTracker::ClampSlide(Eigen::Vector3d p) const {
+  if ((p - slideStart_).norm() > 0.3) p = slideStart_ + (p - slideStart_).normalized() * 0.3;
+  const Eigen::Vector3d covered = darkStart_.translation();
+  if ((p - covered).norm() > 0.5) p = covered + (p - covered).normalized() * 0.5;
+  return p;
+}
+
+// At rest, what's left of its velocity is mostly what an accelerometer offset built up over the slide (v = bT),
+// which moved it bT^2/2: half the velocity times the slide's time back, gliding. Past 1.5 s it stops where it is.
+void DeviceTracker::EndSlide(double now, bool rest) {
+  const double seconds = now - *slideFrom_;
+  const Eigen::Vector3d p = darkPose_->translation(), back = rest ? ClampSlide(p - 0.5 * slideV_ * seconds) : p;
+  darkOffset_ += p - back;
+  darkPose_->translation() = back;
+  slideFrom_.reset();
+  char text[160];
+  std::snprintf(text, sizeof text, "covered: slide ended (%s) after %.1f s, moved %.1f cm, pulled back %.1f cm", rest ? "rest" : "time limit",
+                seconds, (back - slideStart_).norm() * 100, (p - back).norm() * 100);
+  Log(text);
 }
 
 void DeviceTracker::OnPulse(const LightPulse& pulse) {
@@ -512,9 +657,10 @@ void DeviceTracker::CollectKeyframe(const OpticalFrame& frame) {
   double frameTime = 1e300;
   for (const auto& s : frame.samples) frameTime = std::min(frameTime, s.time + 0.5 * s.width);
   BufferedFrame bf{frameTime, frame.baseSerial, frame.axis, primary, poseAt(frameTime), {}};
+  bf.samples.reserve(std::min<size_t>(frame.samples.size(), 64));
   for (const auto& s : frame.samples) {
     if (s.sensor < 0 || s.sensor >= 32 || s.axis < 0 || s.axis > 1 || counts[s.axis][s.sensor] != 1) continue;
-    const int idx = imuModel_->IndexOf(s.sensor);
+    const int idx = filter_->SensorIndex(s.sensor);
     if (idx < 0 || !std::isfinite(s.angle) || !std::isfinite(s.time)) continue;
     if (!(1.0610329539459692e-6 <= s.width && s.width <= 0.00013262911924324613)) continue;
     const Eigen::Isometry3d pose = poseAt(s.time + 0.5 * s.width);
@@ -802,7 +948,7 @@ void DeviceTracker::CheckHealth() {
   {
     const auto& f = filter_->Filter();
     // Every 100 optical updates of calm tracking (about 2 s), the calibration is kept.
-    if (f.holdSlowStates || f.updateCount < 200 || !f.CalibrationHealthy()) calmUpdates_ = f.updateCount;
+    if (f.holdSlowStates || f.updateCount < 200 || !f.CalibrationHealthy() || f.updateCount < calmUpdates_) calmUpdates_ = f.updateCount;
     else if (f.updateCount >= calmUpdates_ + 100) { calm_ = f; calmUpdates_ = f.updateCount; }
   }
   // The stock 0x358300 check assumes device timestamps advance. After a power
@@ -935,6 +1081,7 @@ void DeviceTracker::CheckHealth() {
   if (refusedLit_ >= 8 && Now() - filter_->LastOpticalTime() > kRefusedLightReset) {
     Log("light keeps arriving but none fits the pose: reacquiring");
     if (calm_) carry_ = calm_;
+    StartHoldDark("flew off");
     ResetFilter();
     return;
   }
@@ -962,7 +1109,10 @@ void DeviceTracker::CheckHealth() {
     // acquisition from it refused the light, lost it before converging, and carried the same one
     // into the next: four trackers lost every 2-3 s for minutes, while a replay of their light
     // from a fresh start tracked throughout. A few such losses in a row and it's dropped.
-    const bool quickLoss = acquiredWithCarry_ && f.updateCount < updatesAtAcquire_ + 200;
+    // Covered again (the light stopped, hardly any of it refused) isn't the calibration's fault: counted, brief light
+    // between covers in bed dropped the calibration, and with it the hold.
+    const bool covered = reason.find("no optical samples") != std::string::npos && refusedLit_ < 3;
+    const bool quickLoss = acquiredWithCarry_ && f.updateCount < updatesAtAcquire_ + 200 && !covered;
     carryStrikes_ = quickLoss ? carryStrikes_ + 1 : 0;
     if (carryStrikes_ >= kCarryStrikes && carry_) {
       Log("lost again soon after every reacquisition with its carried IMU calibration: starting from a fresh one");
@@ -999,6 +1149,7 @@ void DeviceTracker::CheckHealth() {
       }
     }
   }
+  if (reason.find("no optical samples") != std::string::npos) StartHoldDark("covered");
   ResetFilter();
 }
 
@@ -1081,6 +1232,7 @@ void DeviceTracker::UpdateOutput() {
   if (!smoothOutput_ || !raw.valid) {
     haveSmooth_ = false;
     coastAnchor_.reset();
+    if (raw.valid) EndHoldDark("light back");
     if (!raw.valid) {
       // A held pose belongs to the old valid track. If the device was moved while
       // lost, keeping it makes the first valid output after reacquisition reuse the
@@ -1088,6 +1240,19 @@ void DeviceTracker::UpdateOutput() {
       heldPose_.reset();
     }
     output_ = raw;
+    if (darkPose_) {  // covered (SetHoldDark): the held pose, valid and coasting; deviceTime advances so the driver republishes
+      // MoveHeld's offset glides out as light coming back does
+      const double tau = darkOffset_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
+      darkOffset_ *= tau > 0 ? std::exp(-std::max(0.0, Now() - darkOffsetAt_) / tau) : 0.0;
+      darkOffsetAt_ = Now();
+      output_.worldFromImu = *darkPose_;
+      output_.worldFromImu.translation() += darkOffset_;
+      output_.valid = true;
+      output_.state = TrackingState::Coasting;
+      output_.result = TrackingResult::RunningOutOfRange;
+      output_.deviceTime = Now();
+      output_.holdLeft = std::max(0.0, holdDarkFor_ - (Now() - darkSince_));
+    }
     return;
   }
   constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.25, kHandoverGlideFor = 0.5;
@@ -1097,6 +1262,17 @@ void DeviceTracker::UpdateOutput() {
     haveSmooth_ = true;
     offsetP_.setZero();
     offsetQ_.setIdentity();
+    if (darkPose_) {  // light back after a covered hold: glide from the held pose as shown
+      offsetP_ = output_.worldFromImu.translation() - p;
+      offsetQ_ = (Eigen::Quaterniond(output_.worldFromImu.rotation()) * q.conjugate()).normalized();
+      // "up": how far the light pose is above the held one (negative: below). "plain hold": what holding the
+      // start pose would have missed by, the same as the correction unless the session moved the pose.
+      char text[160];
+      std::snprintf(text, sizeof text, "light back, correction %.1f cm (%.1f cm up) %.1f deg, plain hold %.1f cm", offsetP_.norm() * 100,
+                    0.0 - offsetP_.y() * 100, Eigen::AngleAxisd(offsetQ_).angle() * kDegreesPerRadian,
+                    (darkStart_.translation() - p).norm() * 100);
+      EndHoldDark(text);
+    }
   } else {
     const double dt = raw.deviceTime - lastRaw_.deviceTime;
     if (dt > 0 && dt < 0.25) {
@@ -1192,26 +1368,64 @@ void DeviceTracker::UpdateOutput() {
     if (out.angularVelocity.norm() < 0.08) out.angularVelocity.setZero();
   }
   output_ = out;
+  // The light's last pose and speed, for the accelerometer's estimate (CoveredImu): a coast with the hold on starts it
+  // there, so a covered hold 2 s later has the motion since the light went, not the filter's coast.
+  if (out.valid && out.state == TrackingState::Tracking) {
+    lastLit_ = out.worldFromImu;
+    lastLitVelocity_ = out.velocity;
+    if (!darkPose_) coveredImu_.reset();
+  } else if (holdDark_ && !coveredImu_ && !darkPose_ && lastLit_ && carry_ && !imuDisabled_) {
+    CoveredImu::Start st;
+    st.worldFromImu = *lastLit_;
+    st.velocity = lastLitVelocity_;
+    for (int i = 16; i <= 30; ++i) st.x[i] = carry_->x[i];
+    coveredImu_ = std::make_unique<CoveredImu>();
+    coveredImu_->Begin(st);
+  }
 }
 
-TrackerOutput DeviceTracker::Output() const { return output_; }
+TrackerOutput DeviceTracker::Output() const {
+  TrackerOutput out = output_;
+  // Games freeze any tracker reported out of range, so with the hold on, coasting shows as tracking.
+  if (holdDark_ && out.valid && out.result == TrackingResult::RunningOutOfRange) out.result = TrackingResult::RunningOk;
+  return out;
+}
 
 // Physically still (lying on a bed or a desk, standing in a charger): the gyro, less
 // the filter's bias, below ~0.9 deg/s and the accelerometer within 0.04 m/s^2 of its
 // running mean, for 0.5 s. A hand held in the air doesn't get there; any motion
 // leaves at once (2x the thresholds).
-void DeviceTracker::TrackStillness(const ImuSample& s) {
-  constexpr double kGyro = 0.015, kAccel = 0.04, kSettle = 0.5;
+// Covered (SetHoldDark): the reset filter knows nothing, so the hold's bias; and a mean rate over 0.3
+// deg/s is a slow turn, not rest. One slower reads as rest: the known floor.
+void DeviceTracker::TrackStillness(const ImuSample& s, double dt) {
+  constexpr double kGyro = 0.015, kSettle = 0.5, kHeldTurn = 0.3 * kRadiansPerDegree;
   const auto& x = filter_->Filter().x;
-  const bool calibrated = filter_->Bootstrapped() && filter_->Filter().updateCount > 200;
-  const Eigen::Vector3d bias = calibrated ? Eigen::Vector3d(x[19], x[20], x[21]) : Eigen::Vector3d::Zero();
+  const bool holding = darkPose_ && carry_;
+  const bool calibrated = holding || (filter_->Bootstrapped() && filter_->Filter().updateCount > 200);
+  const Eigen::Vector3d bias = holding ? darkBias_ : calibrated ? Eigen::Vector3d(x[19], x[20], x[21]) : Eigen::Vector3d::Zero();
+  const bool turning = holding && darkRate_ && darkRate_->norm() > kHeldTurn;
   const double gyro = (Eigen::Vector3d(s.gyro[0], s.gyro[1], s.gyro[2]) - bias).norm();
   const Eigen::Vector3d a(s.accel[0], s.accel[1], s.accel[2]);
-  if (!haveAccelMean_) { accelMean_ = a; haveAccelMean_ = true; }
-  const double accel = (a - accelMean_).norm();
+  if (!haveAccelMean_) { accelMean_ = accelSlow_ = a; haveAccelMean_ = true; }
+  // Held: against a 0.5 s mean (as VQF's), with a looser limit. The 20 ms mean's 0.04 m/s/s
+  // restarted on the accelerometer's noise (5-6% rest under a towel), and a smooth slide sits under it;
+  // from the slow mean a 10 cm slide in 1 s shows. The lit hold-still keeps the old check.
+  const double kAccel = holding ? 0.08 : 0.04;
+  const double accel = (a - (holding ? accelSlow_ : accelMean_)).norm();
   accelMean_ += 0.05 * (a - accelMean_);
-  const bool quiet = calibrated && !s.saturated && gyro < kGyro && accel < kAccel;
-  const bool moving = !calibrated || s.saturated || gyro > 2 * kGyro || accel > 2 * kAccel;
+  accelSlow_ += std::min(1.0, dt / 0.5) * (a - accelSlow_);
+  const bool quiet = calibrated && !s.saturated && gyro < kGyro && accel < kAccel && !turning;
+  const bool moving = !calibrated || s.saturated || gyro > 2 * kGyro || accel > 2 * kAccel || turning;
+  if (holding) {
+    if (moving && (quietSince_ || still_)) {
+      darkRestarts_[0] += gyro > 2 * kGyro;
+      darkRestarts_[1] += accel > 2 * kAccel;
+      darkRestarts_[2] += s.saturated != 0;
+      darkRestarts_[3] += turning;
+    }
+    darkAccelSq_ += accel * accel;
+    ++darkSamples_;
+  }
   if (moving) { quietSince_.reset(); still_ = false; }
   else if (quiet && !quietSince_) quietSince_ = s.time;
   if (quietSince_ && s.time - *quietSince_ > kSettle) still_ = true;

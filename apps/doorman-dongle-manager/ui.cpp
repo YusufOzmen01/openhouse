@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <thread>
 
 #include "common/dongle_bank.hpp"
 #include "common/dongle_firmware.hpp"
@@ -27,6 +28,14 @@
 #include "lh/telemetry.hpp"
 #include "lh/version.hpp"
 #include "update_check.hpp"
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 #ifdef _WIN32
 #include <numbers>
@@ -523,18 +532,18 @@ Sock SockFor(const DongleState& d, int k, uint8_t mask, uint8_t known) {
 }
 ImVec4 SockColor(Sock s) {
   switch (s) {
-    case Sock::Live: return kGood;
-    case Sock::Standby: return kInfo;
-    case Sock::Weak: return kWarn;
+    case Sock::Live:
+    case Sock::Standby: return kAccent;
+    case Sock::Weak:
     case Sock::Lost: return kBad;
     default: return kOff;
   }
 }
 const char* SockWord(Sock s) {
   switch (s) {
-    case Sock::Live: return TR("LIVE");
+    case Sock::Live: return TR("RELAYING");
     case Sock::Standby: return TR("STANDBY");
-    case Sock::Weak: return TR("WEAK");
+    case Sock::Weak: return TR("WEAK SIGNAL");
     case Sock::Lost: return TR("NO ANSWER");
     case Sock::Off: return TR("OFF");
     default: return TR("Empty");
@@ -664,10 +673,73 @@ void Ui::StatusBar() {
   ImGui::AlignTextToFramePadding();
   if (!toast_.empty() && now_ < toastUntil_) ImGui::TextColored(toastError_ ? kBad : kGood, "%s", toast_.c_str());
   else ImGui::TextDisabled(TR("openhouse %s"), lh::kVersion);
+
+  static const fs::path installer = []() -> fs::path {
+#ifdef _WIN32
+    constexpr const char* kInstaller = "openhouse-installer.exe";
+#else
+    constexpr const char* kInstaller = "openhouse-installer";
+#endif
+    const fs::path here = []() -> fs::path {
+#ifdef _WIN32
+      wchar_t buf[MAX_PATH * 2]{};
+      const DWORD n = GetModuleFileNameW(nullptr, buf, DWORD(std::size(buf)));
+      return n ? fs::path(buf).parent_path() : fs::path{};
+#else
+      std::error_code ec;
+      const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+      return ec ? fs::path{} : exe.parent_path();
+#endif
+    }();
+    std::error_code ec;
+    for (const fs::path& p : {here / "package" / kInstaller, here / kInstaller, here.parent_path() / kInstaller})
+      if (fs::exists(p, ec)) return p;
+    return {};
+  }();
+
   {
     const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const float w = lh::ui::LanguageComboWidth() + (drawScale_ ? gap + lh::ui::ScaleComboWidth() : 0);
+    const char* instLabel = TR("Open openhouse installer");
+    const float instW = installer.empty() ? 0 : (ImGui::CalcTextSize(instLabel).x + ImGui::GetStyle().FramePadding.x * 2 + gap);
+    const float w = instW + lh::ui::LanguageComboWidth() + (drawScale_ ? gap + lh::ui::ScaleComboWidth() : 0);
     ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - w));
+    if (!installer.empty()) {
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.36f, 0.62f, 1));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.44f, 0.74f, 1));
+      const bool open = ImGui::Button(instLabel);
+      ImGui::PopStyleColor(2);
+      if (open) {
+#ifdef _WIN32
+        const fs::path exe = installer;
+        std::thread([exe] {
+          std::wstring cmd = L"\"" + exe.wstring() + L"\"";
+          const std::wstring dir = exe.parent_path().wstring();
+          STARTUPINFOW si{sizeof si};
+          PROCESS_INFORMATION pi{};
+          if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_PROCESS_GROUP, nullptr,
+                             dir.empty() ? nullptr : dir.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+          }
+        }).detach();
+#else
+        std::string path = installer.string();
+        char* argv[] = {path.data(), nullptr};
+        posix_spawn_file_actions_t files;
+        posix_spawn_file_actions_init(&files);
+        for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+        pid_t pid = 0;
+        if (posix_spawn(&pid, path.c_str(), &files, &attr, argv, environ) == 0)
+          std::thread([pid] { int status = 0; waitpid(pid, &status, 0); }).detach();
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&files);
+#endif
+      }
+      ImGui::SameLine(0, gap);
+    }
     lh::ui::LanguageCombo();
     if (drawScale_) {
       ImGui::SameLine(0, gap);
@@ -1167,7 +1239,7 @@ void Ui::ReceiverOverview(const std::vector<RadioView>& radios) {
   // The synced build's name if any radio runs it (a radio that lost its label may still be on the Index HMD one).
   const auto synced = std::find_if(radios.begin(), radios.end(), [](const RadioView& rv) { return rv.state.NekoSync(); });
   const auto* board = radios.empty() ? nullptr : (synced != radios.end() ? *synced : radios.front()).state.FirmwareBoard();
-  Title(board ? board->display : TR("Multi Receiver"), lh::ui::Icon::Overview);
+  Title(board ? board->display : TR("NekoVR Receiver"), lh::ui::Icon::Overview);
   ReceiverPairBar(radios);
   int joined = 0, paired = 0, n = 0, inStep = 0;
   double kbps = 0, loss = 0;
@@ -1211,12 +1283,11 @@ void Ui::ReceiverOverview(const std::vector<RadioView>& radios) {
 
   ImGui::BeginChild("##receiver", ImVec2(0, 0), ImGuiChildFlags_None);   // scrolls below the tiles
   ImGui::SeparatorText(TR("Radios"));
-  if (std::any_of(radios.begin(), radios.end(), [](const auto& r) { return r.state.wire.id != 0; })) {
+  if (DongleState::HasSw3Straps(radios)) {
     std::array<const RadioView*, 5> group{};
-    bool ready = radios.size() == 3;
+    bool ready = true;
     for (const auto& rv : radios) {
       const auto& w = rv.state.wire;
-      if ((w.id != 1 && w.id != 3 && w.id != 4) || group[w.id]) { ready = false; continue; }
       group[w.id] = &rv;
       ready &= rv.state.open && !w.pending && w.base && rv.state.role == 0;
     }
@@ -1399,7 +1470,7 @@ void Ui::ReceiverFirmware(const std::vector<RadioView>& radios) {
   ImGui::Spacing();
   ImGui::SeparatorText(TR("Update"));
   if (installer) {
-    ImGui::TextWrapped(TR("Update it from openhouse-installer: Update Dongles"));
+    ImGui::TextWrapped(TR("Update it from openhouse-installer: Update Devices"));
   } else {
     if (!have) ImGui::TextColored(kWarn, TR("Firmware not found next to the app"));
     else if (packaged) ImGui::TextDisabled("%s", lh::i18n::Fmt(TR("Packaged firmware %d"), packaged).c_str());
@@ -2076,15 +2147,16 @@ void Ui::Channels(const DongleState& d) {
   // Four-way split (driver side, saved in settings.json): for receivers with 4+ radios side by side.
   ImGui::Spacing();
   ImGui::SeparatorText(TR("Several dongles side by side"));
-  if (d.wire.id && ImGui::Checkbox(TR("Keep SW3 channel groups fixed"), &channelPolicy_.stableMultiReceiver))
+  const bool sw3 = d.wire.id && DongleState::HasSw3Straps(ReceiverRadios(d.hub));
+  if (sw3 && ImGui::Checkbox(TR("Keep SW3 channel groups fixed"), &channelPolicy_.stableMultiReceiver))
     ApplyChannelPolicy(channelPolicy_.stableMultiReceiver ? TR("Fixed SW3 groups on") : TR("Automatic channel groups restored"));
-  if (d.wire.id && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+  if (sw3 && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
     ImGui::SetTooltip("%s", TR("Reserve channels for all three radios when this wired SW3 is the only receiver. "
                                "Each radio can still skip noisy channels."));
   if (ImGui::Checkbox(TR("Split channels four ways (4 channels each instead of 3 shared blocks)"), &channelPolicy_.fourWaySplit))
     ApplyChannelPolicy(channelPolicy_.fourWaySplit ? TR("Four-way channel split on") : TR("Three-way channel split restored"));
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-    ImGui::SetTooltip("%s", TR("For a receiver with 4 or more radios carrying devices (a Multi Receiver). Each radio gets 4 "
+    ImGui::SetTooltip("%s", TR("For a receiver with 4 or more radios carrying devices (NekoVR and similar). Each radio gets 4 "
                                "channels of its own, but has no spare to drop when Wi-Fi hits one. Needs dongle firmware 0x003A; "
                                "older dongles keep all 16 channels until updated."));
   if (channelPolicy_.fourWaySplit && d.firmware > 0 && d.firmware < 0x003A)
@@ -2349,17 +2421,42 @@ uint8_t KnownIds(const std::vector<std::shared_ptr<Dongle>>& all, const DongleSt
 // Most likely the spare and the main swapped: the dongle with the devices would become the repeater.
 bool WrongWay(const DongleState& from, const DongleState& m) { return from.paired > 0 && m.paired == 0; }
 
-// A repeater's own state, on USB.
-enum class Sat { Starting, Searching, Following, OffAtMain };
+// A repeater's own state, on USB (matches the dongle LED states in doorman/dongle-fw/src/main.c).
+enum class Sat { Starting, Searching, Relaying, Standby, Weak, OffAtMain };
+bool SatSynced(Sat s) { return s == Sat::Relaying || s == Sat::Standby || s == Sat::Weak; }
 Sat SatState(const DongleState& d, const DongleState* main) {
   if (d.roleRunning != 1) return Sat::Starting;
-  if (!d.satSynced) return Sat::Searching;
+  if (!d.satSynced || d.satState == 0) return Sat::Searching;
   if (main && !(main->satMask & (1u << d.satId))) return Sat::OffAtMain;
-  return Sat::Following;
+  if (d.satState == 3) return Sat::Weak;
+  if (d.satState == 1) return Sat::Standby;
+  return Sat::Relaying;
 }
-ImVec4 SatColor(Sat s) { return s == Sat::Following ? kGood : s == Sat::Searching ? kWarn : s == Sat::OffAtMain ? kInfo : kOff; }
+// LED status colors matching doorman/dongle-fw/src/main.c (RGB) and UI role colors (MAIN = blue, Repeater = yellow):
+const ImVec4 kLedCyan   = ImVec4(0.18f, 0.88f, 0.92f, 1.f);   // main with no USB data (solid cyan)
+const ImVec4 kLedPurple = ImVec4(0.75f, 0.45f, 1.00f, 1.f);   // searching (purple fade)
+
+ImVec4 SatColor(Sat s) {
+  switch (s) {
+    case Sat::Relaying:
+    case Sat::Standby: return kAccent;
+    case Sat::Weak: return kBad;
+    case Sat::Searching: return kLedPurple;
+    case Sat::OffAtMain: return kInfo;
+    case Sat::Starting: return kOff;
+  }
+  return kOff;
+}
 const char* SatWord(Sat s) {
-  return s == Sat::Following ? TR("FOLLOWING") : s == Sat::Searching ? TR("SEARCHING") : s == Sat::OffAtMain ? TR("OFF AT MAIN") : TR("STARTING");
+  switch (s) {
+    case Sat::Relaying: return TR("RELAYING");
+    case Sat::Standby: return TR("STANDBY");
+    case Sat::Weak: return TR("WEAK SIGNAL");
+    case Sat::Searching: return TR("SEARCHING");
+    case Sat::OffAtMain: return TR("OFF AT MAIN");
+    case Sat::Starting: return TR("STARTING");
+  }
+  return TR("STARTING");
 }
 
 // ---- drawing primitives (sizes follow the font, like the rest of the app) ----
@@ -2493,7 +2590,8 @@ float SlotPips(ImDrawList* dl, ImVec2 left, float r, const DongleState& d, float
 // A dongle's node, its parts stacked in the middle of [a, b]: icon, role word, serial, then the slot pips (pips)
 // or a line of text (extra). absent: the dongle isn't plugged in (a dashed outline, that text for the serial).
 void NodeCard(ImDrawList* dl, ImVec2 a, ImVec2 b, const ImVec4& c, const char* word, const std::string& id,
-              const DongleState* pips = nullptr, const char* extra = nullptr, const char* absent = nullptr) {
+              const DongleState* pips = nullptr, const char* extra = nullptr, const char* absent = nullptr,
+              Icon icon = Icon::Dongle) {
   const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), tlh = TitleHeight(), iconS = fs * 2.2f;
   const float cx = (a.x + b.x) / 2;
   const bool more = !absent && (pips || extra);
@@ -2501,7 +2599,7 @@ void NodeCard(ImDrawList* dl, ImVec2 a, ImVec2 b, const ImVec4& c, const char* w
   if (absent) DashedRect(dl, a, b, U32(kOff, 0.6f), Px());
   else Card(dl, a, b, c, 0.75f, 1.5f);
   float y = (a.y + b.y - iconS - fs * 0.3f - tlh - lh - (more ? fs * 0.6f + lh : 0)) / 2;
-  lh::ui::DrawIcon(dl, Icon::Dongle, ImVec2(cx, y + iconS / 2), iconS, U32(col, absent ? 0.6f : 1));
+  lh::ui::DrawIcon(dl, icon, ImVec2(cx, y + iconS / 2), iconS, U32(col, absent ? 0.6f : 1));
   y += iconS + fs * 0.3f;
   // Smaller when the word is wider than the card (longer in some languages).
   const float wordW = TextSize(word, lh::ui::kTitleSize).x, room = (b.x - a.x) - fs;
@@ -2572,33 +2670,58 @@ void HeardBar(ImDrawList* dl, ImVec2 a, ImVec2 b, double frac) {
   dl->AddRectFilled(a, ImVec2(a.x + (b.x - a.x) * float(std::min(1.0, frac)), b.y), U32(c, 0.9f), r);
 }
 
-// A dongle's LED patterns (doorman/dongle-fw/src/main.c): a repeater following the main is on with a short
-// gap each second; a repeater searching blinks at 4 Hz; a normal dongle (not a repeater) blips: 20 ms of
-// every 200 ms with no PC, 100 ms of every second with one.
-enum class Led { Following, Searching, Normal };
-// The LED as it blinks now: a live dot, then one period of the pattern as a row of blocks with the moment
+// A dongle's LED patterns (doorman/dongle-fw/src/main.c):
+// - Relaying (sat == 2): solid yellow (matches Repeater UI color)
+// - Standby (sat == 1): slow 2 s yellow fade
+// - Weak (sat == 3): fast 0.5 s red fade
+// - Searching (sat == 0): 1 s purple fade
+// - Normal (main on PC): solid blue (matches MAIN UI color)
+// - MainNoUsb (main, power only / no USB data): solid cyan
+enum class Led { Relaying, Standby, Weak, Searching, Normal, MainNoUsb };
+Led LedFor(const DongleState& d, Sat st) {
+  if (d.satState == 2) return Led::Relaying;
+  if (d.satState == 1) return Led::Standby;
+  if (d.satState == 3) return Led::Weak;
+  if (d.satState == 0) return Led::Searching;
+  return st == Sat::Searching ? Led::Searching : Led::Relaying;
+}
+// The LED as it glows/fades now: a live dot, then one period of the pattern as a row of blocks with the moment
 // now lit.
 float LedGlyph(ImDrawList* dl, ImVec2 left, float h, Led led, double now, float alpha = 1) {
-  const ImVec4 c = led == Led::Following ? kGood : led == Led::Searching ? kWarn : kOff;
-  // Normal: the dot stays lit 40 ms (two frames), so a 20 ms blip shows on screen
-  const bool lit = led == Led::Following ? std::fmod(now, 1.0) > 0.1 : led == Led::Searching ? std::fmod(now, 0.25) < 0.125 : std::fmod(now, 0.2) < 0.04;
+  const ImVec4 c = led == Led::Relaying || led == Led::Standby ? kAccent
+                 : led == Led::Weak ? kBad
+                 : led == Led::Searching ? kLedPurple
+                 : led == Led::MainNoUsb ? kLedCyan
+                 : kInfo;
+  const double fadePeriod = led == Led::Standby ? 2.0
+                          : led == Led::Searching ? 1.0
+                          : led == Led::Weak ? 0.5
+                          : 0.0;
+  float level = 1.f;
+  if (fadePeriod > 0.0) {
+    const double t = std::fmod(now, fadePeriod), half = fadePeriod * 0.5;
+    level = float((t < half ? t : fadePeriod - t) / half);
+  }
   const float r = h * 0.3f;
   const ImVec2 dot(left.x + r, left.y);
-  if (lit) {
-    dl->AddCircleFilled(dot, r * 1.7f, U32(c, 0.22f * alpha), 16);
-    dl->AddCircleFilled(dot, r, U32(c, alpha), 16);
+  if (level > 0.05f) {
+    dl->AddCircleFilled(dot, r * 1.7f, U32(c, 0.22f * level * alpha), 16);
+    dl->AddCircleFilled(dot, r, U32(c, (0.25f + 0.75f * level) * alpha), 16);
   } else {
     dl->AddCircle(dot, r, U32(c, 0.5f * alpha), 16, Px());
   }
-  const int n = led == Led::Searching ? 8 : 10;
-  const double step = led == Led::Following ? 0.1 : led == Led::Searching ? 0.0625 : 0.02;
+  const int n = 10;
+  const double step = fadePeriod > 0.0 ? fadePeriod / double(n) : 0.1;
   const int cur = int(std::fmod(now, step * n) / step);
   const float bw = h * 0.24f, gap = h * 0.08f, x0 = left.x + r * 2 + h * 0.35f;
   for (int i = 0; i < n; ++i) {
-    const bool on = led == Led::Following ? i != 0 : led == Led::Searching ? (i % 4) < 2 : i == 0;
     const ImVec2 a(x0 + float(i) * (bw + gap), left.y - h * 0.28f), b(a.x + bw, left.y + h * 0.28f);
-    if (on) dl->AddRectFilled(a, b, U32(c, (i == cur ? 1.f : 0.45f) * alpha), 1);
-    else dl->AddRect(a, b, U32(c, (i == cur ? 0.8f : 0.3f) * alpha), 1, 0, Px());
+    if (fadePeriod > 0.0) {
+      const float f = i < n / 2 ? float(i + 1) / float(n / 2) : float(n - i) / float(n / 2);
+      dl->AddRectFilled(a, b, U32(c, (i == cur ? 1.f : 0.2f + 0.55f * f) * alpha), 1);
+    } else {
+      dl->AddRectFilled(a, b, U32(c, (i == cur ? 1.f : 0.45f) * alpha), 1);
+    }
   }
   return x0 + float(n) * (bw + gap) - left.x;
 }
@@ -2926,8 +3049,40 @@ void Ui::Testing(const DongleState& d) {
 }
 
 void Ui::Repeater(const DongleState& d) {
+  const ImVec2 titlePos = ImGui::GetCursorPos();
+  const float availW = ImGui::GetContentRegionAvail().x;
   Title(TR("Repeater"), Icon::Repeater);
+  const ImVec2 afterTitle = ImGui::GetCursorPos();
+  {
+    const char* label = TR("Placement and LED guide");
+    const float bw = FitWidth(ImGui::GetFontSize() * 12, {label});
+    const float fh = ImGui::GetFrameHeight(), tlh = TitleHeight();
+    ImGui::SetCursorPos(ImVec2(titlePos.x + availW - bw, titlePos.y + std::max(0.f, (tlh - fh) / 2)));
+    if (TintButton(label, placementOpen_ ? kInfo : kMuted, bw)) placementOpen_ = !placementOpen_;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", TR("Where to place a repeater and what its LED means"));
+  }
+  ImGui::SetCursorPos(afterTitle);
+  ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+  ImGui::TextWrapped("%s", TR("A spare dongle relays packets the main misses. It only needs a USB charger."));
+  ImGui::PopStyleColor();
   RepeaterModals();
+  if (placementOpen_) {
+    bool tooFar = false;
+    if (d.haveRole && RoleOf(d) == Role::Main) {
+      std::string made, madeMain;
+      int madeId = 0;
+      {
+        std::lock_guard lock(resultsMutex_);
+        made = repeaterMade_; madeMain = repeaterMadeMain_; madeId = repeaterMadeId_;
+      }
+      if (!made.empty() && madeMain == d.serial && madeId >= 0 && madeId < kMaxRepeaters) {
+        const auto& all = manager_.Dongles();
+        const uint8_t mask = ShownMask(d), known = KnownIds(all, d) | mask;
+        tooFar = SockFor(d, madeId, mask, known) == Sock::Lost && !FindBySerial(all, made);
+      }
+    }
+    PlacementPanel(tooFar);
+  }
   DongleStrip(d);
   if (!d.extras) {
     if (NeedsFirmware(TR("repeater role"))) page_ = Page::Firmware;
@@ -2943,10 +3098,21 @@ void Ui::Repeater(const DongleState& d) {
     case Role::Spare: RepeaterSpare(d); break;
     case Role::Main: RepeaterMain(d); break;
   }
-  // Repeater mode, kept on the dongle: off, it never becomes a repeater (on its own or by hand).
+  // Repeater mode and LED auto-dim, kept on the dongle.
   ImGui::Spacing();
   const float fs = ImGui::GetFontSize(), w = FitWidth(fs * 14, {TR("Disable repeater mode"), TR("Enable repeater mode")});
-  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - w);
+  const float rowY = ImGui::GetCursorPosY();
+  if (d.firmware >= 0x0059) {
+    bool always = d.ledAlwaysOn;
+    if (ImGui::Checkbox(TR("Keep LED always on"), &always)) {
+      if (const auto dongle = Current())
+        dongle->SetLedAlwaysOn(always, [this](bool ok, const std::string& msg) { Post(ok ? msg : lh::i18n::Fmt(TR("Failed: %s"), msg.c_str()), ok); });
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", TR("Don't turn the LED off after 60 s idle"));
+    ImGui::SameLine();
+    ImGui::SetCursorPosY(rowY);
+  }
+  ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - w);
   if (TintButton(d.repeaterEnabled ? TR("Disable repeater mode") : TR("Enable repeater mode"), d.repeaterEnabled ? kBad : kGood, w)) {
     if (const auto dongle = Current())
       dongle->SetRepeaterMode(!d.repeaterEnabled, [this](bool ok, const std::string& msg) { Post(ok ? msg : lh::i18n::Fmt(TR("Failed: %s"), msg.c_str()), ok); });
@@ -2988,47 +3154,141 @@ void Ui::RepeaterModals() {
   }
 }
 
-// Zone A: one card per dongle plugged in, like a character-select row. Each main comes first with its
-// repeaters after it (an arrow under the cards: "repeater of"), then the rest. Click selects.
+// Zone A: one card per dongle plugged in (this PC), plus wireless peers heard over the air (a remote main
+// that a local repeater follows, or a wireless repeater joined to a local main). Each main comes first with
+// its repeaters after it, then the rest. Click selects local dongles.
 void Ui::DongleStrip(const DongleState& d) {
   const auto& all = manager_.Dongles();
   Section(TR("DONGLES"));
   std::vector<DongleState> list;
   for (const auto& o : all) list.push_back(o->Snapshot());
-  std::vector<size_t> mains, order;
+  struct StripCard {
+    enum class Kind { Local, RemoteMain, RemoteRep } kind = Kind::Local;
+    size_t localIdx = 0;      // Local, or RemoteRep's parent main index in `list`
+    uint32_t netBase = 0;     // RemoteMain: its netBase; RemoteRep: parent main's netBase
+    int satId = 0;            // RemoteRep: repeater id
+    bool following = false;   // RemoteMain: at least one local repeater is actively synced to it
+  };
+  auto netHex = [](uint32_t nb) {
+    char t[16];
+    std::snprintf(t, sizeof t, "%08X", nb);
+    return std::string(t);
+  };
+  std::vector<size_t> mains;
   std::vector<bool> placed(list.size());
   for (size_t i = 0; i < list.size(); ++i)
     if (RoleOf(list[i]) == Role::Main) mains.push_back(i);
   std::stable_sort(mains.begin(), mains.end(), [&](size_t x, size_t y) { return list[x].paired > list[y].paired; });
+
+  std::vector<StripCard> cards;
   for (size_t m : mains) {
-    order.push_back(m);
+    cards.push_back({StripCard::Kind::Local, m, list[m].netBase, 0, false});
     placed[m] = true;
+    uint8_t localSatMask = 0;
     for (size_t j = 0; j < list.size(); ++j)
       if (!placed[j] && RoleOf(list[j]) == Role::Repeater && list[m].netBase && list[j].mainBase == list[m].netBase) {
-        order.push_back(j);
+        cards.push_back({StripCard::Kind::Local, j, list[j].mainBase, list[j].satId, false});
+        placed[j] = true;
+        if (list[j].satId >= 0 && list[j].satId < kMaxRepeaters) localSatMask |= uint8_t(1u << list[j].satId);
+      }
+    // Wireless repeaters that joined this local main over the air (not plugged into this PC).
+    for (int k = 0; k < kMaxRepeaters; ++k) {
+      if ((list[m].autoMask >> k & 1) && !(localSatMask >> k & 1))
+        cards.push_back({StripCard::Kind::RemoteRep, m, list[m].netBase, k, false});
+    }
+  }
+  // Local repeaters whose main is on another PC (wireless): show the remote main card first, then its local repeaters.
+  std::vector<uint32_t> remoteMains;
+  for (size_t j = 0; j < list.size(); ++j) {
+    if (placed[j] || RoleOf(list[j]) != Role::Repeater) continue;
+    const uint32_t mb = list[j].mainBase;
+    if (mb && std::find(remoteMains.begin(), remoteMains.end(), mb) == remoteMains.end()) {
+      remoteMains.push_back(mb);
+      bool anyFollowing = false;
+      for (size_t q = 0; q < list.size(); ++q)
+        if (!placed[q] && RoleOf(list[q]) == Role::Repeater && list[q].mainBase == mb && SatSynced(SatState(list[q], nullptr)))
+          anyFollowing = true;
+      cards.push_back({StripCard::Kind::RemoteMain, 0, mb, 0, anyFollowing});
+      for (size_t q = 0; q < list.size(); ++q)
+        if (!placed[q] && RoleOf(list[q]) == Role::Repeater && list[q].mainBase == mb) {
+          cards.push_back({StripCard::Kind::Local, q, mb, list[q].satId, false});
+          placed[q] = true;
+        }
+    }
+  }
+  for (int pass = 0; pass < 2; ++pass)   // remaining repeaters without netBase, then spares
+    for (size_t j = 0; j < list.size(); ++j)
+      if (!placed[j] && (pass == 1 || RoleOf(list[j]) == Role::Repeater)) {
+        cards.push_back({StripCard::Kind::Local, j, 0, 0, false});
         placed[j] = true;
       }
-  }
-  for (int pass = 0; pass < 2; ++pass)   // repeaters without their main, then spares
-    for (size_t j = 0; j < list.size(); ++j)
-      if (!placed[j] && (pass == 1 || RoleOf(list[j]) == Role::Repeater)) { order.push_back(j); placed[j] = true; }
 
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), fh = ImGui::GetFrameHeight(), px = Px();
   const float tlh = TitleHeight(), pad = fs * 0.6f, gap = fs * 1.1f, W = ImGui::GetContentRegionAvail().x;
-  float cw = fs * 14;
+  float cw = std::max(fs * 14, pad * 2 + tlh + fs * 0.45f + TextSize(TR("REMOTE MAIN"), lh::ui::kTitleSize).x);
   for (const auto& s : list)
     cw = std::max(cw, pad * 2 + tlh + fs * 0.45f + TextSize(BoardName(s.board, s.softdeviceVariant).c_str(), lh::ui::kTitleSize).x);
   cw = std::min(cw, W);
-  const float ch = pad * 2 + tlh + lh + fh + fs * 0.4f, rowStep = ch + fs * 1.3f;
+  const float ch = pad * 2 + tlh + lh + fh + fs * 0.4f, rowStep = ch + fs * 0.7f;
   const int perRow = std::max(1, int((W + gap) / (cw + gap)));
-  const int rows = std::max(1, (int(order.size()) + perRow - 1) / perRow);
+  const int rows = std::max(1, (int(cards.size()) + perRow - 1) / perRow);
   const ImVec2 p = ImGui::GetCursorScreenPos();
-  std::map<std::string, std::pair<ImVec2, ImVec2>> rects;
-  for (size_t n = 0; n < order.size(); ++n) {
-    const DongleState& s = list[order[n]];
+  for (size_t n = 0; n < cards.size(); ++n) {
+    const StripCard& c = cards[n];
     const ImVec2 a(p.x + float(int(n) % perRow) * (cw + gap), p.y + float(int(n) / perRow) * rowStep), b(a.x + cw, a.y + ch);
-    rects[s.serial] = {a, b};
+    const float r = fs * 0.5f;
+    float x = a.x + pad, y = a.y + pad;
+
+    if (c.kind == StripCard::Kind::RemoteMain) {
+      dl->AddRectFilled(a, b, U32(lh::ui::CardColor(), 0.7f), r);
+      DashedRect(dl, a, b, U32(c.following ? kInfo : kOff, c.following ? 0.75f : 0.55f), px);
+      lh::ui::DrawIcon(dl, Icon::Wireless, ImVec2(x + tlh / 2, y + tlh / 2), tlh, U32(c.following ? kInfo : kOff));
+      dl->PushClipRect(a, b, true);
+      TextAt(dl, ImVec2(x + tlh + fs * 0.45f, y), c.following ? kInfo : kOff, TR("REMOTE MAIN"), lh::ui::kTitleSize);
+      dl->PopClipRect();
+      y += tlh + fs * 0.2f;
+      TextAt(dl, ImVec2(x, y), kMuted, netHex(c.netBase).c_str());
+      const char* otherTag = TR("(other PC)");
+      TextAt(dl, ImVec2(b.x - pad - ImGui::CalcTextSize(otherTag).x, y), kMuted, otherTag, 0.f, 0.75f);
+      y += lh + fs * 0.2f;
+      const float cy = y + fh / 2;
+      TextAt(dl, ImVec2(x, cy - lh / 2), c.following ? kGood : kMuted, TR("Discovered wirelessly"));
+      char tip[128];
+      std::snprintf(tip, sizeof tip, TR("Remote main (other PC)\nNet 0x%08X"), c.netBase);
+      AreaTip(a, b, tip);
+      continue;
+    }
+
+    if (c.kind == StripCard::Kind::RemoteRep) {
+      const DongleState& ms = list[c.localIdx];
+      const auto& ar = ms.autoReps[c.satId];
+      const uint8_t mask = ShownMask(ms);
+      const Sock st = SockFor(ms, c.satId, mask, KnownIds(all, ms) | mask);
+      const ImVec4 sc = SockColor(st);
+      dl->AddRectFilled(a, b, U32(lh::ui::CardColor(), 0.7f), r);
+      DashedRect(dl, a, b, U32(kAccent, 0.65f), px);
+      lh::ui::DrawIcon(dl, Icon::Wireless, ImVec2(x + tlh / 2, y + tlh / 2), tlh, U32(kAccent));
+      const std::string title = ar.board >= 0 ? BoardName(ar.board) : RName(c.satId);
+      dl->PushClipRect(a, b, true);
+      TextAt(dl, ImVec2(x + tlh + fs * 0.45f, y), kAccent, title.c_str(), lh::ui::kTitleSize);
+      dl->PopClipRect();
+      y += tlh + fs * 0.2f;
+      TextAt(dl, ImVec2(x, y), kAccent, RName(c.satId).c_str());
+      if (!ar.serial.empty()) TextAt(dl, ImVec2(x + ImGui::CalcTextSize("R1").x + fs * 0.6f, y), kMuted, ar.serial.c_str());
+      const char* wTag = TR("Wireless");
+      TextAt(dl, ImVec2(b.x - pad - ImGui::CalcTextSize(wTag).x, y), kMuted, wTag, 0.f, 0.75f);
+      y += lh + fs * 0.2f;
+      const float cy = y + fh / 2;
+      TextAt(dl, ImVec2(x, cy - lh / 2), sc, SockWord(st));
+      char tip[192];
+      std::snprintf(tip, sizeof tip, TR("Wireless repeater %s\nHears main %d dBm, heard %d dBm"),
+                    ar.serial.empty() ? RName(c.satId).c_str() : ar.serial.c_str(), ar.hearsMainRssi, ar.heardRssi);
+      AreaTip(a, b, tip);
+      continue;
+    }
+
+    const DongleState& s = list[c.localIdx];
     const bool me = s.serial == d.serial, old = s.open && !s.extras;
     const Role role = RoleOf(s);
     const ImVec4 rc = RoleColor(s);
@@ -3045,14 +3305,12 @@ void Ui::DongleStrip(const DongleState& d) {
       ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       ImGui::SetTooltip(TR("%s\nFirmware 0x%04X"), s.serial.c_str(), s.firmware);
     }
-    const float r = fs * 0.5f;
     dl->AddRectFilled(a, b, U32(lh::ui::CardColor()), r);
     if (me) dl->AddRectFilled(a, b, IM_COL32(110, 168, 255, 34), r);
     else if (hover) dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 12), r);
     if (me) dl->AddRect(a, b, IM_COL32(235, 240, 248, 235), r, 0, 2 * px);
     else dl->AddRect(a, b, U32(rc, 0.45f), r, 0, px);
-    // row 1: icon and role; row 2: serial; row 3: what the role shows
-    float x = a.x + pad, y = a.y + pad;
+    // row 1: icon and role; row 2: serial + (this PC) tag; row 3: what the role shows
     lh::ui::DrawIcon(dl, role == Role::Repeater ? Icon::Repeater : Icon::Dongle, ImVec2(x + tlh / 2, y + tlh / 2), tlh, U32(rc, alpha));
     const float tx = x + tlh + fs * 0.45f;
     dl->PushClipRect(a, b, true);
@@ -3065,6 +3323,8 @@ void Ui::DongleStrip(const DongleState& d) {
       sx += ImGui::CalcTextSize("R1").x + fs * 0.6f;
     }
     TextAt(dl, ImVec2(sx, y), kMuted, ShortSerial(s.serial).c_str(), 0.f, alpha);
+    const char* localTag = TR("(this PC)");
+    TextAt(dl, ImVec2(b.x - pad - ImGui::CalcTextSize(localTag).x, y), kMuted, localTag, 0.f, 0.75f * alpha);
     y += lh + fs * 0.2f;
     const float cy = y + fh / 2;
     if (!s.open) {
@@ -3077,29 +3337,12 @@ void Ui::DongleStrip(const DongleState& d) {
       SlotPips(dl, ImVec2(x, cy), fs * 0.26f, s);
     } else if (role == Role::Repeater) {
       const auto main = FindByNetBase(all, s.mainBase, s.serial);
-      if (!main) {
-        TextAt(dl, ImVec2(x, cy - lh / 2), kOff, TR("Main unplugged"));
-      } else {
-        const DongleState ms = main->Snapshot();
-        const Sat st = SatState(s, &ms);
-        const float w = LedGlyph(dl, ImVec2(x, cy), lh, st == Sat::Searching ? Led::Searching : Led::Following, now_, st == Sat::Starting ? 0.4f : 1);
-        TextAt(dl, ImVec2(x + w + fs * 0.4f, cy - lh / 2), SatColor(st), SatWord(st));
-      }
+      const DongleState ms = main ? main->Snapshot() : DongleState{};
+      const Sat st = SatState(s, main ? &ms : nullptr);
+      const float w = LedGlyph(dl, ImVec2(x, cy), lh, LedFor(s, st), now_, st == Sat::Starting ? 0.4f : 1);
+      TextAt(dl, ImVec2(x + w + fs * 0.4f, cy - lh / 2), SatColor(st), SatWord(st));
     }
     ImGui::PopID();
-  }
-  // "repeater of": an arrow under the cards, from each repeater to its main
-  for (const auto& s : list) {
-    if (RoleOf(s) != Role::Repeater) continue;
-    const auto main = FindByNetBase(all, s.mainBase, s.serial);
-    if (!main || !rects.count(main->Serial()) || !rects.count(s.serial)) continue;
-    const auto [ra, rb] = rects[s.serial];
-    const auto [ma, mb] = rects[main->Serial()];
-    const ImVec2 from((ra.x + rb.x) / 2, rb.y + px * 2), to((ma.x + mb.x) / 2 + fs * 2, mb.y + px * 2);
-    const float dip = fs * 0.9f;
-    const ImU32 col = U32(kAccent, 0.75f);
-    Curve(dl, from, ImVec2(from.x, from.y + dip), ImVec2(to.x, to.y + dip), ImVec2(to.x, to.y + fs * 0.5f), col, 2 * px, Stroke::Solid);
-    Arrowhead(dl, to, 0, -1, fs * 0.55f, col);
   }
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy(ImVec2(W, float(rows) * rowStep - fs * 0.3f));
@@ -3126,21 +3369,12 @@ void Ui::RepeaterMain(const DongleState& d) {
     anyAnswer |= sock[k] == Sock::Live || sock[k] == Sock::Standby || sock[k] == Sock::Weak;
     anyLost |= sock[k] == Sock::Lost;
   }
-  std::string made, madeMain;
-  int madeId = 0;
-  {
-    std::lock_guard lock(resultsMutex_);
-    made = repeaterMade_; madeMain = repeaterMadeMain_; madeId = repeaterMadeId_;
-  }
-  const bool setUp = !made.empty() && madeMain == d.serial;
-  const bool madeOnUsb = setUp && FindBySerial(all, made);
 
-  // the set-up steps: while this main has no repeater, or a set-up runs
+  // the set-up steps: while this main has no repeater
   if (!known) {
     ImGui::Spacing();
     ImGui::TextColored(kMuted, TR("No repeater"));
   }
-  if (placementOpen_ && setUp) PlacementPanel(sock[madeId] == Sock::Lost && !madeOnUsb);
 
   Section(TR("LINK MAP"));
   ImGui::Spacing();
@@ -3176,7 +3410,7 @@ void Ui::RepeaterMain(const DongleState& d) {
       const ImVec2 b1(b0.x + dx, b0.y), b2(b3.x - dx, b3.y);
       const Stroke style = st == Sock::Off ? Stroke::Dotted : st == Sock::Weak ? Stroke::Dashed : st == Sock::Lost ? Stroke::Broken : Stroke::Solid;
       Curve(dl, b0, b1, b2, b3, U32(sc, st == Sock::Off ? 0.6f : 0.85f), 2 * px, style);
-      if (st == Sock::Live && r.acceptedPerSec > 0.5) Pulse(dl, b3, b2, b1, b0, kGood, now_, 0.6);
+      if (st == Sock::Live && r.acceptedPerSec > 0.5) Pulse(dl, b3, b2, b1, b0, kAccent, now_, 0.6);
     }
     if (st == Sock::Empty) {
       DashedRect(dl, a, b, U32(kOff, 0.45f), px);
@@ -3212,7 +3446,7 @@ void Ui::RepeaterMain(const DongleState& d) {
     ImGui::SetCursorScreenPos(ImVec2(a.x + pad, ry));
     const bool on = mask & (1u << k);
     if (wireless) {   // joined on its own: the main keeps it while it answers, no switch
-      TextAt(dl, ImVec2(a.x + pad, ry + (fh - lh) / 2), kMuted, who[k].empty() ? TR("WIRELESS") : TR("USB"));
+      TextAt(dl, ImVec2(a.x + pad, ry + (fh - lh) / 2), kMuted, who[k].empty() ? TR("Wireless") : TR("(this PC)"));
     } else if (PowerSwitch("power", on, on ? (st == Sock::Lost ? kBad : kGood) : kOff)) {
       const uint8_t next = uint8_t(on ? mask & ~(1u << k) : mask | (1u << k));
       maskPending_[d.serial] = {next, now_ + 3};
@@ -3372,22 +3606,19 @@ void Ui::RepeaterMain(const DongleState& d) {
       ImGui::AlignTextToFramePadding();
       ImGui::TextDisabled(TR("0 to 30 %%"));
       ImGui::SetCursorScreenPos(q);
+      ImGui::Dummy(ImVec2(W, fh));
     }
-    const float bw = fs * 9;
-    ImGui::SetCursorScreenPos(ImVec2(q.x + W - bw, q.y));
-    if (ImGui::Button(TR("Placement"), ImVec2(bw, 0))) placementOpen_ = !placementOpen_;
-    ImGui::SetCursorScreenPos(q);
-    ImGui::Dummy(ImVec2(W - bw - fs, fh));
   }
-  if (placementOpen_ && !setUp) PlacementPanel(false);
 }
 
 // A dongle with nothing connected: it becomes a repeater by itself near a dongle that has devices.
 void Ui::RepeaterSpare(const DongleState& d) {
-  (void)d;
   ImGui::Spacing();
-  ImGui::TextColored(kMuted, "%s", d.repeaterEnabled ? TR("Nothing connected")
-                                                     : TR("Nothing connected. Repeater mode is off."));
+  ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+  ImGui::TextWrapped("%s", d.repeaterEnabled
+                               ? TR("Nothing connected. Becomes a repeater when a main nearby has a device on.")
+                               : TR("Nothing connected. Repeater mode is off."));
+  ImGui::PopStyleColor();
 }
 
 // The repeater's own view, on USB: what it hears, the same as on its charger.
@@ -3397,7 +3628,15 @@ void Ui::RepeaterSelf(const DongleState& d) {
   const DongleState ms = main ? main->Snapshot() : DongleState{};
   const Sat sat = SatState(d, main ? &ms : nullptr);
   const ImVec4 sc = SatColor(sat);
-  if (placementOpen_) PlacementPanel(false);
+
+  if (!main) {
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    ImGui::TextWrapped("%s", d.autoRepeater
+                                 ? TR("Relaying for a main on another PC. Turn on one of its own devices or disable repeater mode to stop.")
+                                 : TR("Relaying for a main on another PC."));
+    ImGui::PopStyleColor();
+  }
 
   Section(TR("LINK MAP"));
   ImGui::Spacing();
@@ -3405,14 +3644,22 @@ void Ui::RepeaterSelf(const DongleState& d) {
   const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), fh = ImGui::GetFrameHeight(), px = Px(), tlh = TitleHeight();
   const float W = ImGui::GetContentRegionAvail().x, pad = fs * 0.6f;
   const ImVec2 p = ImGui::GetCursorScreenPos();
-  const float nodeW = fs * 9, repW = fs * 15, bandH = fs * 7.2f;
+  const float nodeW = fs * 15, repW = fs * 15, bandH = fs * 7.2f;
   const ImVec2 na(p.x, p.y), nb(p.x + nodeW, p.y + bandH), ra(p.x + W - repW, p.y), rb(p.x + W, p.y + bandH);
   const float cy = p.y + bandH / 2;
   // the main
   {
-    NodeCard(dl, na, nb, kInfo, TR("MAIN"), ShortSerial(ms.serial), nullptr, nullptr, main ? nullptr : TR("Unplugged"));
+    if (main) {
+      NodeCard(dl, na, nb, kInfo, TR("MAIN"), ShortSerial(ms.serial), nullptr, TR("(this PC)"));
+    } else if (d.mainBase && SatSynced(sat)) {
+      char nbHex[16];
+      std::snprintf(nbHex, sizeof nbHex, "%08X", d.mainBase);
+      NodeCard(dl, na, nb, kInfo, TR("REMOTE MAIN"), nbHex, nullptr, TR("Wireless"), nullptr, Icon::Wireless);
+    } else {
+      NodeCard(dl, na, nb, kInfo, TR("REMOTE MAIN"), "", nullptr, nullptr, TR("Wireless"), Icon::Wireless);
+    }
     char tip[256];
-    std::snprintf(tip, sizeof tip, TR("Net 0x%08X"), d.mainBase);
+    std::snprintf(tip, sizeof tip, main ? TR("Main (this PC)\nNet 0x%08X") : TR("Remote main (other PC)\nNet 0x%08X"), d.mainBase);
     AreaTip(na, nb, tip);
   }
   // the backhaul
@@ -3420,13 +3667,13 @@ void Ui::RepeaterSelf(const DongleState& d) {
     const ImVec2 b0(nb.x, cy), b3(ra.x, cy);
     const float mx = (b0.x + b3.x) / 2;
     if (sat == Sat::Searching) {
-      Line(dl, b0, b3, U32(kWarn, 0.55f), 1.5f * px, Stroke::Dotted);
+      Line(dl, b0, b3, U32(kLedPurple, 0.55f), 1.5f * px, Stroke::Dotted);
       dl->AddCircleFilled(ImVec2(mx, cy), lh * 0.75f, U32(ImVec4(0.067f, 0.075f, 0.098f, 1)), 16);
-      TextCentered(dl, ImVec2(mx, cy), kWarn, "?", lh::ui::kTitleSize);
-      Radar(dl, ImVec2(ra.x, cy), fs * 6, kWarn, now_);
-    } else if (sat == Sat::Following) {
+      TextCentered(dl, ImVec2(mx, cy), kLedPurple, "?", lh::ui::kTitleSize);
+      Radar(dl, ImVec2(ra.x, cy), fs * 6, kLedPurple, now_);
+    } else if (SatSynced(sat)) {
       SignalLink(dl, b0, b3, d.satMainRssi, mx, lh * 0.9f, lh);
-      PulseLine(dl, b0, b3, kGood, now_, 0.7);
+      if (sat == Sat::Relaying) PulseLine(dl, b0, b3, kAccent, now_, 0.7);
     } else if (sat == Sat::OffAtMain) {
       dl->AddLine(b0, b3, U32(kOff, 0.7f), 2 * px);
     }
@@ -3438,13 +3685,15 @@ void Ui::RepeaterSelf(const DongleState& d) {
     const float x = ra.x + pad;
     lh::ui::DrawIcon(dl, Icon::Repeater, ImVec2(x + tlh / 2, y + tlh / 2), tlh, U32(kAccent));
     TextAt(dl, ImVec2(x + tlh + fs * 0.45f, y), kAccent, RName(d.satId).c_str(), lh::ui::kTitleSize);
+    const char* localTag = TR("(this PC)");
+    TextAt(dl, ImVec2(rb.x - pad - ImGui::CalcTextSize(localTag).x, y + (tlh - lh) / 2), kMuted, localTag);
     y += tlh + fs * 0.5f;
     if (sat == Sat::Starting) WaitDots(dl, ImVec2(x, y + lh / 2), fs * 0.25f, kOff, now_);
     else dl->AddCircleFilled(ImVec2(x + fs * 0.3f, y + lh / 2), fs * 0.3f, U32(sc), 12);
     TextAt(dl, ImVec2(x + fs * (sat == Sat::Starting ? 1.6f : 1.0f), y), sc, SatWord(sat), lh::ui::kTitleSize);
     y += tlh + fs * 0.5f;
     TextAt(dl, ImVec2(x, y), kMuted, TR("LED"));
-    LedGlyph(dl, ImVec2(x + fs * 2.4f, y + lh / 2), lh, sat == Sat::Searching ? Led::Searching : Led::Following, now_, sat == Sat::Starting ? 0.35f : 1);
+    LedGlyph(dl, ImVec2(x + fs * 2.4f, y + lh / 2), lh, LedFor(d, sat), now_, sat == Sat::Starting ? 0.35f : 1);
     char tip[256];
     std::snprintf(tip, sizeof tip, TR("Channel %d\n%.0f cycles/s\nAsked %.0f/s\nAnswered %.0f/s\nNet 0x%08X"), d.satChannel,
                   d.satCyclesPerSec, d.satNeedsPerSec, d.satSrepsPerSec, d.netBase);
@@ -3455,12 +3704,12 @@ void Ui::RepeaterSelf(const DongleState& d) {
   for (int i = 0; i < kSlots; ++i)
     if ((main && ms.slots[i].used) || d.satHeardPerSec[i] >= 0.5) rows.push_back(i);
   const float headY = p.y + bandH + fs * 0.7f, rowY0 = headY + lh + fs * 0.2f, rowH = fh;
-  const float xIcon = nb.x + fs * 0.7f, xName = xIcon + lh + fs * 2.0f, xBusR = ra.x + repW / 2;
+  const float xIcon = p.x + fs * 1.0f, xName = xIcon + lh + fs * 2.0f, xBusR = ra.x + repW / 2;
   const float textW = fs * 4;
   const float nameW = std::clamp(xBusR - xName - fs * 11 - textW - fs * 9, fs * 7, fs * 15);
   const float barW = std::clamp(xBusR - xName - nameW - textW - fs * 11, fs * 11, fs * 17);
   const float xBar = xName + nameW + fs * 0.5f, xBarEnd = xBar + barW, xText = xBarEnd + fs * 0.6f, xRight = xText + textW;
-  const bool hearing = sat == Sat::Following || sat == Sat::OffAtMain;
+  const bool hearing = SatSynced(sat) || sat == Sat::OffAtMain;
   if (!rows.empty()) {
     TextAt(dl, ImVec2(xBar, headY), kMuted, "heard");
     const float lastY = rowY0 + (float(rows.size()) - 0.5f) * rowH;
@@ -3505,14 +3754,6 @@ void Ui::RepeaterSelf(const DongleState& d) {
   const float mapH = (rows.empty() ? headY : rowY0 + float(rows.size()) * rowH) - p.y;
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy(ImVec2(W, mapH));
-
-  // the action row
-  ImGui::Spacing();
-  {
-    const float bw = fs * 9;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + W - bw);
-    if (BigButton(TR("Placement"), bw)) placementOpen_ = !placementOpen_;
-  }
 }
 
 // Where to put the repeater: four tiles. Opens by itself after a link; the Placement button reopens it.
@@ -3529,7 +3770,7 @@ void Ui::PlacementPanel(bool tooFar) {
   ImGui::Spacing();
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), px = Px(), tlh = TitleHeight();
-  const float W = ImGui::GetContentRegionAvail().x, gap = fs * 0.8f, th = fs * 7.3f;
+  const float W = ImGui::GetContentRegionAvail().x, gap = fs * 0.8f, th = std::max(fs * 7.3f, fs * 1.1f + tlh + lh * 1.18f * 7);
   const float tw = std::min(fs * 10, (W - gap * 3) / 4.6f), lw = W - (tw + gap) * 3;
   const ImVec2 p = ImGui::GetCursorScreenPos();
   const auto tile = [&](int i, float w, const ImVec4& edge) {
@@ -3577,16 +3818,28 @@ void Ui::PlacementPanel(bool tooFar) {
     TextAt(dl, ImVec2(ra.x + fs * 0.3f, ra.y + fs * 0.2f), kMuted, TR("head high"));
     TextCentered(dl, ImVec2((a.x + b.x) / 2, b.y - lh), tooFar ? kBad : kText, tooFar ? TR("Too far") : TR("Across room"));
   }
-  {   // the LED, live
+  {   // the LED, live (matches doorman/dongle-fw/src/main.c)
     const auto [a, b] = tile(3, lw, kOff);
     TextAt(dl, ImVec2(a.x + fs * 0.6f, a.y + fs * 0.4f), kMuted, TR("LED"), lh::ui::kTitleSize);
-    const float y1 = a.y + fs * 0.4f + tlh + fs * 0.7f, step = lh * 1.45f, x = a.x + fs * 0.8f;
-    const float w = LedGlyph(dl, ImVec2(x, y1), lh * 1.2f, Led::Following, now_);
-    TextAt(dl, ImVec2(x + w + fs * 0.8f, y1 - lh / 2), kGood, TR("Following"));
-    LedGlyph(dl, ImVec2(x, y1 + step), lh * 1.2f, Led::Searching, now_);
-    TextAt(dl, ImVec2(x + w + fs * 0.8f, y1 + step - lh / 2), kWarn, TR("Searching"));
-    LedGlyph(dl, ImVec2(x, y1 + step * 2), lh * 1.2f, Led::Normal, now_);
-    TextAt(dl, ImVec2(x + w + fs * 0.8f, y1 + step * 2 - lh / 2), kOff, TR("Not a repeater"));
+    const char* dimNote = TR("Off after 60 s idle");
+    TextAt(dl, ImVec2(b.x - fs * 0.6f - ImGui::CalcTextSize(dimNote).x, a.y + fs * 0.4f + (tlh - lh) / 2), kOff, dimNote);
+    const float y1 = a.y + fs * 0.4f + tlh + fs * 0.6f, step = lh * 1.18f, x = a.x + fs * 0.8f;
+    struct Row { Led led; ImVec4 col; const char* text; };
+    const Row rows[] = {
+        {Led::Relaying,  kAccent,    TR("Relaying")},
+        {Led::Standby,   kAccent,    TR("Standby")},
+        {Led::Weak,      kBad,       TR("Weak signal, move closer")},
+        {Led::Searching, kLedPurple, TR("Searching for a main")},
+        {Led::Normal,    kInfo,      TR("Main on PC")},
+        {Led::MainNoUsb, kLedCyan,   TR("Main on a charger")},
+    };
+    dl->PushClipRect(a, b, true);
+    for (int i = 0; i < 6; ++i) {
+      const float y = y1 + step * float(i);
+      const float w = LedGlyph(dl, ImVec2(x, y), lh, rows[i].led, now_);
+      TextAt(dl, ImVec2(x + w + fs * 0.7f, y - lh / 2), rows[i].col, rows[i].text);
+    }
+    dl->PopClipRect();
   }
   ImGui::Dummy(ImVec2(W, th));
 }
@@ -4049,15 +4302,25 @@ void Ui::TimingForRepeater(const DongleState& d) {
   const float W = ImGui::GetContentRegionAvail().x, bw = fs * 11, bh = fs * 2.6f + tlh + lh * 2 + fs * 0.8f, gap = fs * 16;
   const ImVec2 p = ImGui::GetCursorScreenPos();
   const float x0 = p.x + std::max(0.f, (W - bw * 2 - gap) / 2), x1 = x0 + bw + gap;
-  NodeCard(dl, ImVec2(x0, p.y), ImVec2(x0 + bw, p.y + bh), kAccent, TR("REPEATER"), RName(d.satId) + "  " + Short4(d.serial));
-  NodeCard(dl, ImVec2(x1, p.y), ImVec2(x1 + bw, p.y + bh), kInfo, TR("MAIN"), Short4(m.serial), nullptr,
-           m.haveTiming ? ModeLabel(m.modeNow) : nullptr, main ? nullptr : TR("Main unplugged"));
+  NodeCard(dl, ImVec2(x0, p.y), ImVec2(x0 + bw, p.y + bh), kAccent, TR("REPEATER"), RName(d.satId) + "  " + Short4(d.serial),
+           nullptr, TR("(this PC)"), nullptr, Icon::Repeater);
+  if (main) {
+    NodeCard(dl, ImVec2(x1, p.y), ImVec2(x1 + bw, p.y + bh), kInfo, TR("MAIN"), Short4(m.serial), nullptr,
+             m.haveTiming ? ModeLabel(m.modeNow) : TR("(this PC)"));
+  } else if (d.mainBase && d.satSynced) {
+    char nbHex[16];
+    std::snprintf(nbHex, sizeof nbHex, "%08X", d.mainBase);
+    NodeCard(dl, ImVec2(x1, p.y), ImVec2(x1 + bw, p.y + bh), kInfo, TR("REMOTE MAIN"), nbHex, nullptr, TR("Wireless"), nullptr, Icon::Wireless);
+  } else {
+    NodeCard(dl, ImVec2(x1, p.y), ImVec2(x1 + bw, p.y + bh), kInfo, TR("REMOTE MAIN"), "", nullptr, nullptr, TR("Wireless"), Icon::Wireless);
+  }
   // the arrow: the repeater follows the main's cycle
+  const bool linked = main || d.satSynced;
   const float ay = p.y + bh / 2, ax0 = x0 + bw + fs * 0.8f, ax1 = x1 - fs * 0.8f;
-  const ImVec4 ac = main ? kAccent : kOff;
-  if (main) dl->AddLine(ImVec2(ax0, ay), ImVec2(ax1 - fs * 0.6f, ay), U32(ac), 3 * px);
+  const ImVec4 ac = linked ? kAccent : kOff;
+  if (linked) dl->AddLine(ImVec2(ax0, ay), ImVec2(ax1 - fs * 0.6f, ay), U32(ac), 3 * px);
   else Line(dl, ImVec2(ax0, ay), ImVec2(ax1 - fs * 0.6f, ay), U32(ac, 0.6f), 2 * px, Stroke::Dashed);
-  Arrowhead(dl, ImVec2(ax1, ay), 1, 0, fs * 0.8f, U32(ac, main ? 1.f : 0.6f));
+  Arrowhead(dl, ImVec2(ax1, ay), 1, 0, fs * 0.8f, U32(ac, linked ? 1.f : 0.6f));
   TextCentered(dl, ImVec2((ax0 + ax1) / 2, ay - fs * 1.1f), kMuted, TR("follows the cycle"));
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy(ImVec2(W, bh));
@@ -4116,7 +4379,7 @@ void Ui::Firmware(const DongleState& d) {
   if (d.board < 0) {
     ImGui::TextDisabled(TR("Waiting for dongle information"));
   } else if (d.ValveSingleImage()) {
-    ImGui::TextWrapped(TR("Update it from openhouse-installer: Update Dongles"));
+    ImGui::TextWrapped(TR("Update it from openhouse-installer: Update Devices"));
   } else if (d.Banked()) {
     // Updates itself: the packaged firmware (its board's zip) for the bank that isn't running.
     const fs::path dir = PackagedDongleDir();

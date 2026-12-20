@@ -122,6 +122,9 @@ class LighthouseDirect {
   direct::DirectFilter& FilterForTest() { return filter_; }
   // Read-only synchronous diagnostics, also used by the original-function oracle.
   const TrackedObjectModel& Model() const { return model_; }
+  int SensorIndex(int channel) const {
+    return size_t(channel) < sensorIndex_.size() ? sensorIndex_[size_t(channel)] : model_.IndexOf(channel);
+  }
   const std::deque<ImuSample>& PendingImu() const { return imu_; }
   uint32_t BaseSerial(int slot) const { return slot >= 0 && slot < 4 ? slots_[slot] : 0; }
   double LastOpticalTime() const { return lastOpticalTime_; }
@@ -192,7 +195,10 @@ class LighthouseDirect {
                          const std::vector<bool>& sorted, bool referenced, std::vector<double>* z, const direct::Mat& R);
 
   TrackedObjectModel model_;
+  std::array<int, 32> sensorIndex_;  // immutable channel map in the IMU frame
   direct::DirectFilter filter_;
+  std::vector<direct::Residual> imuResiduals_;
+  direct::Mat imuNoise_;
   struct Base { BaseConfig config; BaseDynamicState dynamic; };
   std::map<uint32_t, Base> bases_;
   std::map<uint32_t, SampleHistory> history_;
@@ -207,7 +213,11 @@ class LighthouseDirect {
   bool swing_ = false;
   bool impactStops_ = false;
   bool imuDisabled_ = false;
-  double accelClippedAt_ = -1e300;  // the last sample with an accelerometer axis clipped
+  double accelClippedAt_ = -1e300;
+  // ImuUpdate: the accelerometer clipping now, and whether the device was falling when it started
+  bool accelClipping_ = false, clipFalling_ = false;
+  static constexpr double kClipFallingSpeed = 0.8;  // m/s down
+  static constexpr double kClipLetGo = 0.5;         // m/s: the velocity's spread added when the clip ends  // the last sample with an accelerometer axis clipped
   double violentUntil_ = -1e300;  // IMU calibration held until (freezeImuCalibration)
   // Vibration: the accelerometer's first and second differences between samples,
   // averaged over ~0.25 s. Jitter over kVibrationJitter (m/s2) with roughness over

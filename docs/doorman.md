@@ -68,7 +68,7 @@ The installer reads each device's hardware id and picks the right image. A devic
 
 ## Flashing a dongle
 
-1. Open `openhouse-installer` and go to **Install or Update Firmware > Doorman > Dongle**.
+1. Open `openhouse-installer` and go to **Flash Firmware > Doorman > Dongle**.
 2. Pick your dongle.
 3. Plug it in. If it doesn't show up by itself, put it into update mode as shown in the table above.
 4. The installer writes the firmware and checks that the dongle answers.
@@ -117,13 +117,13 @@ For a generic nRF52840 or nRF52833 dongle, pick your board under **Other Dongles
 
 The Index has two radios inside. One of them gets Doorman, so the headset itself works as a Doorman dongle, and the other one stays the same so the microphone can work. Plug the headset in, close SteamVR and pick **Valve Index**. After this, SteamVR can't turn base stations on and off through the headset, so you need to have a bluetooth adapter on your computer and use openhouse's basestation management features ([Base stations](basestations.md#turning-base-stations-on-and-off)).
 
-**Restore Firmware > Valve Index** puts SteamVR's firmware back on that radio
+**Advanced > Restore Stock Firmware > Valve Index** puts SteamVR's firmware back on that radio
 
 ## Flashing your devices
 
 **Every tracker and controller you want to use with your Doorman dongle has to be flashed!**
 
-Go to **Install or Update Firmware > Doorman > Trackers & Controllers**.
+Go to **Flash Firmware > Doorman > Trackers & Controllers**.
 
 <img src="../images/installer-radio.png" alt="Wired or wireless" width="640">
 
@@ -154,22 +154,24 @@ A repeater is a second dongle placed somewhere else in the room. It listens to y
 - It doesn't have to be plugged into the PC. You can plug it to the wall or to a powerbank. Put it somewhere away from the dongle, like next to your bed or on the other side of your desk!
 - Repeaters update wirelessly together with their main dongle, see [Updating](#updating)
 
-The LED shows what the repeater is doing (on the Kuroshin and the Valve Index there's no LED):
+The LED shows what the dongle is doing (on the Kuroshin and the Valve Index there's no LED). Dongles with a single color LED show the same patterns in their own color:
 
 | LED | What it means |
 |---|---|
-| On | Helping the main dongle right now |
-| A slow pulse every 2 seconds | Following the main dongle, on standby |
-| Flashing fast | Weak signal to the main dongle, move it closer |
-| A short blink twice a second | Looking for a main dongle |
+| Blue | Main dongle on the PC |
+| Cyan | Main dongle on a charger |
+| Yellow | Repeater, helping the main dongle right now |
+| Yellow, slow pulse every 2 seconds | Repeater on standby |
+| Red, fast pulse | Repeater with a weak signal to the main dongle, move it closer |
+| Purple, pulsing once a second | Repeater looking for a main dongle |
 
-Dongle and repeater LEDs turn off by themselves after a minute when nothing changes, so they don't light up your room all night. They light up again for a minute when a device connects or disconnects or the repeater's state changes, and stay on while pairing
+Dongle and repeater LEDs turn off by themselves after a minute when nothing changes, so they don't light up your room all night. They light up again for a minute when a device connects or disconnects or the repeater's state changes, and stay on while pairing. To keep it on, tick **Keep LED always on** on the dongle manager's Repeater page.
 
 If you don't want a dongle to ever become a repeater (for example two PCs in the same room with their own dongles), click **Disable repeater mode** on the dongle manager's Repeater page. It's saved on the dongle.
 
 ## The dongle manager
 
-`doorman-dongle-manager` is in the package's `apps` folder, and the installer opens it from **Tools > Dongle Manager**. It works with or without the driver running.
+`doorman-dongle-manager` is in the package's `apps` folder, and the installer opens it from **Dongle Manager**. It works with or without the driver running.
 
 <img src="../images/dongle-manager.png" alt="The dongle manager" width="720">
 
@@ -205,7 +207,7 @@ If you have more than one dongle, pick it at the top left.
 Dongles, devices and repeaters are updated by `openhouse-updater` (in the package's `apps` folder).
 - When a device's radio is too old to work with your openhouse version, openhouse updates it automatically when SteamVR or Monado starts
 - When a device's radio is older but still works, SteamVR shows it as needing an update. Click **More info** on it in SteamVR and the update starts. Under Monado you get a desktop notification instead
-- When a release has newer dongle firmware, **Update Dongles** on the installer's main page lights up and opens the updater
+- When a release has newer dongle firmware, **Update Devices** on the installer's main page lights up and opens the updater
 
 <img src="../images/updater.png" alt="openhouse-updater" width="360">
 
@@ -214,15 +216,15 @@ The updater shows each dongle with its paired devices and its repeaters, and wha
 1. **Turn on every device paired to that dongle**, so their radios are updated too. A device that's off shows up as **Off** and is skipped.
 2. Click **Update**.
 
-Each device restarts when it's done (except for 1.0 trackers and original HTC Vive controllers). If a device does not restart automatically or does not work properly, turn it off and turn it back on. Repeaters are updated over the air through their main dongle, so they don't have to be plugged in. If a device update fails and does not connect to the dongle anymore, plug it in with a cable and flash it from **Install or Update Firmware** (Wired).
+Each device restarts when it's done (except for 1.0 trackers and original HTC Vive controllers). If a device does not restart automatically or does not work properly, turn it off and turn it back on. Repeaters are updated over the air through their main dongle, so they don't have to be plugged in. If a device update fails and does not connect to the dongle anymore, plug it in with a cable and flash it from **Flash Firmware** (Wired).
 
 Dongles keep two copies of their firmware and switch to the new one only after it has been fully written and checked, so an interrupted update doesn't break the dongle
 
 ## Restoring
 
-**Restore Firmware > Trackers & Controllers** puts the original radio firmware back (taken from your SteamVR installation), through a cable. Do this before going back to SteamVR's own driver. The devices then pair to Valve/HTC dongles like before.
+**Advanced > Restore Stock Firmware > Trackers & Controllers** puts the original radio firmware back (taken from your SteamVR installation), through a cable. Do this before going back to SteamVR's own driver. The devices then pair to Valve/HTC dongles like before.
 
-A dongle doesn't need to be restored, it's a separate board. To use it for something else, flash it through its bootloader. The Valve Index radio is restored with **Restore Firmware > Valve Index**.
+A dongle doesn't need to be restored, it's a separate board. To use it for something else, flash it through its bootloader. The Valve Index radio is restored with **Advanced > Restore Stock Firmware > Valve Index**.
 
 ## Troubleshooting
 

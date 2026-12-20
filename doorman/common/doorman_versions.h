@@ -3,7 +3,7 @@
    scripts/stage-firmwares.py reads DONGLE_FW_VERSION from here. */
 #pragma once
 
-#define DONGLE_FW_VERSION 0x0058   /* (0x0052, 0x0053: testers' builds) */
+#define DONGLE_FW_VERSION 0x0059   /* (0x0052, 0x0053: testers' builds) */
 #ifndef DML_VERSION_IDX                       /* (test builds set their own: radio-fw Makefile EXTRA=) */
 #define DML_VERSION_IDX    0x6A00003Eu        /* Valve nRF52 radios: SteamVR reads it as a unix time; keep it */
                                               /* newer than Valve's (0x5D27B2A9) so nothing "updates" it back */

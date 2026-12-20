@@ -88,11 +88,10 @@ void Dongle::Queue(std::function<void()> action) {
   actions_.push_back(std::move(action));
 }
 
-void Dongle::SetHub(const std::string& hub, int port, bool tundraHub) {
+void Dongle::SetHub(const std::string& hub, int port) {
   std::lock_guard lock(mutex_);
   state_.hub = hub;
   state_.hubPort = port;
-  state_.tundraHub = tundraHub;
 }
 
 void Dongle::SetNickname(int slot, const std::string& name) {
@@ -378,12 +377,12 @@ void Dongle::Poll(double now) {
     // Only a receiver's radios ask (their page shows it).
     bool receiverRadio = false;
     { std::lock_guard lock(mutex_); receiverRadio = state_.ReceiverRadio(); }
-    bool sw3 = false;
+    int wiredId = 0;
     if (receiverRadio && fwNow >= 0x0035) {
       const uint8_t read = 0;
       if (Command(0x44, &read, 1, &r) && r.data.size() >= 21) {
         std::lock_guard lock(mutex_);
-        sw3 = r.status == 0 && state_.Sw3Radio() && std::memcmp(r.data.data() + 34, "SW3\1", 4) == 0;
+        if (!r.status) wiredId = state_.WiredId(r.data);
         state_.syncMode = r.data[0];
         state_.syncRank = r.data[1];
         state_.syncPeers = r.data[20];
@@ -392,9 +391,9 @@ void Dongle::Poll(double now) {
     if (receiverRadio && fwNow >= 0x0035) {
       const uint8_t read = 0xff;
       DongleState::WiredSync w;
-      if (sw3 && Command(0x45, &read, 1, &r) && !r.status) {
+      if (wiredId && Command(0x45, &read, 1, &r) && !r.status) {
         const auto* b = r.data.data();
-        if (b[0] == 0x53 && b[1] == 1 && b[50] == 2 && b[51] == 3) {
+        if (b[0] == 0x53 && b[1] == 1 && b[2] == wiredId && b[50] == 2 && b[51] == 3) {
           w.id = b[2]; w.mode = b[3]; w.grid = b[4]; w.role = b[5];
           w.base = Rd32(b + 30); w.root = Rd32(b + 34); w.used = Rd32(b + 38);
           w.fallback = Rd32(b + 46); w.saved = b[52]; w.backup = b[53];
@@ -780,6 +779,7 @@ void Dongle::PollRepeater(double now) {
     state_.netBase = Rd32(r.data.data() + 6);
     state_.satMask = r.data[10];
     state_.repeaterEnabled = r.data[12] != 0;
+    state_.ledAlwaysOn = state_.firmware >= 0x0059 && r.data[13] != 0;
   }
   RepCounters c;
   c.t = now;
@@ -947,6 +947,24 @@ void Dongle::SetRepeaterMode(bool on, Done done) {
       nextRepeater_ = 0;   // its role again at once
     }
     if (done) done(true, on ? "Repeater mode on" : "Repeater mode off");
+  });
+}
+
+void Dongle::SetLedAlwaysOn(bool on, Done done) {
+  if (fake_) {
+    { std::lock_guard lock(mutex_); state_.ledAlwaysOn = on; }
+    if (done) done(true, on ? "LED always on" : "LED auto-dim after 60 s");
+    return;
+  }
+  Queue([=, this] {
+    const uint8_t a = on ? 1 : 0;
+    Reply r;
+    if (!Command(0x4D, &a, 1, &r)) { if (done) done(false, "the dongle refused it (update its firmware)"); return; }
+    {
+      std::lock_guard lock(mutex_);
+      state_.ledAlwaysOn = r.data[0] != 0;
+    }
+    if (done) done(true, on ? "LED always on" : "LED auto-dim after 60 s");
   });
 }
 
@@ -1672,7 +1690,7 @@ void DongleManager::Scan() {
       Found f;
       f.paths = d.paths;
       f.serial = d.serial;
-      f.hubPort = lh::dfu::NekoVrHubPort(0x6767, 0x0727, d.serial, &f.hub, &f.tundraHub);   // (on a NekoVR receiver: its radio number)
+      f.hubPort = lh::dfu::NekoVrHubPort(0x6767, 0x0727, d.serial, &f.hub);   // (on a NekoVR receiver: its radio number)
       found.push_back(std::move(f));
     }
     {
@@ -1705,11 +1723,11 @@ void DongleManager::Poll(double) {
           DropLater(std::move(x));
           x = std::make_shared<Dongle>(f.paths, f.serial);
         }
-        x->SetHub(f.hub, f.hubPort, f.tundraHub);
+        x->SetHub(f.hub, f.hubPort);
       }
     if (!have) {
       dongles_.push_back(std::make_shared<Dongle>(f.paths, f.serial));
-      dongles_.back()->SetHub(f.hub, f.hubPort, f.tundraHub);
+      dongles_.back()->SetHub(f.hub, f.hubPort);
     }
   }
 }

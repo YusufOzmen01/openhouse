@@ -36,7 +36,7 @@ lhbs is a custom open source firmware for HTC 1.0 basestations. It implements th
 
 ### Flashing
 
-In the installer, go to **Install or Update Firmware > 1.0 Base Stations**. You need a micro USB cable.
+In the installer, go to **Flash Firmware > 1.0 Base Stations**. You need a micro USB cable.
 
 <img src="../images/installer-base-station.png" alt="Flashing lhbs" width="640">
 
@@ -46,7 +46,7 @@ In the installer, go to **Install or Update Firmware > 1.0 Base Stations**. You 
 4. The installer finds it and writes the firmware.
 5. When it asks, hold the button again and plug the power back in, so it can check what was written.
 
-A 1.0 base station can't be bricked this way and **Restore Firmware > 1.0 Base Stations** restores the original firmware.
+A 1.0 base station can't be bricked this way and **Advanced > Restore Stock Firmware > 1.0 Base Stations** restores the original firmware.
 
 ### Setting the channels
 Press the button on the back of the base station to change its channel. With lhbs, it goes `A` -> `b` -> `c` -> `1` -> `2` -> `3` -> `4` and back to `A`. The channel is saved, so you only need to do this once.

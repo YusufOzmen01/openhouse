@@ -78,9 +78,6 @@ build/doorman_dongle_$(1).elf: Makefile build/board_$(1).h src/stub.c src/banks.
 endef
 $(foreach v,$(BANKED),$(eval $(call variant,$(v))))
 
-.PHONY: sw3
-sw3: build/zips/sw3.zip
-
 # One zip per shipped board (and the Valve radios): build/zips/<name>.zip, what the packages carry in
 # firmwares/dongle/ (../tools/boards.py zip: board.json, the install image, the two bank images).
 build/zips/%.zip: ../boards/%.json ../tools/boards.py ../common/doorman_versions.h

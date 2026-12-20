@@ -2,65 +2,47 @@
 
 #include "../../apps/doorman-dongle-manager/dongle.hpp"
 #include "../../src/common/valve_radio.hpp"
-#include "../../apps/openhouse-updater/sw3.hpp"
-#include "../../src/common/nordic_dfu.hpp"
 
 namespace {
 using openhouse::dongle::BoardName;
 using openhouse::dongle::DongleState;
 
-TEST(DongleManagerBoardTest, Sw3HasItsOwnUpdatePackage) {
-  DongleState state;
-  std::array<uint8_t, 61> info{};
-  info[6] = 1;
-  info[57] = 25;
-  info[59] = 2;
-  state.ReadBoardInfo(info);
-  state.hubPort = 4;
-  ASSERT_TRUE(state.Sw3Radio());
-  EXPECT_TRUE(state.ReceiverRadio());
-  EXPECT_FALSE(state.NekoRadio());
-  EXPECT_FALSE(state.ValveSingleImage());
-  EXPECT_EQ(lh::doorman_boards::ZipName(*state.FirmwareBoard()), "sw3.zip");
-  EXPECT_STREQ(lh::doorman_boards::BankEntry(state.bank), "bank-a.bin");
+TEST(DongleManagerBoardTest, WiredSyncNeedsExactlyOneOfEachStrap) {
+  struct Radio { DongleState state; };
+  std::vector<Radio> group(3);
+  group[0].state.wire.id = 4;
+  group[1].state.wire.id = 1;
+  for (int id : {0, 1, 2, 3, 4, 5, 6, 7, 255}) {
+    group[2].state.wire.id = id;
+    EXPECT_EQ(DongleState::HasSw3Straps(group), id == 3);
+  }
+  group[2].state.wire.id = 3;
+  group.resize(4);
+  EXPECT_FALSE(DongleState::HasSw3Straps(group));
+  group.resize(2);
+  EXPECT_FALSE(DongleState::HasSw3Straps(group));
 }
 
-TEST(DongleManagerBoardTest, Sw3InstallRequiresTheTestedHubAndAllThreePorts) {
-  using openhouse::updater::CanInstallSw3;
-  DongleState a, b, c;
-  std::vector<const DongleState*> group{&a, &b, &c};
-  for (auto* r : {&a, &b, &c}) {
-    r->open = r->softdeviceVariant = r->tundraHub = true;
-    r->bank = 1;
-    r->board = 24;
-    r->firmware = 0x58;
-    r->hub = "hub";
+TEST(DongleManagerBoardTest, WiredSyncNeedsTundraFirmwareAndKnownStraps) {
+  DongleState state;
+  state.softdeviceVariant = true;
+  state.board = 25;
+  state.hubPort = 4;
+  ASSERT_TRUE(state.Tundra());
+  EXPECT_EQ(lh::doorman_boards::ZipName(*state.FirmwareBoard()), "tundra.zip");
+  std::array<uint8_t, 61> sync{};
+  sync[38] = 1;
+  EXPECT_EQ(state.WiredId(sync), 0);
+  std::memcpy(sync.data() + 34, "SW3\1", 4);
+  for (int id = 0; id < 8; ++id) {
+    sync[38] = uint8_t(id);
+    EXPECT_EQ(state.WiredId(sync), (id == 1 || id == 3 || id == 4) ? id : 0);
   }
-  a.serial = "A"; b.serial = "B"; c.serial = "C";
-  a.hubPort = 1; b.hubPort = 2; c.hubPort = 4;
-  EXPECT_TRUE(CanInstallSw3(group));
-  EXPECT_FALSE(CanInstallSw3({&a, &b}));
-  for (auto parent : {"1a86:8091", "1a86:809e", "1a40:0201"}) {
-    EXPECT_EQ(lh::dfu::ParseNekoVrHubPort(parent, "1-2.4", &c.tundraHub), 4);
-    EXPECT_FALSE(CanInstallSw3(group));
+  sync[38] = 1;
+  for (int board : {23, 24}) {
+    state.board = board;
+    EXPECT_EQ(state.WiredId(sync), 0);
   }
-  EXPECT_EQ(lh::dfu::ParseNekoVrHubPort("1a40:0101", "1-2.4", &c.tundraHub), 4);
-  EXPECT_TRUE(CanInstallSw3(group));
-  c.hubPort = 2;
-  EXPECT_FALSE(CanInstallSw3(group));
-  c.hubPort = 4;
-  c.hub = "other";
-  EXPECT_FALSE(CanInstallSw3(group));
-  c.hub = a.hub;
-  c.bank = 0;
-  EXPECT_FALSE(CanInstallSw3(group));
-  c.bank = 2;
-  c.board = 23;
-  EXPECT_FALSE(CanInstallSw3(group));
-  c.board = 25;
-  EXPECT_TRUE(CanInstallSw3(group));  // retry one interrupted conversion
-  a.board = b.board = 25;
-  EXPECT_FALSE(CanInstallSw3(group));
 }
 
 TEST(DongleManagerBoardTest, Recv33UsesItsOwnBankUpdatePackage) {

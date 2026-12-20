@@ -38,6 +38,9 @@ constexpr uint16_t kWired2 = 0x2300, kTracker10 = 0x2022, kWand = 0x2012, kWatch
 constexpr uint16_t kWandBootloader = 0x2011;
 constexpr uint32_t kWandHwid = 0x81010500;
 constexpr const char* kWandBootloaderSerial = "(controller in bootloader)";
+// The nRF52 bootloader of the newer devices (Tracker 3.0, Index controller, Tundra...): an update that didn't finish
+// leaves them there, with their serial but no hardware id. SteamVR's updater flashes them there by serial.
+constexpr uint16_t kNrf52Bootloader = 0x2301;
 
 bool HidPresent(uint16_t vid, uint16_t pid) {
   hid_device_info* list = hid_enumerate(vid, pid);
@@ -686,6 +689,16 @@ std::vector<WiredDevice> FindWiredDevices() {
       }
       continue;
     }
+    if (d->product_id == kNrf52Bootloader) {
+      if (d->interface_number > 0) continue;
+      WiredDevice w;
+      w.serial = Narrow(d->serial_number);
+      w.pid = d->product_id;
+      w.bootloader = true;
+      w.model = RadioModel{0, "In bootloader", RadioFamily::Newer, true};
+      if (!w.serial.empty() && std::none_of(out.begin(), out.end(), [&](const WiredDevice& o) { return o.serial == w.serial; })) out.push_back(w);
+      continue;
+    }
     if (d->product_id != kWired2 && d->product_id != kTracker10 && d->product_id != kWand) continue;
     if (d->interface_number > 0) continue;  // one interface per device
     WiredDevice w;
@@ -734,7 +747,10 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
   if (!fs::exists(tool, ec)) { *error = lh::i18n::Fmt(TR("SteamVR's firmware updater isn't there (%s)"), Utf8(tool).c_str()); return false; }
   std::vector<std::string> args{Utf8(tool)};
   if (device.model.family == RadioFamily::Newer) {
-    args.insert(args.end(), {"-s", device.serial, "--target=nrf52", Utf8(image)});
+    args.insert(args.end(), {"-s", device.serial, "--target=nrf52"});
+    // left in its bootloader: sent through it (through the missing application, it fails to start)
+    if (device.bootloader) args.push_back("--via-bootloader");
+    args.push_back(Utf8(image));
   } else if (device.model.hwid == kWandHwid) {
     // The wand: "-r" radio, "n" its NEO VRC (28de:2012; "v" is 28de:2010, not a wand). The tool
     // restarts it into its LPC bootloader (28de:2011), which relays the radio update. In one
@@ -997,6 +1013,7 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
   std::vector<NekoVrRadio> out;
   const auto add = [&](uint16_t vid, uint16_t pid, NekoVrRadio r) {
     r.port = lh::dfu::NekoVrHubPort(vid, pid, r.serial, &r.hub);
+    r.tundra = r.port && lh::dfu::TundraHub(r.hub);
     if (r.port) out.push_back(r);
   };
   // NekoVR's app names itself "<chip>-<port>YX", Valve's Index app (Restore's) "<chip>-RYB". Any other 28DE:2102 (Valve's
@@ -1028,7 +1045,7 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
     // The receiver hubs are generic (WCH CH334 1A86:8091, ...): another board's dongle isn't a radio. One that didn't answer (no
     // firmware read) is an Index or NekoVR build by its product string. (Board 0 can't say it: that's also the UF2 board's id.)
     const bool busy = d.firmware == 0 && (d.product == "Doorman Valve Index Radio" || d.product == "Doorman NekoVR Radio" ||
-                                          d.product == "Doorman NekoVR Sync Radio");
+                                          d.product == "Doorman NekoVR Sync Radio" || d.product == "Doorman Tundra Radio");
     if (!d.IndexRadio() && !d.NekoRadio() && !busy) continue;
     NekoVrRadio r;
     r.serial = d.serial;

@@ -16,6 +16,16 @@ static inline int wire_allowed(unsigned id, unsigned mode)
   return (mode == WS_OFF || mode == WS_HYBRID) && (id == 1 || id == 3 || id == 4);
 }
 
+/* Active-low P0.02, P0.04, P0.06. Both samples must agree on a known
+   SW3 radio ID. Other bits on the port can change during sampling. */
+static inline unsigned wire_strap_id(uint32_t first, uint32_t last)
+{
+  if ((first ^ last) & 0x54u) return 0;
+  uint32_t low = ~last;
+  unsigned id = ((low >> 2) & 1u) | ((low >> 3) & 2u) | ((low >> 4) & 4u);
+  return wire_allowed(id, WS_HYBRID) ? id : 0;
+}
+
 static inline void wire_expire(wire_state *s, uint32_t now, uint32_t period)
 {
   if (s->have && now - s->last > 3 * period) {

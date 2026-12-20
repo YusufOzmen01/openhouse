@@ -410,7 +410,7 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
     case CMD_CLEAR_CRASH: crash->magic = 0; NRF_POWER->GPREGRET2 = 0; break;
     case CMD_RADIO_RSSI_SCAN: if (len < 3) st = ST_BAD_ARG; break;   /* runs between cycles */
     default:
-#if BOARD_SW3
+#if BOARD_TUNDRA
         /* 0x45 is local to the SW3 USB interface. Never accept pin or
            persistence changes through an over-the-air command. */
         if (in[0] == 0x45 && (cmd_remote || len < 3 || (in[2] != 0xff && len < 14))) {
@@ -600,35 +600,37 @@ int main(void) {
             }
         }
         if (pending_action && !reply_count) { uint8_t a = pending_action; pending_action = 0; do_action(a, pending_arg); }
-        /* Repeater: relaying = solid (green); attached, nothing to relay = slow pulse (orange), or 1 s on and
-           1 s off on a plain LED; weak signal to its main = fast flash (orange); looking for a main = a short
-           blink twice a second (blue). A main keeps its blink, once a second. */
+        /* Repeater: relaying = solid yellow; standby = slow yellow fade (2 s); weak signal = fast red fade (0.5 s);
+           searching = purple fade (1 s). Main: solid blue on USB, solid cyan when powered without USB data. */
         const int sat = link_led();
-        uint32_t period = 1000, on = 900;
-        if (sat == 0) { period = 500; on = 100; }
+        uint32_t period = 1000, on = 1000;
+        if (sat == 0) { period = 1000; on = 500; }
         else if (sat == 1) { period = 2000; on = 1000; }
         else if (sat == 2) { period = 1000; on = 1000; }
-        else if (sat == 3) { period = 150; on = 75; }
-        else { period = tud_mounted() ? 1000 : 200; on = period / 10; }
+        else if (sat == 3) { period = 500; on = 250; }
+        else { period = 1000; on = 1000; }
         const int lit = ms_ticks % period < on; (void)lit;   /* (no LED on some boards) */
 #if BOARD_HAS_LED || BOARD_HAS_WS2812_SPI
         /* The light goes dark once nothing has changed for a minute, so a dongle doesn't light up a room
-           all night. It's on after power-up and while pairing is open. */
+           all night (unless keep-LED-always-on is enabled via cmd 0x4D). On after power-up and while pairing. */
         static uint32_t shown = ~0u, changed_ms;
         const uint32_t state = link_led_state() | (tud_mounted() ? 0x80000000u : 0);
         if (state != shown) { shown = state; changed_ms = ms_ticks; }
-        const int awake = link_pairing() || ms_ticks - changed_ms < 60000u;
+        const int awake = link_led_always() || link_pairing() || ms_ticks - changed_ms < 60000u;
         const uint8_t pl = pulse(ms_ticks, 2000);
+        const uint8_t pl1 = pulse(ms_ticks, 1000);
+        const uint8_t pl05 = pulse(ms_ticks, 500);
 #if HAVE_RGB
         LED_OFF();                                              /* (its plain green LED: the RGB one shows it all) */
         if (!awake) led_set(0, 0, 0);
-        else if (sat == 2) led_set(0, 255, 0);
-        else if (sat == 1) led_set(pl, (uint8_t)(pl * 2 / 5), 0);
-        else if (sat == 3) led_set(lit ? 255 : 0, lit ? 100 : 0, 0);
-        else if (sat == 0) led_set(0, 0, lit ? 255 : 0);
-        else led_set(0, lit ? 255 : 0, 0);                      /* a main: green, its blink */
+        else if (sat == 2) led_set(255, 200, 0);                /* relaying: solid yellow */
+        else if (sat == 1) led_set(pl, (uint8_t)(pl * 4 / 5), 0);   /* standby: slow yellow fade (2 s) */
+        else if (sat == 3) led_set(pl05, 0, 0);                 /* weak signal: fast red fade (0.5 s) */
+        else if (sat == 0) led_set((uint8_t)(pl1 * 180u / 255u), 0, pl1);  /* searching: purple fade (1 s) */
+        else if (tud_mounted()) led_set(0, 120, 255);           /* main (USB): solid blue */
+        else led_set(0, 255, 255);                              /* main (no USB): solid cyan */
 #else
-        led_set(!awake ? 0 : sat == 1 ? pl : lit ? 255 : 0, 0, 0);
+        led_set(!awake ? 0 : sat == 1 ? pl : sat == 0 ? pl1 : sat == 3 ? pl05 : lit ? 255 : 0, 0, 0);
 #endif
 #endif
     }

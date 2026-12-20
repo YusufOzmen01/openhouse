@@ -1,8 +1,8 @@
 {
   "id": 24,
-  "display": "Multi Receiver (Valve VR Radio)",
+  "display": "NekoVR Receiver (Valve VR Radio)",
   "product": "NekoVR Sync Radio",
-  "note": "A synced multi receiver's radio",
+  "note": "A synced NekoVR receiver's radio",
   "kind": "nekovr_radio",
   "sync": true,
   "soc": "nrf52840",

@@ -71,6 +71,7 @@ typedef struct {
 #define ROLE_F_DEFAULTED 0x02u               /* a NekoVR radio's default (repeater mode off) was applied once */
 #define ROLE_F_LAT_SHIFT 2                   /* bits 2-3: low latency on (nonzero; cmd 0x4A, air 'Q'); 0 as ever */
 #define ROLE_F_LAT_MASK  0x0Cu
+#define ROLE_F_LED_ALWAYS 0x10u              /* keep LED always on (cmd 0x4D): disables 60 s auto-dim */
 typedef struct {
   uint32_t magic, used; uint8_t id[DML_SLOTS][8]; uint32_t names_magic; char name[DML_SLOTS][64];
   uint32_t radios_magic; uint32_t radio[DML_SLOTS];
@@ -97,7 +98,7 @@ typedef struct { uint8_t id[8]; uint32_t radio; uint8_t slot, used; uint16_t key
 typedef struct {
   uint32_t magic, pad; role_store_t r; pair_entry_t e[PAIR_LIST_MAX];
   uint32_t kmagic; uint8_t master[32]; uint16_t ep_hi[PAIR_LIST_MAX]; uint32_t kx_reserved;
-#if BOARD_SW3
+#if BOARD_TUNDRA
   uint32_t ws_master, ws_backup, ws_check;
 #endif
 } pair_list_t;
@@ -179,8 +180,8 @@ static void pairs_load(void)
     if (listed) pairs_dirty = 1;                            /* (an unlisted page is saved below) */
   }
   kx_issued = plist.kx_reserved;                            /* (epochs reserved before a reset are skipped) */
-  r->flags &= ROLE_F_NO_AUTO | ROLE_F_DEFAULTED | ROLE_F_LAT_MASK;
-  role_defaults(BOARD_NEKO_RADIO || BOARD_SW3);
+  r->flags &= ROLE_F_NO_AUTO | ROLE_F_DEFAULTED | ROLE_F_LAT_MASK | ROLE_F_LED_ALWAYS;
+  role_defaults(BOARD_NEKO_RADIO);
   /* a repeater without a main (main_base 0) picks one itself */
   for (int k = 0; k < DML_SLOTS; k++) slot_ent[k] = -1;
   if (listed) {
@@ -1217,7 +1218,7 @@ static int auto_may_listen(int n)
          (ms_ticks - own_dev_ms >= AUTO_IDLE_MS || !pairs.used) &&   /* nothing paired: nothing to wait for */
          ms_ticks - auto_listen_ms >= AUTO_LISTEN_EVERY;
 }
-#if BOARD_SW3
+#if BOARD_TUNDRA
 #include "wired_sync.h"
 static uint8_t wire_id, wire_mode, wire_replan;
 static uint32_t wire_master, wire_backup, wire_seen, wire_failures, wire_disagree;
@@ -1326,7 +1327,7 @@ static void sy_heard(const uint8_t *p, int n, uint32_t ta)
   sy_peer[k].r8 = p[34];
   /* the leader's beacon: its next cycle starts 700 us after the beacon's start (its address - TX_ADDR_US - its
      own lag, p[33]) */
-#if BOARD_SW3
+#if BOARD_TUNDRA
   /* A backup never drives the wire. Return after consecutive primary JOINs. */
   if (wire_mode == WS_HYBRID && nb == wire_master && (p[30] & DML_SYNC_F_LEAD) && p[31] && p[32]) {
     if (wire_standby && (ms_ticks - wire_seen > 400u || !wire_confirm)) {
@@ -1418,7 +1419,7 @@ static void sy_window(int beacon, int listen)
 }
 static int sy_discover_due(int n)
 {
-#if BOARD_SW3
+#if BOARD_TUNDRA
   /* In backup mode the two leaders may beacon on coincident turns.
      Scan for the primary periodically even if normal JOIN windows miss it. */
   if (wire_standby && !sy_off && ms_ticks - sy_disc_ms >=
@@ -1485,7 +1486,7 @@ static void sy_decide(int n, int sat)
     if (!announced && (!sy_slot8 || sy_cnt == 0)) { sy_slot8 = sy_next_slot8; sy_n = sy_next_n; sy_r8 = sy_next_r8; }   /* starting to lead */
     sy_rank = 0;
   } else if (sy_mode == SY_FOLLOW) {                        /* its place for a beacon: after the ones below it */
-#if BOARD_SW3
+#if BOARD_TUNDRA
     if (wire_root) { sy_rank = wire_id == 3 || wire_standby ? 1 : 2; return; }
 #endif
     int r = 1;
@@ -2496,6 +2497,10 @@ static void sat_poll(void)
   }
   __enable_irq();
 }
+int link_led_always(void)
+{
+  return (pairs.r.flags & ROLE_F_LED_ALWAYS) != 0;
+}
 int link_led(void)                                          /* for main.c's LED, see link.h */
 {
   if (!role_run) return -1;
@@ -2518,7 +2523,7 @@ uint32_t link_led_state(void)
 int link_pairing(void) { return ms_ticks < pairing_until_ms; }
 
 /* ---------------- main-loop entry points ---------------- */
-#if BOARD_SW3
+#if BOARD_TUNDRA
 
 /* SW3 only, opt-in. P1.05, GPIOTE 0, PPI 4/group 1,
    TIMER3 CC[3]. Neither a pin nor a PPI channel is claimed until opt-in. */
@@ -2535,9 +2540,12 @@ static uint8_t wire_read_id(void)
   }
   uint32_t start = us_now();
   while (us_now() - start < 1000u) {}
-  uint32_t levels = ~NRF_P0->IN;
+  uint32_t first = NRF_P0->IN;
+  start = us_now();
+  while (us_now() - start < 1000u) {}
+  uint32_t last = NRF_P0->IN;
   for (int i = 0; i < 3; ++i) NRF_P0->PIN_CNF[pins[i]] = saved[i];
-  return ((levels >> 2) & 1) | ((levels >> 3) & 2) | ((levels >> 4) & 4);
+  return wire_strap_id(first, last);
 }
 
 static void wire_set(uint8_t mode, uint32_t root, uint32_t backup)
@@ -2656,7 +2664,7 @@ void link_init(void)
   uint32_t h = NRF_FICR->DEVICEID[0] * 2654435761u ^ NRF_FICR->DEVICEID[1];
   net_base = (h & 0x7F7F7F7Fu) | 0x01010101u;               /* per-dongle network address */
   fem_init();
-#if BOARD_SW3
+#if BOARD_TUNDRA
   wire_id = wire_read_id();
 #endif
   /* PPI, see the top of the file. The compare start and the one-shot turnaround stay off until an exchange
@@ -2687,8 +2695,8 @@ void link_init(void)
   NVIC_ClearPendingIRQ(RADIO_IRQn); NVIC_EnableIRQ(RADIO_IRQn);   /* a main never sets INTEN: no interrupts */
   NRF_PPI->CHENSET = 1u << PPI_ADDR | 1u << PPI_TXRDY | 1u << PPI_ENDCNT;
   pairs_load(); sat_on = pairs.r.sat_mask;
-#if BOARD_SW3
-  if (!pairs.r.role && plist.ws_check == (WS_MAGIC ^ plist.ws_master ^ plist.ws_backup ^ wire_id) &&
+#if BOARD_TUNDRA
+  if (wire_id && !pairs.r.role && plist.ws_check == (WS_MAGIC ^ plist.ws_master ^ plist.ws_backup ^ wire_id) &&
       wire_group_ok(wire_id, net_base, plist.ws_master, plist.ws_backup))
     wire_set(WS_HYBRID, plist.ws_master, plist.ws_backup);
 #endif
@@ -2880,7 +2888,7 @@ void link_poll(void)
   au_tick();
   if (!link_on) { radio_off(); sv_started = 0; return; }
   /* role changed (0x3F): restart in it */
-#if BOARD_SW3
+#if BOARD_TUNDRA
   if (wire_mode == WS_HYBRID && wire_id != 1 && !wire_standby && !sy_off &&
       ms_ticks - wire_seen >= WS_FAIL_MS) {
     wire_standby = wire_replan = 1;
@@ -2946,7 +2954,7 @@ void link_poll(void)
   /* Find other mains, or reacquire the leader when the scheduled listens have gone quiet. */
   if (sy_discover_due(n)) {
     sy_disc_ms = ms_ticks;
-#if BOARD_SW3
+#if BOARD_TUNDRA
     if (wire_standby)
       sy_listen(us_now() + SYNC_LISTEN_US * 2u, 1, 0);
     else
@@ -3057,7 +3065,7 @@ void link_poll(void)
        start that missed its beacons until it counted as lost and was found again seconds later. */
     if (sync) { sy_behind++; if (sy_mode == SY_FOLLOW) sy_anchor_new = 1; }
   }
-#if BOARD_SW3
+#if BOARD_TUNDRA
   int use_edge = 0;
   int32_t edge_error = 0;
   if (sync && sy_mode == SY_FOLLOW && wire_mode && !wire_standby) {
@@ -3071,7 +3079,7 @@ void link_poll(void)
     /* The leader's cycle starts at sy_anchor + j x P: this cycle is made longer (or, by a little, shorter) so
        the next one starts with one of them. Never longer than a POLL can say: the rest the cycle after. */
     const int32_t P = (int32_t)period_us;
-#if BOARD_SW3
+#if BOARD_TUNDRA
     const int beacon = sy_anchor_new;
 #else
     enum { beacon = 1 };
@@ -3081,7 +3089,7 @@ void link_poll(void)
     if (m >= P / 2) m -= P;
     /* small ones halved: one late beacon (USB at the leader) moved every cycle after it */
     int32_t corr = m > 150 ? P - m : m < -150 ? -m : -m / 2;
-#if BOARD_SW3
+#if BOARD_TUNDRA
     if (use_edge) {
       /* Only qualified captures get here (|m| <= 64). No change to RF
          anchors, phase acquisition, schedule labels or master failover. */
@@ -3096,7 +3104,7 @@ void link_poll(void)
     if (sat) sat_len = period_us;                           /* (the NEEDs announce the corrected start) */
     /* the leader's cycle at sy_anchor is number 1 (after its beacon's): this one's number from the next's */
     const int32_t j = ((int32_t)(t_c + period_us - sy_anchor) + P / 2) / P;
-#if BOARD_SW3
+#if BOARD_TUNDRA
     if (use_edge && corr) {
       wire.trims++;
       wire_abs_trim += (uint32_t)(corr < 0 ? -corr : corr);
@@ -3107,7 +3115,7 @@ void link_poll(void)
     if (beacon && !sy_anchor_new) sy_cnt = (uint8_t)(((j % (int32_t)SYNC_EVERY) + (int32_t)SYNC_EVERY) % (int32_t)SYNC_EVERY);
     sy_err = m; if (beacon) sy_hits++;
   }
-#if BOARD_SW3
+#if BOARD_TUNDRA
   if (sync && sy_mode == SY_LEAD) wire_cycle();
 #endif
   int sy_rx = SY_RX_NONE;
@@ -3390,6 +3398,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     d[0] = pairs.r.role; d[1] = pairs.r.sat_id; put32(d + 2, pairs.r.main_base); put32(d + 6, net_base);
     d[10] = sat_on; d[11] = role_run;
     d[12] = (pairs.r.flags & ROLE_F_NO_AUTO) ? 0 : 1;      /* repeater mode enabled (0x0035+; 0 before: read 0x31) */
+    d[13] = (pairs.r.flags & ROLE_F_LED_ALWAYS) ? 1 : 0;   /* keep LED always on (0x0059+; 0 before) */
     return 1;
   /* a command for repeater [id] (fw 0x0035+): [id][n][n bytes: [cmd][seq][args]] -> [state]; [0xFF] reads:
      [state 0 none / 1 waiting / 2 replied][seq][n][n bytes: the repeater's reply]; [0xFF][offset]: from that byte
@@ -3405,8 +3414,9 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     rc_sid = in[2]; rc_len = in[3]; memcpy(rc_buf, in + 4, rc_len); rc_seq++; rr_len = 0; rc_state = 1;
     d[0] = rc_state; d[1] = rc_seq;
     return 1;
-#if BOARD_SW3
+#if BOARD_TUNDRA
   case 0x45:  /* SW3. Read 0xff, writes require marker and expected strap ID. */
+    if (!wire_id) { *st = ST_BAD_ARG; return 1; }
     /* Read-only follower timing counters. */
     if (in[2] == 0xfe) {
       if (in[3] != 0x53 || in[4] != wire_id || wire_mode != WS_HYBRID ||
@@ -3469,13 +3479,14 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     for (int i = 0; i < SYNC_PEERS; i++) live += sy_peer[i].base && ms_ticks - sy_peer[i].ms <= SYNC_PEER_MS;
     d[20] = (uint8_t)live;
     put32(d + 21, sy_win); put32(d + 25, sy_win_ok); put32(d + 29, sy_behind); d[33] = sy_r8;
-#if BOARD_SW3
-    /* Versioned SW3 extension to the existing sync poll. Only the separate
-       SW3 build advertises it. The primary stays the same during failover. */
-    memcpy(d + 34, "SW3\1", 4);
-    d[38] = wire_id;
-    put32(d + 39, wire_master);
-    put32(d + 43, net_base);
+#if BOARD_TUNDRA
+    /* The shared Tundra image only advertises eligible strap IDs. */
+    if (wire_id) {
+      memcpy(d + 34, "SW3\1", 4);
+      d[38] = wire_id;
+      put32(d + 39, wire_master);
+      put32(d + 43, net_base);
+    }
 #endif
     return 1;
   }
@@ -3510,6 +3521,17 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
       if (in[3] != 0xFF) { tst_dcdc[in[2]] = in[3]; sl[in[2]].tst_ask_ms = 0; }
     }
     memcpy(d, tst_dcdc, DML_SLOTS);
+    return 1;
+  case 0x4D:                                                /* (0x0059+) keep LED always on: [0 auto-dim / 1 always on / 0xFF read] -> [state] */
+    if (in[2] != 0xFF) {
+      if (in[2] > 1) { *st = 2; return 1; }
+      const uint8_t f = in[2] ? (uint8_t)(pairs.r.flags | ROLE_F_LED_ALWAYS) : (uint8_t)(pairs.r.flags & ~ROLE_F_LED_ALWAYS);
+      if (f != pairs.r.flags) {
+        pairs.r.flags = f;
+        pairs_dirty = 1;
+      }
+    }
+    d[0] = (pairs.r.flags & ROLE_F_LED_ALWAYS) ? 1 : 0;
     return 1;
   case 0x4A:                                                /* low latency: [0 off / 1 on, 0xFF keeps] -> state, per slot state */
     if (in[2] != 0xFF) {

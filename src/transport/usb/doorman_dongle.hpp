@@ -279,6 +279,8 @@ class DoormanDongle {
     double lastLightT = 0, lightRejoinT = -1e9; bool streamedLight = false; int lightRejoins = 0;
     double mcuBusyT = -1e9;   // last feature read sent: its main MCU busy answering
     bool lightRejoined = false;   // made to rejoin for no light, and none since
+    bool lightOnLink = false;     // light since this link (re)started: dark after it is a cover, not a stuck radio
+    bool darkRejoined = false;    // made to rejoin after going dark that way, and no light since
     int silentRejoins = 0, garbledRejoins = 0;
     uint32_t logPolls = 0, logOk = 0, logBytes = 0, logDrops = 0; double logT = 0; bool logHave = false;   // the log line's last counters   // from feature 0x05 (devices without 'H', e.g. stock main firmware)
   };

@@ -1,30 +1,26 @@
 # Tundra SW3 wired sync
 
-This experimental build targets the SW3 with hardware IDs 1, 3 and 4 and a shared
-P1.05 line. USB radio numbers can differ from those IDs. Board number 24 alone
-doesn't identify this wiring. Don't install these images on NekoVR receivers or
-other hardware with unverified wiring.
+All Tundra SW radios use the standard **Tundra Receiver** firmware
+(board 25, `firmwares/dongle/tundra.zip`). Use the normal Doorman installer
+and updater. A receiver still running a NekoVR image (board 23 or 24)
+will not gain wired sync through a normal NekoVR update.
 
-## Install from Doorman Firmware Updater
+For a local build run
+`make -C doorman/dongle-fw build/zips/tundra.zip`.
 
-This path is for an SW3 already running the two-bank Doorman **Multi Receiver
-(Valve VR Radio)** firmware (board 24). It does not convert factory firmware.
-The tested SW3 uses a 1A40:0101 hub with radios on USB ports 1, 2 and 4.
-The hub and ports help narrow down the choice but cannot prove the wiring.
+## Detection
 
-1. Use a package that includes the updated Doorman Firmware Updater,
-   Dongle Manager, driver and `firmwares/dongle/sw3.zip`.
-2. Open the updater manually and select the receiver. With all three main
-   radios connected, choose **Install Tundra SW3 firmware...** under **Radios**.
-3. Check the receiver and radio serials. Only confirm **Install on this SW3**
-   on a Tundra SW3. This writes the inactive banks and leaves paired device
-   firmware alone. Wait for all three radios to return as **Tundra SW3**.
-   If interrupted, reconnect the receiver and repeat to finish the remaining radios.
-4. Use **Update** for future releases. The updater selects `sw3.zip` by board
-   ID 25. Normal updates on board 24 continue to use `nekovr_sync.zip`.
+Only the Tundra build samples P0.02, P0.04 and P0.06 at startup. The three
+active-low bits identify a radio within a receiver. They cannot identify
+the manufacturer on their own. The firmware restores the pin configuration
+after sampling. Unstable readings and IDs outside 1, 3 and 4 leave wired
+sync unavailable, including when a setting was saved previously.
 
-For a local build run `make -C doorman/dongle-fw sw3`. The package is
-`doorman/dongle-fw/build/zips/sw3.zip`. It also builds with the other boards.
+Dongle Manager offers the control for a single hub with exactly three
+radios reporting those three distinct IDs. USB port numbers can differ
+from the strap IDs. Only enable it on a verified SW3 with shared P1.05.
+Each radio rechecks its own ID and saved group on startup. It cannot
+check the other radios' straps over USB.
 
 ## Enable wired sync
 

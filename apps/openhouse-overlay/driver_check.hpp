@@ -27,6 +27,8 @@ struct NoticeState {
   int generation = 0;   // counts notices: one more firmware notice is a new one to show
 };
 NoticeState Notice();
+// The installer's main menu, in its own window (the installed copy, or the package's).
+bool OpenInstaller(std::string* error);
 // The banner's text ("" when there's nothing to show).
 std::string NoticeText();
 // From the overlay or the dialog. Update: the release page and the installer.

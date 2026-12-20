@@ -27,6 +27,7 @@
 #include "common/crash_log.hpp"
 #include "common/desktop_identity.hpp"
 #include "common/ui_fonts.hpp"
+#include "common/ui_sharp_text.hpp"
 #include "common/ui_scale.hpp"
 #include "driver_check.hpp"
 #include <cstdlib>
@@ -122,6 +123,7 @@ int RunDesktop() {
   GLFWimage icon{kLogoSize, kLogoSize, const_cast<unsigned char*>(kLogoRgba)};
   glfwSetWindowIcon(window, 1, &icon);
   ImGui::CreateContext();
+  lh::ui::SharpTextSetUp();
   lh::ui::AppFonts fonts;
   Ui::SetUpImGui(activeScale);
   ImGui_ImplGlfw_InitForOpenGL(window, true);
@@ -182,6 +184,7 @@ int RunDesktop() {
     glClearColor(0.067f, 0.075f, 0.098f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+    lh::ui::SharpText();
     if (SnapshotDue(++frame, w, h)) break;
     glfwSwapBuffers(window);
   }
@@ -269,6 +272,7 @@ int RunOverlay() {
     return 1;
   }
   ImGui::CreateContext();
+  lh::ui::SharpTextSetUp();
   lh::ui::AppFonts fonts;
   Ui::SetUpImGui(2);
   ImGuiIO& io = ImGui::GetIO();
@@ -399,6 +403,7 @@ int RunOverlay() {
     glClearColor(0.067f, 0.075f, 0.098f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+    lh::ui::SharpText();
     glFlush();
     fbo.bindFramebuffer(GL_FRAMEBUFFER, 0);
     vr::Texture_t texture{reinterpret_cast<void*>(uintptr_t(fbo.texture)), vr::TextureType_OpenGL, vr::ColorSpace_Auto};

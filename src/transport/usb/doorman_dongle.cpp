@@ -401,6 +401,7 @@ void DoormanDongle::Drop() {
     s.sensorType = -1;
     s.ringN = s.ringPos = 0;
     s.waiting = false;   // its wait for another dongle ends with this one
+    s.lightOnLink = false;   // a reopened dongle's links restart: their light has to come again
     s.waitConfig.clear();
     frag_[i].clear();
     packSeq_[i] = -1;
@@ -848,6 +849,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
         log_(LogLevel::Info, "Doorman Dongle " + serial_ + " slot " + std::to_string(i) + ": paired to another device" +
                                  (s.serial.empty() ? std::string() : " (was " + s.serial + ")"));
         ResetSlot(i);
+        s.darkRejoined = false;   // only here: a slot that just drops out may be its covered device relinking slowly
       }
       s.pairId = id;
       s.havePairId = true;
@@ -855,7 +857,7 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
   } else if (r[0] == kCmdSync && syncSeq_ >= 0 && r[1] == (syncSeq_ & 0xff)) {
     syncSeq_ = -1;
     if (r[2] == 0 && n >= 3 + 34) OnSyncStatus(t, d);
-    // Use the existing sync poll. Board 24 also covers other multi-receivers.
+    // Use the existing sync poll. Board 25 covers all Tundra receivers.
     uint32_t master = 0, base = 0;
     int id = 0;
     if (r[2] == 0 && n >= 3 + 47 && board_ == 25 && std::memcmp(d + 34, "SW3\1", 4) == 0) {
@@ -1317,7 +1319,7 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
       return;
     }
     case 'q': {
-      s.lastLightT = t; s.streamedLight = true; s.lightRejoined = false;
+      s.lastLightT = t; s.streamedLight = true; s.lightRejoined = false; s.lightOnLink = true; s.darkRejoined = false;
       if (!s.attached || n < 9 || (n - 1) % 8 || n > 57) return;
       uint8_t rep[0x39];
       std::memset(rep, 0xff, sizeof rep);
@@ -1328,7 +1330,7 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
       return;
     }
     case 's': {   // LH2 stream: wired 0x28 is [0x28][len][stream]
-      s.lastLightT = t; s.streamedLight = true; s.lightRejoined = false;
+      s.lastLightT = t; s.streamedLight = true; s.lightRejoined = false; s.lightOnLink = true; s.darkRejoined = false;
       if (!s.attached || n < 2) return;
       uint8_t rep[64] = {0x28, uint8_t(std::min(n - 1, 62))};
       std::memcpy(rep + 2, f + 1, rep[1]);
@@ -1594,6 +1596,7 @@ void DoormanDongle::WatchSilent(int i, double now) {
     const uint8_t a = uint8_t(i);
     Send(kCmdRejoin, &a, 1);
     ++s.silentRejoins;
+    s.lightOnLink = false;   // a new link: its light has to come again
   } else if (s.silentStage == 2 && quiet > 20) {
     s.silentStage = 3;
     log_(LogLevel::Warn, who + ": still connected with no data after the rejoin; " + SlotCounters(s.raw, &s.silentRaw));
@@ -1605,7 +1608,12 @@ void DoormanDongle::WatchSilent(int i, double now) {
 // still flows. After 15 s without light while other devices see it, it's made to rejoin, at most once
 // a minute. A rejoin hasn't always been enough (live: controllers dark through two reconnects, back
 // only when the dongle restarted): still dark 30 s after one, the dongle is restarted, once per device
-// per run, since every device on it drops for a moment and one that is only put away looks the same.
+// per run, since every device on it drops for a moment.
+// That stuck state shows from the start of a link: no light since it (re)joined. With the covered hold
+// on, a device whose light came on this link and then stopped is covered or put away, and
+// neither a rejoin nor a restart brings light under a towel; they cut the hold and drop the dongle's
+// other devices, held ones too. It is made to rejoin only once the hold time and 30 s are over (in case
+// its radio did stall), and never restarts the dongle. With the hold off, it rejoins as above.
 // Light mode commands and haptics don't hold this off (sent every few seconds to a dark device in a
 // room with both kinds of stations, they kept it off for good); a feature read does.
 void DoormanDongle::WatchLight(int i, double now) {
@@ -1618,11 +1626,15 @@ void DoormanDongle::WatchLight(int i, double now) {
   for (int k = 0; k < kSlots; ++k)
     if (k != i && slots_[k].active && now - slots_[k].lastLightT < 2) othersLit = true;
   if (!othersLit) return;
+  const double hold = sink_->CoveredHoldSeconds();   // any device's hold, not this one's: a restart drops them all
+  const double wait = hold + 30;                      // the hold, and a margin
+  const bool covered = hold > 0 && (s.lightOnLink || s.darkRejoined);
+  if (covered && (now - s.lastLightT < wait || now - s.lightRejoinT < wait)) return;
   const std::string who = "Doorman Dongle " + serial_ + " slot " + std::to_string(i) +
                           (s.serial.empty() ? std::string() : " (" + s.serial + ")");
   static std::mutex restartedMutex;
   static std::set<std::string> restartedFor;   // devices the dongle was restarted for, this run
-  if (s.lightRejoined && now - s.lightRejoinT >= 30 && !s.serial.empty()) {
+  if (!covered && s.lightRejoined && now - s.lightRejoinT >= 30 && !s.serial.empty()) {
     std::lock_guard lock(restartedMutex);
     if (restartedFor.insert(s.serial).second) {
       log_(LogLevel::Warn, who + ": still no light 30 s after the rejoin; " + SlotCounters(s.raw, nullptr) +
@@ -1635,9 +1647,12 @@ void DoormanDongle::WatchLight(int i, double now) {
   }
   if (now - s.lightRejoinT < 60) return;
   s.lightRejoinT = now;
-  s.lightRejoined = true;
+  s.lightRejoined = !covered;
+  s.darkRejoined = covered;
   ++s.lightRejoins;
-  log_(LogLevel::Warn, who + ": IMU but no light for 15 s; " + SlotCounters(s.raw, nullptr) + "; making it rejoin");
+  log_(LogLevel::Warn, who + (covered ? ": no light for " + std::to_string(int(now - s.lastLightT)) + " s since it had some"
+                                      : std::string(": IMU but no light for 15 s")) +
+                           "; " + SlotCounters(s.raw, nullptr) + "; making it rejoin");
   const uint8_t ask[2] = {0xF0, 'X'};
   Downlink(i, ask, sizeof ask);
   const uint8_t a = uint8_t(i);
@@ -1665,6 +1680,7 @@ void DoormanDongle::CheckImuStream(int i, double now, const uint8_t* f) {
   s.garbledImu = 0;
   s.garbledRejoinT = now;
   ++s.garbledRejoins;
+  s.lightOnLink = false;
   log_(LogLevel::Warn, "Doorman Dongle " + serial_ + " slot " + std::to_string(i) +
                            (s.serial.empty() ? std::string() : " (" + s.serial + ")") +
                            ": IMU stream garbled (the air codec out of step); making it rejoin");
@@ -1721,6 +1737,7 @@ void DoormanDongle::ResetSlot(int slot) {
   s.haveImuTicks = false;
   s.garbledImu = 0;
   s.streamed = false;
+  s.lightOnLink = false;
   s.silentStage = 0;
   if (s.attached) Detach(slot);
   s.serial.clear();
