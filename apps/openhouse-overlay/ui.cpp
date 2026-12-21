@@ -1912,6 +1912,15 @@ std::string String(const json& object, const std::string& key) {
   const auto it = object.find(key);
   return it != object.end() && it->is_string() ? it->get<std::string>() : std::string();
 }
+// Older drivers persist detectRoles guesses over manual choices and have no detection telemetry.
+std::string DetectionStatus(const json& st) {
+  const auto& detection = Object(st, "roleDetection");
+  const auto elapsed = detection.find("elapsed");
+  if (elapsed == detection.end() || !elapsed->is_number() || *elapsed < 0) return {};
+  const auto status = String(detection, "status");
+  if (status == "idle" || status == "sampling" || status == "complete" || status == "uncertain") return status;
+  return {};
+}
 const char* RoleText(const std::string& wire) {
   for (const auto& r : RoleChoices())
     if (wire == r.wire) return r.text;
@@ -1984,15 +1993,15 @@ void Ui::UpdateMotion(const State& s) {
   }
 }
 
-void Ui::RoleCombo(const Device& d, float width, const std::string& mine, bool manual, bool conflict) {
+void Ui::RoleCombo(const Device& d, float width, const std::string& mine, bool manual, bool conflict, bool supportsDetection) {
   ImGui::SetNextItemWidth(width);
   ImGui::PushID(d.serial.c_str());
   const auto choose = [&](const std::string& role) {
     Send(json{{"cmd", "setBodyRole"}, {"serial", d.serial}, {"role", role}}.dump(), lh::i18n::Fmt(TR("Role of %s"), DeviceName(d).c_str()));
   };
   if (ImGui::BeginCombo("##role", RoleText(mine))) {
-    if (ImGui::Selectable(TR("Automatic"), !manual)) choose("");
-    if (ImGui::Selectable(TR("No role"), manual && mine.empty() && !conflict)) choose("none");
+    if (supportsDetection && ImGui::Selectable(TR("Automatic"), !manual)) choose("");
+    if (ImGui::Selectable(TR("No role"), manual && mine.empty() && !conflict)) choose(supportsDetection ? "none" : "");
     for (const auto& r : RoleChoices())
       if (ImGui::Selectable(r.text, manual && mine == r.wire)) choose(r.wire);
     ImGui::EndCombo();
@@ -2001,7 +2010,7 @@ void Ui::RoleCombo(const Device& d, float width, const std::string& mine, bool m
 }
 
 // One tracker: a glow that follows how much it moves, its name, what it's doing and its role.
-bool Ui::TrackerRow(const json& st, const Device& d, float width) {
+bool Ui::TrackerRow(const json& st, const Device& d, float width, bool supportsDetection) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), h = ImGui::GetFrameHeight() + lh + fs * 0.7f;
   const float level = float(motion_[d.serial].level);
@@ -2016,7 +2025,8 @@ bool Ui::TrackerRow(const json& st, const Device& d, float width) {
   const ImVec2 lc(a.x + fs * 1.0f, a.y + h / 2);
   dl->AddCircleFilled(lc, fs * (0.5f + 0.35f * level), Col(kBlue, 0.12f + 0.3f * level), 24);
   dl->AddCircleFilled(lc, fs * 0.3f, Col(Mix(ImVec4(0.30f, 0.33f, 0.40f, 1), kBlue, level)), 20);
-  const std::string source = String(Object(st, "trackerRoleSources"), d.serial);
+  const std::string source = supportsDetection ? String(Object(st, "trackerRoleSources"), d.serial)
+                                               : FromVrchat(st) ? "VRChat" : "Manual";
   const char* label = source == "Manual" ? TR("Manual") : source == "Detected" ? TR("Detected")
                       : source.empty() ? TR("Automatic") : source.c_str();
   const float comboW = std::min(fs * 10.5f, width * 0.42f);
@@ -2049,7 +2059,9 @@ bool Ui::TrackerRow(const json& st, const Device& d, float width) {
   const float x = b.x - comboW - fs * 0.5f;
   dl->AddText(ImVec2(x, a.y + fs * 0.25f), Col(kBlue), label);
   ImGui::SetCursorScreenPos(ImVec2(x, a.y + lh + fs * 0.35f));
-  RoleCombo(d, comboW, String(Object(st, "trackerRoles"), d.serial), source == "Manual", !conflict.empty());
+  ImGui::BeginDisabled(!supportsDetection && source == "VRChat");
+  RoleCombo(d, comboW, String(Object(st, "trackerRoles"), d.serial), source == "Manual", !conflict.empty(), supportsDetection);
+  ImGui::EndDisabled();
   const bool comboHovered = ImGui::IsItemHovered();
   ImGui::SetCursorScreenPos(ImVec2(a.x, b.y + fs * 0.35f));
   if (!conflict.empty()) {
@@ -2243,7 +2255,7 @@ void Ui::Estimation() {
   ImGui::BeginGroup();
   BeginPanel("trackers", ImVec2(left, 0));
   PanelTitle(TR("TRACKERS"));
-  DetectionControls(st);
+  const bool supportsDetection = DetectionControls(st);
   if (trackers.empty())
     ImGui::TextDisabled("%s", TR("Turn your trackers on to see them here"));
   else {
@@ -2253,7 +2265,7 @@ void Ui::Estimation() {
     ImGui::Spacing();
   }
   for (const Device* d : trackers)
-    if (TrackerRow(st, *d, ImGui::GetContentRegionAvail().x)) hovered = d->serial;
+    if (TrackerRow(st, *d, ImGui::GetContentRegionAvail().x, supportsDetection)) hovered = d->serial;
   ImGui::EndChild();
   ImGui::EndGroup();
   hoveredTracker_ = hovered;
@@ -2378,15 +2390,16 @@ void Ui::EstimationIntro() {
   ImGui::PopStyleVar();
 }
 
-void Ui::DetectionControls(const json& st) {
-  const auto& detection = Object(st, "roleDetection");
-  const auto status = String(detection, "status");
+bool Ui::DetectionControls(const json& st) {
+  const auto status = DetectionStatus(st);
+  if (status.empty()) return false;
   if (status == "sampling") {
-    ImGui::ProgressBar(float(detection.value("elapsed", 0.0) / 5), ImVec2(-1, 0), TR("Stand up straight and still"));
-    return;
+    ImGui::ProgressBar(float(st["roleDetection"]["elapsed"].get<double>() / 5), ImVec2(-1, 0), TR("Stand up straight and still"));
+  } else {
+    if (status == "uncertain") ImGui::TextWrapped("%s", TR("Some roles are uncertain. Try again or pick them below."));
+    if (ImGui::Button(TR("Detect again"))) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Stand up straight and still"));
   }
-  if (status == "uncertain") ImGui::TextWrapped("%s", TR("Some roles are uncertain. Try again or pick them below."));
-  if (ImGui::Button(TR("Detect again"))) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Stand up straight and still"));
+  return true;
 }
 
 void Ui::EstimationSetup(const json& st) {
@@ -2439,11 +2452,11 @@ void Ui::EstimationSetup(const json& st) {
     const bool gameHeight = st.value("bodyHeightSource", std::string()) == "VRChat";
     if (page == kRoles) {
       heading(TR("Pick your tracker roles"), TR("Stand still facing forward with your headset on. You can change any role."));
-      DetectionControls(st);
+      const bool supportsDetection = DetectionControls(st);
       ImGui::Spacing();
       const auto trackers = Trackers(s);
       if (trackers.empty()) ImGui::TextColored(kWarn, "%s", TR("No trackers connected. Turn them on and they show up here."));
-      for (const Device* d : trackers) TrackerRow(st, *d, ImGui::GetContentRegionAvail().x);
+      for (const Device* d : trackers) TrackerRow(st, *d, ImGui::GetContentRegionAvail().x, supportsDetection);
     } else if (page == kHeight) {
       bool vr = FromVrchat(st);
       if (ImGui::Checkbox(TR("Roles from VRChat"), &vr))
@@ -2510,7 +2523,7 @@ void Ui::EstimationSetup(const json& st) {
     if (ImGui::Button(setupStep_ + 1 < kSteps ? TR("Next") : TR("Done"), ImVec2(w, h))) {
       if (page == kHeight && !gameHeight)
         Send(json{{"cmd", "set"}, {"key", "bodyHeightCm"}, {"value", std::lround(setupHeight_)}}.dump(), TR("Your height"));
-      if (page == kHeight) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Stand up straight and still"));
+      if (page == kHeight && !DetectionStatus(st).empty()) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Stand up straight and still"));
       if (++setupStep_ >= kSteps) ImGui::CloseCurrentPopup();
       setupWaitFrom_ = UnixNow();
     }

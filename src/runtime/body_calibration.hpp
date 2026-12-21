@@ -6,6 +6,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "covered_legs.hpp"
@@ -56,19 +57,25 @@ inline Eigen::Vector3d CalibratedFoot(const CalibratedLeg& leg, const Eigen::Iso
   return out;
 }
 
-// The session origin is arbitrary. Estimate the floor from standing eye height, even with no feet.
+// Keep completed samples in the same upright frame even if the head moves before another tracker recovers.
 using TrackerPositions = std::vector<std::pair<std::string, Eigen::Vector3d>>;
-inline BodyRoles GuessRoles(const std::optional<Eigen::Isometry3d>& head, const TrackerPositions& trackers,
-                            double height = 1.75, const BodyRoles& known = {}) {
-  BodyRoles out;
-  if (!head || !head->matrix().allFinite() || trackers.empty() || !(height >= 1.2 && height <= 2.2)) return out;
-  const Eigen::Vector3d eyes = head->translation();
-  const double tall = height * 0.936;
-  const double floor = eyes.y() - tall;
+inline std::optional<Eigen::Isometry3d> StandingFrame(const std::optional<Eigen::Isometry3d>& head) {
+  if (!head || !head->matrix().allFinite()) return std::nullopt;
   Eigen::Vector3d right = head->linear().col(0);
   right.y() = 0;
-  if (right.norm() < 0.75) return out;
-  right.normalize();
+  if (right.norm() < 0.75) return std::nullopt;
+  Eigen::Isometry3d frame = Eigen::Isometry3d::Identity();
+  frame.linear().col(0) = right.normalized();
+  frame.linear().col(2) = frame.linear().col(0).cross(Eigen::Vector3d::UnitY());
+  frame.translation() = head->translation();
+  return frame.inverse();
+}
+
+// The session origin is arbitrary. Estimate the floor from standing eye height, even with no feet.
+inline BodyRoles GuessStandingRoles(const TrackerPositions& trackers, double height, const BodyRoles& known) {
+  BodyRoles out;
+  if (trackers.empty() || !(height >= 1.2 && height <= 2.2)) return out;
+  const double tall = height * 0.936;
   // where each role sits: height as a share of eye height, sideways (m, + right), and how far sideways may stray
   struct Spot { BodyRole role; double height, side, sideSlack; };
   const Spot spots[] = {{BodyRole::LeftFoot, 0.06, -0.12, 0.25},  {BodyRole::RightFoot, 0.06, 0.12, 0.25},
@@ -82,8 +89,8 @@ inline BodyRoles GuessRoles(const std::optional<Eigen::Isometry3d>& head, const 
   for (size_t t = 0; t < trackers.size(); ++t) {
     const auto& [serial, p] = trackers[t];
     if (known.count(serial) || !p.allFinite()) continue;
-    const double h = (p.y() - floor) / tall, side = (p - eyes).dot(right);
-    if (std::abs((p - eyes).dot(right.cross(Eigen::Vector3d::UnitY()))) > 0.45) continue;
+    const double h = (p.y() + tall) / tall, side = p.x();
+    if (std::abs(p.z()) > 0.45) continue;
     for (const auto& spot : spots) {
       const double dh = std::abs(h - spot.height), ds = std::abs(side - spot.side);
       if (dh > 0.09 || ds > spot.sideSlack || taken.count(spot.role)) continue;
@@ -93,8 +100,8 @@ inline BodyRoles GuessRoles(const std::optional<Eigen::Isometry3d>& head, const 
         // Prefer a mirrored partner at the same height, including an already identified one.
         for (const auto& [other, q] : trackers) {
           if (known.count(other) && known.at(other) == BodyRole::None) continue;
-          if ((q - eyes).dot(right) * side >= 0 || std::abs(q.y() - p.y()) > 0.10) continue;
-          if (std::abs((q - eyes).dot(right) + side) < 0.10) { cost -= 0.25; break; }
+          if (q.x() * side >= 0 || std::abs(q.y() - p.y()) > 0.10) continue;
+          if (std::abs(q.x() + side) < 0.10) { cost -= 0.25; break; }
         }
       }
       if (cost <= 1.35) fits.push_back({cost, t, spot.role});
@@ -110,7 +117,15 @@ inline BodyRoles GuessRoles(const std::optional<Eigen::Isometry3d>& head, const 
   return out;
 }
 
-// Sample at 20 Hz. A dropout resets just that tracker. A moving or missing head resets the reference.
+inline BodyRoles GuessRoles(const std::optional<Eigen::Isometry3d>& head, TrackerPositions trackers,
+                            double height = 1.75, const BodyRoles& known = {}) {
+  const auto frame = StandingFrame(head);
+  if (!frame) return {};
+  for (auto& [serial, p] : trackers) p = *frame * p;
+  return GuessStandingRoles(trackers, height, known);
+}
+
+// Sample at 20 Hz. Dropouts reset only unfinished samples.
 struct RoleDetection {
   double start = 0, last = -1e9;
   std::optional<Eigen::Isometry3d> head;
@@ -120,6 +135,16 @@ struct RoleDetection {
     int count;
   };
   std::map<std::string, Sample> samples;
+  std::map<std::string, Eigen::Vector3d> stable;
+  bool finished = false;
+  std::string calibration;
+
+  // A confirmed pose can be brief. Other trackers may keep sampling once the legs are ready.
+  std::string RolesApplied(bool complete, const std::map<BodyRole, std::string>& owners) {
+    finished |= complete;
+    const bool ready = owners.count(BodyRole::Waist) && owners.count(BodyRole::LeftFoot) && owners.count(BodyRole::RightFoot);
+    return finished || ready ? std::exchange(calibration, {}) : std::string();
+  }
 
   bool Update(double now, const std::vector<DeviceUpdate>& devices, std::optional<Eigen::Isometry3d> headset,
               const BodyRoles& known, double height, BodyRoles& result) {
@@ -141,26 +166,33 @@ struct RoleDetection {
     }
     const double previous = last;
     last = now;
-    if (!headset) return timeout;
-    TrackerPositions stable;
-    bool candidate = false;
+    const auto frame = StandingFrame(headset);
+    bool recovering = false;
     for (const auto& d : devices) {
-      if (d.role != DeviceRole::Tracker) continue;
+      if (d.role != DeviceRole::Tracker || stable.count(d.serial)) continue;
       const Eigen::Vector3d p = Eigen::Map<const Eigen::Vector3d>(d.pose.worldFromImu.position.data());
-      if (!lit(d) || !p.allFinite()) {
+      if (!frame || !lit(d) || !p.allFinite()) {
         samples.erase(d.serial);
         continue;
       }
       auto& sample = samples.try_emplace(d.serial, Sample{now, previous, p, p, 0}).first->second;
-      if (sample.last != previous || (p - sample.first).norm() > 0.05) sample = {now, previous, p, p, 0};
+      if (sample.last != previous) sample = {now, previous, p, p, 0};
+      if ((p - sample.first).norm() > 0.05) {
+        samples.erase(d.serial);
+        continue;
+      }
       sample.last = now;
       sample.mean += (p - sample.mean) / ++sample.count;
-      if (now - sample.since < 0.95) continue;
-      stable.emplace_back(d.serial, sample.mean);
-      if (!known.count(d.serial)) candidate = true;
+      if (now - sample.since < 0.95) {
+        if (!known.count(d.serial)) recovering = true;
+        continue;
+      }
+      stable.emplace(d.serial, *frame * sample.mean);
     }
-    if (!candidate) return timeout;
-    for (const auto& [serial, role] : GuessRoles(headset, stable, height, known)) result[serial] = role;
+    const bool candidate = std::any_of(stable.begin(), stable.end(), [&](const auto& t) { return !known.count(t.first); });
+    if (!timeout && (recovering || !candidate)) return false;
+    for (const auto& [serial, role] : GuessStandingRoles({stable.begin(), stable.end()}, height, known)) result[serial] = role;
+    finished = true;
     return true;
   }
 };

@@ -469,10 +469,28 @@ class SessionImpl final : public Session, public InputSinkBase {
   void SetBodyRoles(const std::map<std::string, BodyRole>& roles) override {
     std::lock_guard lock(mutex_);
     if (bodyRoles_ == roles) return;
-    // Both legs and the pelvis were measured together. A new owner needs a fresh standing pose.
-    for (const auto& [serial, role] : bodyRoles_) {
+    // A disconnected tracker vanishes from roles. Remember its mount until we see a replacement.
+    bool changed = false;
+    for (const auto& [role, serial] : legOwners_) {
+      const auto it = roles.find(serial);
+      if (it == roles.end()) standingStillSince_ = -1;
+      else if (it->second != role) changed = true;
+    }
+    for (const auto& [serial, role] : roles) {
       if (role != BodyRole::Waist && role != BodyRole::LeftFoot && role != BodyRole::RightFoot) continue;
-      if (const auto it = roles.find(serial); it != roles.end() && it->second == role) continue;
+      auto& owner = legOwners_[role];
+      if (owner.empty()) {
+        // A calibration can be loaded before its trackers first connect.
+        if (role == BodyRole::Waist) changed |= !legs_.empty() && serial != legsWaist_;
+        else changed |= legs_.size() == 2 && !legs_.count(serial);
+      } else if (owner != serial) {
+        changed = true;
+        if (role == BodyRole::Waist)
+          for (auto& [id, d] : devices_) d.poseMemory.Clear();
+      }
+      owner = serial;
+    }
+    if (changed) {
       standingStillSince_ = -1;
       legsAutoAt_ = -1e9;
       if (!legs_.empty()) {
@@ -480,7 +498,6 @@ class SessionImpl final : public Session, public InputSinkBase {
         pelvisInWaist_.setZero();
         ++legsVersion_;
       }
-      break;
     }
     bodyRoles_ = roles;
   }
@@ -549,7 +566,7 @@ class SessionImpl final : public Session, public InputSinkBase {
       if (o.info.role == DeviceRole::Hmd) head = out.worldFromImu * o.imuFromHead;
       else if (o.info.role == DeviceRole::Tracker) trackers.emplace_back(o.info.serial, out.worldFromImu.translation());
     }
-    return GuessRoles(head, trackers, bodyScale_ * 1.75, bodyRoles_);
+    return GuessRoles(head, std::move(trackers), bodyScale_ * 1.75, bodyRoles_);
   }
   void SetMixedLight(const MixedLightOptions& options) override;
   MixedLightOptions MixedLight() const override {
@@ -612,6 +629,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   }
   bool moveCoveredBody_ = false, moveCoveredArms_ = false;  // SetHoldCovered
   std::map<std::string, BodyRole> bodyRoles_;  // SetBodyRoles
+  std::map<BodyRole, std::string> legOwners_;
   double bodyScale_ = 1;  // SetBodyHeight, against 1.75 m
   std::optional<Eigen::Isometry3d> hostHead_;  // SetHostHead: a headset that isn't ours
   // CalibrateBody: the legs measured standing (foot serial -> leg) against legsWaist_'s tracker

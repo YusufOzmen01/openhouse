@@ -1669,7 +1669,6 @@ class Provider : public IServerTrackedDeviceProvider {
     vrchatLog_ = {};
     vrchatCalibratedAt_ = vrchatHeight_ = 0;
     lastVrchatLog_ = -1e300;
-    calibrationAfterDetection_.clear();
     detectionStatus_ = "idle";
     hostHead_.reset();
     alignment_ = {};
@@ -2009,15 +2008,7 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       AssignWandHands(updates);
       UpdateHostHead(updates, now);
-      if (detection_ && detection_->Update(now, updates, hostHead_, knownRoles_, heightLogged_, detected_)) {
-        detection_.reset();
-        detectionStatus_ = "complete";
-        ApplyTuning(false);
-        if (!calibrationAfterDetection_.empty()) {
-          session_->CalibrateBody(calibrationAfterDetection_);
-          calibrationAfterDetection_.clear();
-        }
-      }
+      if (detection_ && detection_->Update(now, updates, hostHead_, knownRoles_, heightLogged_, detected_)) ApplyTuning(false);
       HandleCommands();
       if (now - lastSettings_ >= 0.25) {
         lastSettings_ = now;
@@ -2742,7 +2733,7 @@ class Provider : public IServerTrackedDeviceProvider {
         return false;
       }
       ApplyTuning(false);
-      if (role.empty() && !knownRoles_.count(serial)) detection_.emplace().start = session_->HostNow();
+      if (role.empty() && !knownRoles_.count(serial) && !detection_) detection_.emplace().start = session_->HostNow();
       return true;
     }
     if (cmd == "pair") {
@@ -3276,23 +3267,15 @@ class Provider : public IServerTrackedDeviceProvider {
   double heightLogged_ = 0;
   lh::runtime::BodyRoles knownRoles_, detected_, standable_;
   std::optional<lh::runtime::RoleDetection> detection_;
-  std::string calibrationAfterDetection_, detectionStatus_ = "idle";
+  std::string detectionStatus_ = "idle";
   std::optional<Eigen::Isometry3d> hostHead_;
 
   void StartDetection(const std::string& calibration) {
     // Only a fresh setup or explicit retry replaces session guesses. A partial calibration fills gaps.
     if (calibration.empty()) detected_.clear();
     detection_.emplace().start = session_->HostNow();
-    calibrationAfterDetection_ = calibration;
+    detection_->calibration = calibration;
     ApplyTuning(false);
-    if (detectionStatus_ == "complete") detection_.reset();
-    // A confirmed pose can be brief. Measure immediately when the waist and feet are known.
-    const bool ready = bodyRoleOwners_.count(lh::BodyRole::Waist) && bodyRoleOwners_.count(lh::BodyRole::LeftFoot) &&
-                       bodyRoleOwners_.count(lh::BodyRole::RightFoot);
-    if (!calibration.empty() && (ready || !detection_)) {
-      session_->CalibrateBody(calibration);
-      calibrationAfterDetection_.clear();
-    }
   }
 
   void ApplyBodyRoles() {
@@ -3334,11 +3317,6 @@ class Provider : public IServerTrackedDeviceProvider {
     const auto resolved = ResolveBodyRoles(present, bodyRoleOwners_, manual, FromVrchat() ? vrchat : empty,
                                            steam, lh::openvr::RadioRoles(standable_, hostSerials), detected_);
     knownRoles_.clear();
-    if (!present.empty() && resolved.sources.size() == present.size()) {
-      detectionStatus_ = "complete";
-    } else if (detectionStatus_ != "idle") {
-      detectionStatus_ = "uncertain";
-    }
     auto& effective = applied_["trackerRoles"] = nlohmann::json::object();
     auto& sources = applied_["trackerRoleSources"] = nlohmann::json::object();
     auto& unused = applied_["bodyRoles"] = nlohmann::json::object();
@@ -3362,6 +3340,14 @@ class Provider : public IServerTrackedDeviceProvider {
     }
     hands.insert(resolved.roles.begin(), resolved.roles.end());
     session_->SetBodyRoles(hands);
+    const bool complete = !present.empty() && knownRoles_.size() == present.size();
+    if (complete) detectionStatus_ = "complete";
+    else if (detection_ || detectionStatus_ != "idle") detectionStatus_ = "uncertain";
+    if (detection_) {
+      const auto reason = detection_->RolesApplied(complete, bodyRoleOwners_);
+      if (!reason.empty()) session_->CalibrateBody(reason);
+      if (detection_->finished) detection_.reset();
+    }
   }
   // Move covered body and arms with a headset that isn't ours (a streamed headset,
   // aligned by a calibration tool): its pose for the session's chest and arm pivots. SteamVR gives drivers its raw

@@ -61,9 +61,9 @@ class Ui {
   void UpdateMotion(const viewer::State& s);
   bool EstimationOn(const nlohmann::json& st) const;
   void SetEstimation(bool on);
-  void DetectionControls(const nlohmann::json& st);
-  void RoleCombo(const viewer::Device& d, float width, const std::string& mine, bool manual, bool conflict);
-  bool TrackerRow(const nlohmann::json& st, const viewer::Device& d, float width);
+  bool DetectionControls(const nlohmann::json& st);
+  void RoleCombo(const viewer::Device& d, float width, const std::string& mine, bool manual, bool conflict, bool supportsDetection);
+  bool TrackerRow(const nlohmann::json& st, const viewer::Device& d, float width, bool supportsDetection);
   void BodyFigure(const viewer::State& s, const nlohmann::json& st, ImVec2 size);
   void Readiness(const viewer::State& s, const nlohmann::json& st);
   struct Motion { std::array<double, 4> q{1, 0, 0, 0}; double t = -1, level = 0; };

@@ -2810,6 +2810,43 @@ TEST(CoveredHold, HostHeadCarriesTheChest) {
   EXPECT_EQ(without.find("moving with the body"), std::string::npos) << without;
 }
 
+TEST(CoveredHold, WaistChangeAcrossGapClearsLearnedKneePosesWithoutLegCalibration) {
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  const std::string knee = "LHR-69965007", waist = "LHR-002169E6";
+  options.replayOnly = {knee, waist};
+  options.replayRealtime = false;
+  options.replayHideLight = {{knee, 8, 20}};
+  options.replayTo = 14;
+  auto session = Session::Create(options);
+  session->SetHoldCovered(true, false, 60, true, false);
+  const BodyRoles roles{{knee, BodyRole::LeftKnee}, {waist, BodyRole::Waist}};
+  session->SetBodyRoles(roles);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  bool changed = false, fallback = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!session->Finished() && std::chrono::steady_clock::now() < deadline) {
+    for (const auto& e : session->PollEvents()) {
+      if (e.serial != knee) continue;
+      if (!changed && e.text.find("placed from a pose seen lit") != std::string::npos) {
+        // Switch back while covered so the old pose would match if it survived.
+        session->SetBodyRoles({{knee, BodyRole::LeftKnee}});
+        session->SetBodyRoles({{knee, BodyRole::LeftKnee}, {"other", BodyRole::Waist}});
+        session->SetBodyRoles(roles);
+        changed = true;
+      } else if (changed && e.text.find("moving with the body around " + waist) != std::string::npos) {
+        fallback = true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  session->Stop();
+  EXPECT_TRUE(changed);
+  EXPECT_TRUE(fallback);
+}
+
 // A room learned before device model scales were applied (no "modelScale") keeps its
 // bases, unlocked and less certain, once: the solver refines them in the same room.
 TEST(RoomMap, RoomLearnedWithoutModelScalesIsRefinedOnce) {
@@ -2892,6 +2929,11 @@ TEST(BodyCalibration, OnlyChangesToWaistOrFeetInvalidateMeasuredLegs) {
     EXPECT_EQ(session->BodyCalibration(), before);
     EXPECT_EQ(session->BodyCalibrationVersion(), version);
     changed.erase(serial);
+    session->SetBodyRoles(changed);
+    session->SetBodyRoles(roles);
+    EXPECT_EQ(session->BodyCalibration(), before);
+    EXPECT_EQ(session->BodyCalibrationVersion(), version);
+    session->SetBodyRoles(changed);
     changed["new"] = role;
     session->SetBodyRoles(changed);
     EXPECT_TRUE(session->BodyCalibration().empty());
@@ -2899,6 +2941,20 @@ TEST(BodyCalibration, OnlyChangesToWaistOrFeetInvalidateMeasuredLegs) {
     session->SetBodyRoles(roles);
     EXPECT_EQ(session->BodyCalibrationVersion(), version + 1);
   }
+  auto session = Session::Create();
+  session->SetBodyRoles(roles);
+  session->LoadBodyCalibration(saved);
+  session->SetBodyRoles({});
+  ASSERT_FALSE(session->BodyCalibration().empty());
+  session->SetBodyRoles({{"W", R::Waist}, {"R", R::LeftFoot}, {"L", R::RightFoot}});
+  EXPECT_TRUE(session->BodyCalibration().empty());
+  EXPECT_EQ(session->BodyCalibrationVersion(), 1);
+  session = Session::Create();
+  session->LoadBodyCalibration(saved);
+  session->SetBodyRoles({{"W", R::Waist}});
+  EXPECT_FALSE(session->BodyCalibration().empty());
+  session->SetBodyRoles({{"W", R::Waist}, {"new", R::LeftFoot}});
+  EXPECT_TRUE(session->BodyCalibration().empty());
 }
 
 // Roles from where trackers sit, standing, facing -z (the headset's +x is the right).
@@ -3009,4 +3065,48 @@ TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
   EXPECT_FALSE(window.Update(4.9, devices, head, {}, 1.75, empty));
   EXPECT_TRUE(window.Update(5, devices, std::nullopt, {}, 1.75, empty));
   EXPECT_TRUE(empty.empty());
+}
+
+TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  std::vector<DeviceUpdate> devices(2);
+  devices[0].serial = "first";
+  devices[1].serial = "late";
+  for (auto& d : devices) {
+    d.connected = true;
+    d.pose.state = TrackingState::Tracking;
+    d.pose.result = TrackingResult::RunningOk;
+    d.pose.worldFromImu.position = {0, 1, 0};
+  }
+  for (bool ambiguous : {true, false}) {
+    if (!ambiguous) devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+    RoleDetection window;
+    BodyRoles result;
+    for (int tick = 0; tick <= 16; ++tick) {
+      const double now = tick * 0.1;
+      for (auto& d : devices) d.pose.hostTime = now;
+      devices[0].pose.valid = tick <= 10;
+      devices[1].pose.valid = tick != 5;
+      EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == 16);
+    }
+    if (ambiguous) EXPECT_TRUE(result.empty());
+    else EXPECT_EQ(result, (BodyRoles{{"first", BodyRole::Waist}, {"late", BodyRole::LeftFoot}}));
+  }
+}
+
+TEST(BodyCalibration, LateFootAssignmentMeasuresOnceEvenIfOtherTrackersAreMissing) {
+  using R = BodyRole;
+  for (bool complete : {true, false}) {
+    RoleDetection window;
+    window.calibration = "button";
+    std::map<R, std::string> owners{{R::Waist, "W"}, {R::LeftFoot, "L"}};
+    EXPECT_TRUE(window.RolesApplied(false, owners).empty());
+    EXPECT_FALSE(window.finished);
+    owners[R::RightFoot] = "R";
+    EXPECT_EQ(window.RolesApplied(complete, owners), "button");
+    EXPECT_EQ(window.finished, complete);
+    EXPECT_TRUE(window.RolesApplied(true, owners).empty());
+    EXPECT_TRUE(window.finished);
+  }
 }
