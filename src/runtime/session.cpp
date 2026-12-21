@@ -468,7 +468,20 @@ class SessionImpl final : public Session, public InputSinkBase {
   double CoveredHoldSeconds() const override { return coveredHoldSeconds_; }
   void SetBodyRoles(const std::map<std::string, BodyRole>& roles) override {
     std::lock_guard lock(mutex_);
-    if (bodyRoles_ != roles) standingStillSince_ = -1;
+    if (bodyRoles_ == roles) return;
+    // Both legs and the pelvis were measured together. A new owner needs a fresh standing pose.
+    for (const auto& [serial, role] : bodyRoles_) {
+      if (role != BodyRole::Waist && role != BodyRole::LeftFoot && role != BodyRole::RightFoot) continue;
+      if (const auto it = roles.find(serial); it != roles.end() && it->second == role) continue;
+      standingStillSince_ = -1;
+      legsAutoAt_ = -1e9;
+      if (!legs_.empty()) {
+        legs_.clear();
+        pelvisInWaist_.setZero();
+        ++legsVersion_;
+      }
+      break;
+    }
     bodyRoles_ = roles;
   }
   void SetHostHead(const std::optional<Pose>& worldFromHead) override {

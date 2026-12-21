@@ -118,7 +118,7 @@ msgstr "Канал %s (%s)"
 
 #: apps/openhouse-overlay/ui.cpp:96
 msgid "Estimated (covered)"
-msgstr ""
+msgstr "Оценка положения (закрыт)"
 
 #: apps/openhouse-overlay/ui.cpp:97
 msgid "Tracking"
@@ -923,12 +923,12 @@ msgstr "Базовые станции включаются…"
 #: apps/openhouse-overlay/ui.cpp:1418
 #, c-format
 msgid "Doorman Dongle %s lost its USB connection. Move it to another USB port."
-msgstr ""
+msgstr "Донгл Doorman %s потерял связь по USB. Подключите его к другому USB-порту."
 
 #: apps/openhouse-overlay/ui.cpp:1419
 #, c-format
 msgid "Doorman Dongle %s lost its USB connection. Move it to another USB port, or turn on Compatibility Mode in Doorman Dongle Manager."
-msgstr ""
+msgstr "Донгл Doorman %s потерял связь по USB. Подключите его к другому USB-порту или включите режим совместимости в Doorman Dongle Manager."
 
 #: apps/openhouse-overlay/ui.cpp:1445
 #, c-format

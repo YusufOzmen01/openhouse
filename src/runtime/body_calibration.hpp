@@ -143,23 +143,23 @@ struct RoleDetection {
     last = now;
     if (!headset) return timeout;
     TrackerPositions stable;
-    bool waiting = false;
+    bool candidate = false;
     for (const auto& d : devices) {
       if (d.role != DeviceRole::Tracker) continue;
       const Eigen::Vector3d p = Eigen::Map<const Eigen::Vector3d>(d.pose.worldFromImu.position.data());
       if (!lit(d) || !p.allFinite()) {
         samples.erase(d.serial);
-        if (d.enabled && d.connected && d.pose.state != TrackingState::Disconnected && !known.count(d.serial)) waiting = true;
         continue;
       }
       auto& sample = samples.try_emplace(d.serial, Sample{now, previous, p, p, 0}).first->second;
       if (sample.last != previous || (p - sample.first).norm() > 0.05) sample = {now, previous, p, p, 0};
       sample.last = now;
       sample.mean += (p - sample.mean) / ++sample.count;
-      if (now - sample.since >= 0.95) stable.emplace_back(d.serial, sample.mean);
-      else if (!known.count(d.serial)) waiting = true;
+      if (now - sample.since < 0.95) continue;
+      stable.emplace_back(d.serial, sample.mean);
+      if (!known.count(d.serial)) candidate = true;
     }
-    if (!timeout && (waiting || stable.empty())) return false;
+    if (!candidate) return timeout;
     for (const auto& [serial, role] : GuessRoles(headset, stable, height, known)) result[serial] = role;
     return true;
   }

@@ -161,7 +161,10 @@ class VrchatLogWatcher {
           pending_.reset();
         }
         if (line.eyeHeight > 0) out.eyeHeight = line.eyeHeight;
-        if (pending_) for (const auto& [serial, slot] : line.slots) pending_->slots[serial] = slot;
+        if (pending_) for (const auto& [serial, slot] : line.slots) {
+          std::erase_if(pending_->slots, [slot](const auto& entry) { return entry.second == slot; });
+          pending_->slots[serial] = slot;
+        }
         lastLine_ = now;
       }
       partial_.erase(0, start);

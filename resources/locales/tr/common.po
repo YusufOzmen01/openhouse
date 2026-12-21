@@ -155,6 +155,11 @@ msgstr "Kapalı"
 msgid "Slot %d"
 msgstr "Slot %d"
 
+#: apps/doorman-dongle-manager/ui.cpp:990
+#: apps/openhouse-overlay/ui.cpp:95
+msgid "Disabled"
+msgstr "Devre dışı"
+
 #: apps/doorman-dongle-manager/ui.cpp:981
 #: apps/doorman-dongle-manager/ui.cpp:1204
 #: apps/doorman-dongle-manager/ui.cpp:1314

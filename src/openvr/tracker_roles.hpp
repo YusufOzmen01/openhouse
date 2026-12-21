@@ -8,6 +8,18 @@
 
 namespace lh::openvr {
 
+// VRChat and Standable see the registered serial. Older profiles can still name the radio.
+inline runtime::BodyRoles RadioRoles(const runtime::BodyRoles& roles, const std::map<std::string, std::string>& hostSerials) {
+  runtime::BodyRoles out;
+  for (const auto& [radio, host] : hostSerials) {
+    // Never borrow another connected radio's assignment as an alias.
+    auto it = roles.find(hostSerials.count(host) ? radio : host);
+    if (it == roles.end()) it = roles.find(radio);
+    if (it != roles.end()) out[radio] = it->second;
+  }
+  return out;
+}
+
 inline BodyRole SteamTrackerRole(std::string_view role) {
   using R = BodyRole;
   if (role == "TrackerRole_Waist") return R::Waist;

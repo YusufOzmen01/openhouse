@@ -1631,9 +1631,9 @@ class Provider : public IServerTrackedDeviceProvider {
     };
     PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
     step("power-off");
-    StopHeadpose();
     stop_ = true;
     if (thread_.joinable()) thread_.join();
+    StopHeadpose();
     step("main thread");
     if (baseStations_) {
       // The room's stations off (2.0: standby, or off as set) by the helper, after we've gone: not waited for.
@@ -1664,6 +1664,7 @@ class Provider : public IServerTrackedDeviceProvider {
     standable_.clear();
     knownRoles_.clear();
     bodyRoleOwners_.clear();
+    bodyCalibrationSaved_ = -1;
     vrchatRoles_.clear();
     vrchatLog_ = {};
     vrchatCalibratedAt_ = vrchatHeight_ = 0;
@@ -1994,7 +1995,7 @@ class Provider : public IServerTrackedDeviceProvider {
         lastTuning_ = now;
         ApplyTuning(false);
       }
-      FollowBodySetup(now);
+      FollowVrchat(now);
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
         lastTelemetry_ = now;
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
@@ -2415,6 +2416,7 @@ class Provider : public IServerTrackedDeviceProvider {
 
   void PublishSettings() {
     nlohmann::json j = applied_;
+    j["bodyCalibration"] = BodyCalibration();
     j["roleDetection"] = {{"status", detection_ ? "sampling" : detectionStatus_},
                           {"elapsed", detection_ ? session_->HostNow() - detection_->start : 0.0}};
     j["hostHeadset"] = hostHead_.has_value();
@@ -2600,7 +2602,7 @@ class Provider : public IServerTrackedDeviceProvider {
       if (!j.is_object() || j.value("type", "") != "command") continue;
       // openhouse-headpose's stream: no reply, no log line
       if (j.value("cmd", "") == "hostPose") {
-        TakeHostPoses(j, hostClock_);
+        if (moveCovered_ || detection_) TakeHostPoses(j, hostClock_);
         continue;
       }
       nlohmann::json reply = {{"type", "reply"}, {"ok", false}};
@@ -2881,44 +2883,39 @@ class Provider : public IServerTrackedDeviceProvider {
   bool FromVrchat() const { return vrchatCalibration_.value_or(vrchatLog_.Found()); }
   lh::runtime::BodyRoles vrchatRoles_;
   nlohmann::json bodyCalibration_;
-  double bodyCalibratedAt_ = 0;
   static double UnixNow() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
   lh::openvr::VrchatLogWatcher vrchatLog_;
   double lastVrchatLog_ = -1e300;
-  int bodyCalibrationSaved_ = 0;
-  // body calibration: this session only
-  void FollowBodySetup(double now) {
-    // a new calibration: kept for this session only (the body and how the trackers sit change between sessions)
+  int bodyCalibrationSaved_ = -1;
+  const nlohmann::json& BodyCalibration() {
     if (const int v = session_->BodyCalibrationVersion(); v != bodyCalibrationSaved_) {
       bodyCalibrationSaved_ = v;
-      bodyCalibratedAt_ = UnixNow();
-      bodyCalibration_ = nullptr;
-    }
-    if (bodyCalibration_.is_null()) {
       bodyCalibration_ = nlohmann::json::object();
       const auto j = nlohmann::json::parse(session_->BodyCalibration(), nullptr, false);
       if (j.is_object() && j.contains("legs")) {
         bodyCalibration_["reason"] = j.value("reason", std::string());
-        bodyCalibration_["at"] = bodyCalibratedAt_;
+        bodyCalibration_["at"] = UnixNow();
         for (const auto& [serial, l] : j["legs"].items())
           bodyCalibration_["legs"][serial] = l.value("thigh", 0.0) + l.value("shin", 0.0);
       }
-      ApplyTuning(false);
     }
+    return bodyCalibration_;
+  }
+  void FollowVrchat(double now) {
     if (now - lastVrchatLog_ < 0.5) return;
     lastVrchatLog_ = now;
     // unset: looked for until found (Poll finds the logs)
     if (vrchatCalibration_ == false) return;
     const bool found = vrchatLog_.Found();
     const auto event = vrchatLog_.Poll(now);
-    if (found != vrchatLog_.Found()) ApplyTuning(false);
     // its real height setting: eye height over 0.936 (eyes sit about 6% under the top of the head)
-    if (event.eyeHeight > 0 && std::abs(event.eyeHeight / 0.936 - vrchatHeight_) > 0.005) {
-      vrchatHeight_ = event.eyeHeight / 0.936;
-      ApplyTuning(false);
-    }
+    const bool heightChanged = event.eyeHeight > 0 && std::abs(event.eyeHeight / 0.936 - vrchatHeight_) > 0.005;
+    if (heightChanged) vrchatHeight_ = event.eyeHeight / 0.936;
     if (event.calibrating) Log("VRChat calibration: started, waiting for the pose");
-    if (!event.confirmed) return;
+    if (!event.confirmed) {
+      if (heightChanged || found != vrchatLog_.Found()) ApplyTuning(false);
+      return;
+    }
     vrchatCalibratedAt_ = UnixNow();
     vrchatRoles_.clear();
     for (const auto& [serial, slot] : event.slots)
@@ -3188,8 +3185,6 @@ class Provider : public IServerTrackedDeviceProvider {
                 {"ignoreUpdates", flag(f, "ignoreUpdates", false)},
                 {"experimentalIndexFingers", g_experimentalFingers.load()},
                 {"vrchatCalibration", vrchatCalibration_.value_or(vrchatLog_.Found())}};
-    // Every pass, the feature on or not: a role's owner follows the real connection order, and the overlay sees it.
-    ApplyBodyRoles();
     // The body height: the overlay's slider, the overlay's measured standing height, then 1.75 m. Each is
     // range-checked, so a bad hand edit (1.75, in metres) falls through to the next.
     const auto ok = [](double v) { return v >= 1.2 && v <= 2.2; };
@@ -3205,8 +3200,8 @@ class Provider : public IServerTrackedDeviceProvider {
     applied_["bodyHeightSource"] = src;
     applied_["vrchat"] = {{"found", vrchatLog_.Found()}, {"calibratedAt", vrchatCalibratedAt_}, {"roles", nlohmann::json::object()},
                           {"eyeHeight", vrchatHeight_ * 0.936}};
-    for (const auto& [serial, role] : vrchatRoles_) applied_["vrchat"]["roles"][serial] = lh::runtime::BodyRoleName(role);
-    applied_["bodyCalibration"] = bodyCalibration_.is_null() ? nlohmann::json::object() : bodyCalibration_;
+    // Every pass, the feature on or not: a role's owner follows the real connection order, and the overlay sees it.
+    ApplyBodyRoles();
     applied_["bodyHeightMeasuredCm"] = measuredHeightCm_;
     if (const auto names = f.find("trackerNames"); names != f.end() && names->is_object())
       applied_["trackerNames"] = *names;
@@ -3305,6 +3300,7 @@ class Provider : public IServerTrackedDeviceProvider {
     using R = lh::BodyRole;
     const auto file = ReadSettings(TrackerRolesPath());
     std::set<std::string> present;
+    std::map<std::string, std::string> hostSerials;
     BodyRoles hands, manual, steam;
     for (const auto& d : snapshot_.devices) {
       if (d.pose.state == lh::TrackingState::Disconnected) continue;
@@ -3318,6 +3314,7 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       if (d.info.role != lh::DeviceRole::Tracker) continue;
       present.insert(serial);
+      hostSerials[serial] = tracker.Info().hostSerial;
       if (const auto it = file.find(serial); it != file.end() && it->is_string()) {
         const auto role = BodyRoleFromName(it->get<std::string>());
         if (role != R::None || *it == "none") manual[serial] = role;
@@ -3331,9 +3328,11 @@ class Provider : public IServerTrackedDeviceProvider {
           if (const auto role = lh::openvr::SteamTrackerRole(value); role != R::None) steam[serial] = role;
       }
     }
+    const auto vrchat = lh::openvr::RadioRoles(vrchatRoles_, hostSerials);
+    for (const auto& [serial, role] : vrchat) applied_["vrchat"]["roles"][serial] = BodyRoleName(role);
     const BodyRoles empty;
-    const auto resolved = ResolveBodyRoles(present, bodyRoleOwners_, manual, FromVrchat() ? vrchatRoles_ : empty,
-                                           steam, standable_, detected_);
+    const auto resolved = ResolveBodyRoles(present, bodyRoleOwners_, manual, FromVrchat() ? vrchat : empty,
+                                           steam, lh::openvr::RadioRoles(standable_, hostSerials), detected_);
     knownRoles_.clear();
     if (!present.empty() && resolved.sources.size() == present.size()) {
       detectionStatus_ = "complete";
@@ -3375,17 +3374,20 @@ class Provider : public IServerTrackedDeviceProvider {
   HmdMatrix34_t lastRawHmd_{};
   double rawHmdMoved_ = -1e300, lastHostHead_ = -1e300, hostClock_ = 0;
   // openhouse-headpose (Monado, WiVRn): its latest poses in the runtime's space (the "hostPose" command), and the
-  // helper itself, started while either covered setting is on and again if it goes.
+  // helper itself, needed for detection or covered movement.
   std::optional<Eigen::Isometry3d> appHead_;
   std::map<std::string, Eigen::Isometry3d> appDevices_;
   double appPosesAt_ = -1e300, headposeStarted_ = -1e300;
   std::shared_ptr<std::atomic<bool>> headposeRunning_ = std::make_shared<std::atomic<bool>>(false);
   std::atomic<int> headposePid_{0};
-  // the helper goes with the driver, so the runtime can start again cleanly
   void StopHeadpose() {
 #ifndef _WIN32
     if (const int pid = headposePid_.exchange(0); pid > 0 && *headposeRunning_) kill(pid, SIGKILL);
 #endif
+    headposeStarted_ = appPosesAt_ = lastHostHead_ = -1e300;
+    appHead_.reset();
+    appDevices_.clear();
+    spaceOffset_.reset();
   }
   void StartHeadpose(double now) {
 #ifndef _WIN32
@@ -3433,6 +3435,7 @@ class Provider : public IServerTrackedDeviceProvider {
   void UpdateHostHead(const std::vector<lh::DeviceUpdate>& updates, double now) {
     static const bool steamvr = steamvrHostNow();
     if (!moveCovered_ && !detection_) {
+      if (headposeStarted_ != -1e300) StopHeadpose();
       if (hostHead_) session_->SetHostHead(std::nullopt), hostHead_.reset();
       return;
     }

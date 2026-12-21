@@ -118,7 +118,7 @@ msgstr "信道 %s（%s）"
 
 #: apps/openhouse-overlay/ui.cpp:96
 msgid "Estimated (covered)"
-msgstr ""
+msgstr "估算位置（已遮挡）"
 
 #: apps/openhouse-overlay/ui.cpp:97
 msgid "Tracking"
@@ -923,12 +923,12 @@ msgstr "正在唤醒基站…"
 #: apps/openhouse-overlay/ui.cpp:1418
 #, c-format
 msgid "Doorman Dongle %s lost its USB connection. Move it to another USB port."
-msgstr ""
+msgstr "Doorman 接收器 %s 的 USB 连接已断开。请将其插入其他 USB 端口。"
 
 #: apps/openhouse-overlay/ui.cpp:1419
 #, c-format
 msgid "Doorman Dongle %s lost its USB connection. Move it to another USB port, or turn on Compatibility Mode in Doorman Dongle Manager."
-msgstr ""
+msgstr "Doorman 接收器 %s 的 USB 连接已断开。请将其插入其他 USB 端口，或在 Doorman Dongle Manager 中开启兼容模式。"
 
 #: apps/openhouse-overlay/ui.cpp:1445
 #, c-format

@@ -2873,6 +2873,34 @@ TEST(BodyCalibration, MeasuresAndBendsALeg) {
   EXPECT_GT((moved - foot.translation()).norm(), 0.1);
 }
 
+TEST(BodyCalibration, OnlyChangesToWaistOrFeetInvalidateMeasuredLegs) {
+  using R = BodyRole;
+  const BodyRoles roles{{"W", R::Waist}, {"L", R::LeftFoot}, {"R", R::RightFoot}};
+  const char* saved = R"({"waist":"W","legs":{
+    "L":{"shinAxis":[0,1,0],"thigh":0.45,"shin":0.45},
+    "R":{"shinAxis":[0,1,0],"thigh":0.45,"shin":0.45}}})";
+  for (const auto& [serial, role] : roles) {
+    auto session = Session::Create();
+    session->LoadBodyCalibration(saved);
+    const auto before = session->BodyCalibration();
+    ASSERT_FALSE(before.empty());
+    const int version = session->BodyCalibrationVersion();
+    session->SetBodyRoles(roles);
+    auto changed = roles;
+    changed["C"] = R::Chest;
+    session->SetBodyRoles(changed);
+    EXPECT_EQ(session->BodyCalibration(), before);
+    EXPECT_EQ(session->BodyCalibrationVersion(), version);
+    changed.erase(serial);
+    changed["new"] = role;
+    session->SetBodyRoles(changed);
+    EXPECT_TRUE(session->BodyCalibration().empty());
+    EXPECT_EQ(session->BodyCalibrationVersion(), version + 1);
+    session->SetBodyRoles(roles);
+    EXPECT_EQ(session->BodyCalibrationVersion(), version + 1);
+  }
+}
+
 // Roles from where trackers sit, standing, facing -z (the headset's +x is the right).
 TEST(BodyCalibration, GuessesRoles) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
@@ -2958,21 +2986,27 @@ TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
   devices[3].connected = false;
   RoleDetection window;
   BodyRoles result;
-  for (int tick = 0; tick <= 50; ++tick) {
+  for (int tick = 0; tick <= 10; ++tick) {
     const double now = tick * 0.1;
     for (auto& d : devices) d.pose.hostTime = now;
     devices[4].pose.hostTime = 0;
-    EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == 50);
+    EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == 10);
   }
   EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}}));
   window = {};
-  devices.resize(1);
-  result.clear();
+  devices.resize(2);
+  devices[1].pose.holdLeft = 0;
+  devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
   for (int tick = 0; tick <= 16; ++tick) {
     const double now = tick * 0.1;
-    devices[0].pose.hostTime = now;
-    devices[0].pose.valid = tick != 5;
-    EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == 16);
+    devices[0].pose.hostTime = devices[1].pose.hostTime = now;
+    devices[1].pose.valid = tick != 5;
+    EXPECT_EQ(window.Update(now, devices, head, {{"0", BodyRole::Waist}}, 1.75, result), tick == 16);
   }
-  EXPECT_EQ(result.size(), 1u);
+  EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}, {"1", BodyRole::LeftFoot}}));
+  window = {};
+  BodyRoles empty;
+  EXPECT_FALSE(window.Update(4.9, devices, head, {}, 1.75, empty));
+  EXPECT_TRUE(window.Update(5, devices, std::nullopt, {}, 1.75, empty));
+  EXPECT_TRUE(empty.empty());
 }

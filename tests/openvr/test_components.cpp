@@ -1466,6 +1466,8 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
     std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
     more << "x [IK Debug Log] Calibrating trackers...\n";
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 12 (primary)\n";
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: A as 20 (primary)\n";
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: C as 21 (primary)\n";
   }
   e = w.Poll(1);
   EXPECT_TRUE(e.calibrating);
@@ -1475,11 +1477,12 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
     // confirmed: the parts again, then tracking restored
     std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 11 (primary)\n";
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: B as 20 (primary)\n";
     more << "x [IK Debug Log] Restore tracking...\n";
   }
   e = w.Poll(2);
   EXPECT_TRUE(e.confirmed);
-  EXPECT_EQ(e.slots.at("LHR-0AC3E7C8"), 11);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"LHR-0AC3E7C8", 11}, {"B", 20}, {"C", 21}}));
   fs::remove_all(dir);
 }
 
@@ -1493,6 +1496,22 @@ TEST(TrackerRoles, SteamAssignments) {
   EXPECT_EQ(SteamTrackerRole("TrackerRole_Waist"), R::Waist);
   EXPECT_EQ(SteamTrackerRole("TrackerRole_Camera"), R::None);
   EXPECT_EQ(SteamTrackerRole(""), R::None);
+}
+
+TEST(TrackerRoles, RegisteredSerialAndRadioFallback) {
+  using namespace lh::runtime;
+  using lh::openvr::RadioRoles;
+  using R = lh::BodyRole;
+  const std::map<std::string, std::string> hosts{{"LHR-A", "MAKER-01"}, {"LHR-B", "MAKER-02"}, {"LHR-C", "LHR-C"}};
+  const auto vrchat = RadioRoles({{"MAKER-01", R::Waist}, {"LHR-A", R::Chest}}, hosts);
+  const auto standable = RadioRoles({{"LHR-A", R::LeftFoot}, {"MAKER-02", R::RightFoot}, {"LHR-C", R::Chest}}, hosts);
+  EXPECT_EQ(vrchat, (BodyRoles{{"LHR-A", R::Waist}}));
+  EXPECT_EQ(standable, (BodyRoles{{"LHR-A", R::LeftFoot}, {"LHR-B", R::RightFoot}, {"LHR-C", R::Chest}}));
+  std::map<R, std::string> owners;
+  const auto resolved = ResolveBodyRoles({"LHR-A", "LHR-B"}, owners, {{"LHR-A", R::LeftKnee}}, vrchat, {}, standable, {});
+  EXPECT_EQ(resolved.roles, (BodyRoles{{"LHR-A", R::LeftKnee}, {"LHR-B", R::RightFoot}}));
+  EXPECT_EQ(RadioRoles({{"MAKER-01", R::Waist}}, {{"LHR-A", "MAKER-01"}, {"MAKER-01", "OTHER"}}),
+            (BodyRoles{{"MAKER-01", R::Waist}}));
 }
 
 // Anonymized fields from XPC's Standable 3.1.0 Beta 3 profile and VRChat IK debug lines.
