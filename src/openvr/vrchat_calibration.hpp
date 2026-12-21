@@ -6,6 +6,7 @@
 // "Restore tracking...": that's the moment the player stands calibrated, and the parts in force.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "lh/session.hpp"
+#include "platform/platform.hpp"
 
 namespace lh::openvr {
 
@@ -71,7 +73,8 @@ inline std::vector<std::filesystem::path> VrchatLogDirectories() {
   std::vector<fs::path> out;
   std::error_code ec;
 #ifdef _WIN32
-  if (const char* home = std::getenv("USERPROFILE")) out.push_back(fs::path(home) / "AppData" / "LocalLow" / "VRChat" / "VRChat");
+  if (const auto home = platform::Env("USERPROFILE"); !home.empty())
+    out.push_back(platform::FsPath(home) / "AppData" / "LocalLow" / "VRChat" / "VRChat");
 #else
   const char* home = std::getenv("HOME");
   if (!home) return out;
@@ -80,13 +83,9 @@ inline std::vector<std::filesystem::path> VrchatLogDirectories() {
   std::vector<fs::path> libraries;
   for (const auto& steam : steams) {
     libraries.push_back(steam);
-    // other libraries: "path" lines in libraryfolders.vdf
     std::ifstream vdf(steam / "steamapps" / "libraryfolders.vdf");
-    static const std::regex pathLine("\"path\"\\s+\"([^\"]+)\"");
-    for (std::string line; std::getline(vdf, line);) {
-      std::smatch m;
-      if (std::regex_search(line, m, pathLine)) libraries.emplace_back(m[1].str());
-    }
+    const std::string text((std::istreambuf_iterator<char>(vdf)), std::istreambuf_iterator<char>());
+    for (const auto& path : platform::VdfValuesOfKey(text, "path")) libraries.push_back(platform::FsPath(path));
   }
   for (const auto& lib : libraries) {
     const fs::path dir = lib / "steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
@@ -108,6 +107,7 @@ class VrchatLogWatcher {
     namespace fs = std::filesystem;
     std::error_code ec;
     const bool initial = !lastScan_;
+    if (initial) started_ = fs::file_time_type::clock::now();
     if (initial || now - *lastScan_ >= (dirs_.empty() ? 1 : 10)) {
       lastScan_ = now;
       dirs_ = VrchatLogDirectories();
@@ -120,14 +120,15 @@ class VrchatLogWatcher {
         const auto name = e.path().filename().u8string();
         if (name.rfind(u8"output_log_", 0) != 0 || e.path().extension() != ".txt") continue;
         const auto t = e.last_write_time(ec);
+        if (ec) continue;
         if (newest.empty() || t > newestTime) newest = e.path(), newestTime = t;
       }
     if (newest.empty()) return out;
     const auto size = fs::file_size(newest, ec);
     if (ec) return out;
     if (newest != file_) {
-      // a log that appears while running is VRChat starting: read it from the top
-      offset_ = initial ? size : 0;
+      // A late mount can expose an old log. Allow one coarse filesystem clock tick for immediate writes.
+      offset_ = initial || newestTime < started_ - std::chrono::milliseconds(10) ? size : 0;
       file_ = newest;
       partial_.clear();
       pending_.reset();
@@ -180,6 +181,7 @@ class VrchatLogWatcher {
   std::string partial_;
   std::optional<VrchatCalibration> pending_;
   std::optional<double> lastScan_;
+  std::filesystem::file_time_type started_{};
 };
 
 }  // namespace lh::openvr

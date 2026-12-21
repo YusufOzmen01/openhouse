@@ -159,13 +159,13 @@ struct RoleDetection {
     };
     for (const auto& d : devices)
       if (d.role == DeviceRole::Hmd && lit(d)) headset = IsometryFromPose(d.pose.worldFromHead);
+    const auto frame = StandingFrame(headset);
     if (now - last > 0.2 || !head || !headset || (head->translation() - headset->translation()).norm() > 0.06 ||
         head->linear().col(0).dot(headset->linear().col(0)) < 0.98) {
       head = headset;
-      samples.clear();
+      if (frame) samples.clear();  // A missing frame takes the same restart path as an interrupted tracker below.
     }
     last = now;
-    const auto frame = StandingFrame(headset);
     bool recovering = false;
     std::set<std::string> present;
     for (const auto& d : devices) {
@@ -193,7 +193,9 @@ struct RoleDetection {
     std::erase_if(stable, gone);
     const bool candidate = std::any_of(stable.begin(), stable.end(), [&](const auto& t) { return !known.count(t.first); });
     if (!timeout && (recovering || !candidate)) return false;
-    for (const auto& [serial, role] : GuessStandingRoles({stable.begin(), stable.end()}, height, known)) result[serial] = role;
+    auto live = known;  // A role owner may have disconnected since the last settings refresh.
+    std::erase_if(live, gone);
+    for (const auto& [serial, role] : GuessStandingRoles({stable.begin(), stable.end()}, height, live)) result[serial] = role;
     finished = true;
     return true;
   }

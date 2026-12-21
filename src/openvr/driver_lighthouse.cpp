@@ -3360,8 +3360,8 @@ class Provider : public IServerTrackedDeviceProvider {
   bool moveCovered_ = false;                                          // ApplyTuningOnce
   Eigen::Isometry3d rawFromWorld_ = Eigen::Isometry3d::Identity();    // what every device was last given
   std::optional<Eigen::Isometry3d> spaceOffset_;                      // sc
-  HmdMatrix34_t lastRawHmd_{};
-  double rawHmdMoved_ = -1e300, lastHostHead_ = -1e300, hostClock_ = 0;
+  lh::openvr::RawHeadMotion rawHeadMotion_;
+  double lastHostHead_ = -1e300, hostClock_ = 0;
   // openhouse-headpose (Monado, WiVRn): its latest poses in the runtime's space (the "hostPose" command), and the
   // helper itself, needed for detection or covered movement.
   std::optional<Eigen::Isometry3d> appHead_;
@@ -3374,6 +3374,7 @@ class Provider : public IServerTrackedDeviceProvider {
     if (const int pid = headposePid_.exchange(0); pid > 0 && *headposeRunning_) kill(pid, SIGKILL);
 #endif
     headposeStarted_ = appPosesAt_ = lastHostHead_ = -1e300;
+    rawHeadMotion_ = {};
     appHead_.reset();
     appDevices_.clear();
     spaceOffset_.reset();
@@ -3424,7 +3425,7 @@ class Provider : public IServerTrackedDeviceProvider {
   void UpdateHostHead(const std::vector<lh::DeviceUpdate>& updates, double now) {
     static const bool steamvr = steamvrHostNow();
     if (!moveCovered_ && !detection_) {
-      if (headposeStarted_ != -1e300) StopHeadpose();
+      if (lastHostHead_ != -1e300) StopHeadpose();
       if (hostHead_) session_->SetHostHead(std::nullopt), hostHead_.reset();
       return;
     }
@@ -3450,14 +3451,9 @@ class Provider : public IServerTrackedDeviceProvider {
       const int32_t cls = VRProperties()->GetInt32Property(VRProperties()->TrackedDeviceToPropertyContainer(k_unTrackedDeviceIndex_Hmd),
                                                            Prop_DeviceClass_Int32, &error);
       const TrackedDevicePose_t& h = raw[k_unTrackedDeviceIndex_Hmd];
-      if (error == TrackedProp_Success && cls == TrackedDeviceClass_HMD && ok(h)) {
-        // SteamVR's null headset (trackers only) never moves: a worn one always has some noise.
-        if (std::memcmp(&h.mDeviceToAbsoluteTracking, &lastRawHmd_, sizeof lastRawHmd_) != 0) {
-          lastRawHmd_ = h.mDeviceToAbsoluteTracking;
-          rawHmdMoved_ = now;
-        }
-        if (now - rawHmdMoved_ < 1.0) hmd = iso(h.mDeviceToAbsoluteTracking);
-      }
+      if (error == TrackedProp_Success && cls == TrackedDeviceClass_HMD && h.bDeviceIsConnected && ok(h))
+        hmd = iso(h.mDeviceToAbsoluteTracking);
+      if (!rawHeadMotion_.Update(hmd, now)) hmd.reset();
     } else if (fresh) {
       hmd = appHead_;
     }

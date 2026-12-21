@@ -21,6 +21,25 @@
 
 namespace lh::openvr {
 
+// SteamVR's null headset reports a fixed pose. A worn headset has at least some tracking noise.
+class RawHeadMotion {
+ public:
+  bool Update(const std::optional<Eigen::Isometry3d>& pose, double now) {
+    if (!pose || !pose->matrix().allFinite()) {
+      last_.reset();
+      return false;
+    }
+    if (!last_) moved_ = -1e300;
+    else if (last_->matrix() != pose->matrix()) moved_ = now;
+    last_ = pose;
+    return now - moved_ < 1.0;
+  }
+
+ private:
+  std::optional<Eigen::Isometry3d> last_;
+  double moved_ = -1e300;
+};
+
 class HostFrame {
  public:
   void Load(const std::string& path);

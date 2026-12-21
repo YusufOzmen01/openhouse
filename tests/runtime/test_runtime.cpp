@@ -3106,6 +3106,36 @@ TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
   }
 }
 
+TEST(BodyCalibration, OnlyLiveOwnersReserveKnownRolesAtMatching) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  const BodyRoles known{{"owner", BodyRole::Waist}, {"excluded", BodyRole::None}};
+  std::vector<DeviceUpdate> devices(3);
+  devices[0].serial = "owner";
+  devices[1].serial = "replacement";
+  devices[2].serial = "excluded";
+  for (auto& d : devices) {
+    d.connected = d.pose.valid = true;
+    d.pose.state = TrackingState::Tracking;
+    d.pose.result = TrackingResult::RunningOk;
+    d.pose.worldFromImu.position = {0, 1, 0};
+  }
+  devices[0].pose.valid = false;  // Occlusion alone must not free the waist.
+  devices[2].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  for (bool disconnect : {false, true}) {
+    RoleDetection window;
+    BodyRoles result;
+    for (int tick = 0; tick <= 10; ++tick) {
+      const double now = tick * 0.1;
+      for (auto& d : devices) d.pose.hostTime = now;
+      devices[0].connected = !disconnect || tick < 10;
+      EXPECT_EQ(window.Update(now, devices, head, known, 1.75, result), tick == 10);
+    }
+    if (disconnect) EXPECT_EQ(result, (BodyRoles{{"replacement", BodyRole::Waist}}));
+    else EXPECT_TRUE(result.empty());
+  }
+}
+
 TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
   head.translation().y() = 1.65;
@@ -3120,12 +3150,13 @@ TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
     d.pose.state = TrackingState::Tracking;
     d.pose.result = TrackingResult::RunningOk;
   }
-  enum Scenario { Dropout, Motion, Lost, Intermittent };
-  for (auto scenario : {Dropout, Motion, Lost, Intermittent}) {
+  enum Scenario { Dropout, Motion, Lost, Intermittent, HeadDropout, HeadLost };
+  const std::pair<Scenario, int> cases[] = {{Dropout, 21}, {Motion, 21}, {Lost, 11}, {Intermittent, 50},
+                                           {HeadDropout, 22}, {HeadLost, 12}};
+  for (const auto& [scenario, finish] : cases) {
     SCOPED_TRACE(scenario);
     RoleDetection window;
     BodyRoles result;
-    const int finish = scenario == Lost ? 11 : scenario == Intermittent ? 50 : 21;
     for (int tick = 0; tick <= finish; ++tick) {
       const double now = tick * 0.1;
       for (auto& d : devices) d.pose.hostTime = now;
@@ -3133,10 +3164,11 @@ TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
       right.valid = tick != 5 && !(scenario == Dropout && tick == 10) && !(scenario == Lost && tick >= 10) &&
                     !(scenario == Intermittent && tick % 5 == 0);
       right.worldFromImu.position = {0.15, 0.1, scenario == Motion && tick == 10 ? 0.1 : 0.0};
-      EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == finish);
+      const bool noHead = (scenario == HeadDropout && tick == 11) || (scenario == HeadLost && tick >= 11);
+      EXPECT_EQ(window.Update(now, devices, noHead ? std::nullopt : std::optional(head), {}, 1.75, result), tick == finish);
     }
     BodyRoles expected{{"waist", BodyRole::Waist}, {"left", BodyRole::LeftFoot}};
-    if (scenario == Dropout || scenario == Motion) expected["right"] = BodyRole::RightFoot;
+    if (scenario == Dropout || scenario == Motion || scenario == HeadDropout) expected["right"] = BodyRole::RightFoot;
     EXPECT_EQ(result, expected);
   }
 }

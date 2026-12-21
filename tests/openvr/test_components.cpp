@@ -617,6 +617,22 @@ TEST(RoomPublisher, NotSettledUntilTheLevelIs) {
   publisher.Close();
 }
 
+TEST(HostFrame, RawHeadNeedsMotionAfterEachFirstValidPose) {
+  lh::openvr::RawHeadMotion motion;
+  auto head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  for (int i = 0; i <= 20; ++i) EXPECT_FALSE(motion.Update(head, i * 0.05));
+  head.translation().x() += 0.001;
+  EXPECT_TRUE(motion.Update(head, 1.1));
+  EXPECT_TRUE(motion.Update(head, 1.2));
+  EXPECT_FALSE(motion.Update(std::nullopt, 1.3));
+  head.translation().x() += 0.001;
+  EXPECT_FALSE(motion.Update(head, 1.4));
+  head.translation().x() += 0.001;
+  EXPECT_TRUE(motion.Update(head, 1.5));
+  EXPECT_FALSE(motion.Update(head, 2.5));
+}
+
 TEST(HostFrame, PinsTheOriginAcrossRelevelsAndSessions) {
   const std::string path = (std::filesystem::temp_directory_path() / "lh_hostframe_test.json").string();
   std::filesystem::remove(path);
@@ -1438,20 +1454,29 @@ TEST(VrchatCalibration, ReadsTheLog) {
   EXPECT_NEAR(c.eyeHeight, 1.645867, 1e-6);
 }
 
-// Only a log already present at startup is read from its end.
+// Read pre-watch logs from the end even when their library appears late.
 TEST(VrchatCalibration, FollowsTheNewestLog) {
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / "lh_vrchat_log_test";
   fs::remove_all(dir);
-  fs::create_directories(dir);
+  const auto home = dir / u8"\u304b\u3082\u308a\u30fc";
+  fs::create_directories(home);
 #ifdef _WIN32
-  _putenv_s("USERPROFILE", (dir / "home").string().c_str());
-  const fs::path logs = dir / "home" / "AppData" / "LocalLow" / "VRChat" / "VRChat";
+  const auto previous = lh::platform::Env("USERPROFILE");
+  ASSERT_EQ(_wputenv_s(L"USERPROFILE", home.c_str()), 0);
+  const fs::path logs = home / "AppData" / "LocalLow" / "VRChat" / "VRChat";
 #else
-  setenv("HOME", (dir / "home").c_str(), 1);
-  const fs::path logs = dir / "home" / ".local/share/Steam/steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
+  const auto previous = lh::platform::Env("HOME");
+  ASSERT_EQ(setenv("HOME", home.c_str(), 1), 0);
+  const auto apps = home / ".local/share/Steam/steamapps";
+  const auto library = dir / "second library";
+  fs::create_directories(apps);
+  std::ofstream(apps / "libraryfolders.vdf") << R"("libraryfolders" { "0" { "path" "/missing" } "1" { "path" ")"
+                                             << library.string() << R"(" } })";
+  const fs::path logs = library / "steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
 #endif
-  lh::openvr::VrchatLogWatcher split, whole, emptyDir;
+  lh::openvr::VrchatLogWatcher split, whole, emptyDir, late;
+  EXPECT_FALSE(late.Poll(0).confirmed);
   EXPECT_FALSE(split.Poll(0).calibrating);
   EXPECT_FALSE(whole.Poll(0).calibrating);
   EXPECT_FALSE(split.Found());
@@ -1473,13 +1498,15 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
     EXPECT_EQ(event.slots, (std::map<std::string, int>{{"A", 20}}));
     EXPECT_FALSE(watcher->Poll(2).confirmed);
   }
-  lh::openvr::VrchatLogWatcher w;
-  auto e = w.Poll(0);
-  EXPECT_TRUE(w.Found());
-  EXPECT_FALSE(e.calibrating);
-  EXPECT_FALSE(e.confirmed);
-  EXPECT_TRUE(e.slots.empty());
-  EXPECT_NEAR(e.eyeHeight, 1.70, 1e-9);
+  lh::openvr::VrchatLogWatcher startup;
+  const auto initial = startup.Poll(0);
+  fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(1));
+  for (const auto& event : {initial, late.Poll(1)}) {
+    EXPECT_FALSE(event.calibrating);
+    EXPECT_FALSE(event.confirmed);
+    EXPECT_TRUE(event.slots.empty());
+    EXPECT_NEAR(event.eyeHeight, 1.70, 1e-9);
+  }
   {
     std::ofstream more(file, std::ios::app);
     more << "x [IK Debug Log] Calibrating trackers...\n";
@@ -1487,7 +1514,7 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: A as 20 (primary)\n";
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: C as 21 (primary)\n";
   }
-  e = w.Poll(1);
+  auto e = late.Poll(2);
   EXPECT_TRUE(e.calibrating);
   EXPECT_FALSE(e.confirmed);
   EXPECT_TRUE(e.slots.empty());
@@ -1498,9 +1525,15 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: B as 20 (primary)\n";
     more << "x [IK Debug Log] Restore tracking...\n";
   }
-  e = w.Poll(2);
+  e = late.Poll(3);
   EXPECT_TRUE(e.confirmed);
   EXPECT_EQ(e.slots, (std::map<std::string, int>{{"LHR-0AC3E7C8", 11}, {"B", 20}, {"C", 21}}));
+#ifdef _WIN32
+  _wputenv_s(L"USERPROFILE", lh::platform::ToWide(previous).c_str());
+#else
+  if (previous.empty()) unsetenv("HOME");
+  else setenv("HOME", previous.c_str(), 1);
+#endif
   fs::remove_all(dir);
 }
 
