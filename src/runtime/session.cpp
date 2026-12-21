@@ -468,6 +468,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   double CoveredHoldSeconds() const override { return coveredHoldSeconds_; }
   void SetBodyRoles(const std::map<std::string, BodyRole>& roles) override {
     std::lock_guard lock(mutex_);
+    if (bodyRoles_ != roles) standingStillSince_ = -1;
     bodyRoles_ = roles;
   }
   void SetHostHead(const std::optional<Pose>& worldFromHead) override {
@@ -531,11 +532,11 @@ class SessionImpl final : public Session, public InputSinkBase {
     for (const auto& [id, o] : devices_) {
       if (!o.tracker || !o.attached || now_ - o.lastData > 1.0) continue;
       const auto& out = o.tracker->Output();
-      if (!out.valid || out.state != TrackingState::Tracking) continue;
+      if (!out.valid || out.state != TrackingState::Tracking || o.tracker->CoveredHold() || !Enabled(id)) continue;
       if (o.info.role == DeviceRole::Hmd) head = out.worldFromImu * o.imuFromHead;
       else if (o.info.role == DeviceRole::Tracker) trackers.emplace_back(o.info.serial, out.worldFromImu.translation());
     }
-    return GuessRoles(head, trackers);
+    return GuessRoles(head, trackers, bodyScale_ * 1.75, bodyRoles_);
   }
   void SetMixedLight(const MixedLightOptions& options) override;
   MixedLightOptions MixedLight() const override {

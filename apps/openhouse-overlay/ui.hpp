@@ -60,7 +60,8 @@ class Ui {
   void UpdateMotion(const viewer::State& s);
   bool EstimationOn(const viewer::State& s) const;
   void SetEstimation(bool on);
-  void RoleCombo(const viewer::State& s, const viewer::Device& d, float width);
+  void DetectionControls(const viewer::State& s);
+  void RoleCombo(const viewer::Device& d, float width, const std::string& mine, bool manual, bool conflict);
   bool TrackerRow(const viewer::State& s, const viewer::Device& d, float width);
   void BodyFigure(const viewer::State& s, ImVec2 size);
   void Readiness(const viewer::State& s);
@@ -69,8 +70,7 @@ class Ui {
   std::string hoveredTracker_;
   bool estimationIntro_ = false, setupOpen_ = false;
   int setupStep_ = 0;
-  int setupMode_ = -1;        // the setup's first step: 0 from VRChat, 1 by hand
-  double setupWaitFrom_ = 0;  // unix time a step started waiting for VRChat or the body calibration
+  double setupWaitFrom_ = 0;  // unix time a step started waiting for the body calibration
   float setupHeight_ = 175;
   void Bases();
   void BaseChannelControls(const viewer::Base& base);

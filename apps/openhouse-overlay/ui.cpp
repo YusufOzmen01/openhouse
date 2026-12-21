@@ -218,9 +218,7 @@ Ui::Ui(int port) : client_(port) {
     if (p == "confirm") { offered_ = true; confirm_ = true; }  // the confirmation popup instead of the first one
     if (p == "estimation-intro") estimationIntro_ = true;
     if (p == "estimation-setup") setupStep_ = 0, setupOpen_ = true;
-    // the VRChat step, with its data in, or still waiting past the minute
-    if (p == "estimation-setup-vrchat") setupStep_ = 1, setupMode_ = 0, setupOpen_ = true;
-    if (p == "estimation-setup-waiting") setupStep_ = 1, setupMode_ = 0, setupOpen_ = true, setupWaitFrom_ = 1;
+    if (p == "estimation-setup-vrchat" || p == "estimation-setup-waiting") setupStep_ = 1, setupOpen_ = true;
     page_ = p.rfind("estimation", 0) == 0 ? Page::Estimation : p == "devices" ? Page::Devices : p == "bases" ? Page::Bases : p == "dongles" ? Page::Dongles : p == "map" ? Page::Map
           : p == "settings" ? Page::Settings : p == "debug" ? Page::Debug : p == "about" ? Page::About : Page::Overview;
   }
@@ -1932,12 +1930,8 @@ std::vector<const Device*> Trackers(const State& s) {
     if (d.role == "tracker" && Live(d)) out.push_back(&d);
   return out;
 }
-std::string RoleOf(const json& st, const std::string& serial);
-// From VRChat, only the trackers it gave a role.
-std::vector<const Device*> ShownTrackers(const State& s, const json& st) {
-  auto out = Trackers(s);
-  if (FromVrchat(st)) out.erase(std::remove_if(out.begin(), out.end(), [&](const Device* d) { return RoleOf(st, d->serial).empty(); }), out.end());
-  return out;
+std::string RoleSource(const json& st, const std::string& serial) {
+  return st.value("trackerRoleSources", json::object()).value(serial, std::string());
 }
 ImU32 Col(const ImVec4& c, float alpha = 1) { return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * alpha)); }
 ImVec4 Mix(const ImVec4& a, const ImVec4& b, float t) {
@@ -1991,23 +1985,17 @@ void Ui::UpdateMotion(const State& s) {
   }
 }
 
-void Ui::RoleCombo(const State& s, const Device& d, float width) {
-  const json st = Settings(s);
-  const std::string mine = RoleOf(st, d.serial);
+void Ui::RoleCombo(const Device& d, float width, const std::string& mine, bool manual, bool conflict) {
   ImGui::SetNextItemWidth(width);
   ImGui::PushID(d.serial.c_str());
   const auto choose = [&](const std::string& role) {
     Send(json{{"cmd", "setBodyRole"}, {"serial", d.serial}, {"role", role}}.dump(), lh::i18n::Fmt(TR("Role of %s"), DeviceName(d).c_str()));
   };
   if (ImGui::BeginCombo("##role", RoleText(mine))) {
-    if (ImGui::Selectable(TR("No role"), mine.empty())) choose("");
-    for (const auto& r : RoleChoices()) {
-      // a role another connected tracker has is greyed out
-      const bool taken = std::any_of(s.devices.begin(), s.devices.end(), [&](const Device& o) {
-        return o.serial != d.serial && Live(o) && RoleOf(st, o.serial) == r.wire;
-      });
-      if (ImGui::Selectable(r.text, mine == r.wire, taken ? ImGuiSelectableFlags_Disabled : 0)) choose(r.wire);
-    }
+    if (ImGui::Selectable(TR("Automatic"), !manual)) choose("");
+    if (ImGui::Selectable(TR("No role"), manual && mine.empty() && !conflict)) choose("none");
+    for (const auto& r : RoleChoices())
+      if (ImGui::Selectable(r.text, manual && mine == r.wire)) choose(r.wire);
     ImGui::EndCombo();
   }
   ImGui::PopID();
@@ -2016,7 +2004,7 @@ void Ui::RoleCombo(const State& s, const Device& d, float width) {
 // One tracker: a glow that follows how much it moves, its name, what it's doing and its role.
 bool Ui::TrackerRow(const State& s, const Device& d, float width) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), h = std::max(ImGui::GetFrameHeight(), lh * 2) + fs * 0.7f;
+  const float fs = ImGui::GetFontSize(), lh = ImGui::GetTextLineHeight(), h = ImGui::GetFrameHeight() + lh + fs * 0.7f;
   const float level = float(motion_[d.serial].level);
   const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + width, a.y + h);
   const float r = fs * 0.45f;
@@ -2030,16 +2018,21 @@ bool Ui::TrackerRow(const State& s, const Device& d, float width) {
   dl->AddCircleFilled(lc, fs * (0.5f + 0.35f * level), Col(kBlue, 0.12f + 0.3f * level), 24);
   dl->AddCircleFilled(lc, fs * 0.3f, Col(Mix(ImVec4(0.30f, 0.33f, 0.40f, 1), kBlue, level)), 20);
   const json st = Settings(s);
-  const std::string role = RoleOf(st, d.serial);
+  const std::string source = RoleSource(st, d.serial);
+  const char* label = source == "Manual" ? TR("Manual") : source == "Detected" ? TR("Detected")
+                      : source.empty() ? TR("Automatic") : source.c_str();
   const float comboW = std::min(fs * 10.5f, width * 0.42f);
   const float tx = a.x + fs * 2.1f, ty = a.y + (h - lh * 2) / 2;
   dl->PushClipRect(a, ImVec2(b.x - comboW - fs, b.y), true);
-  dl->AddText(ImVec2(tx, ty), Col(ImVec4(0.93f, 0.94f, 0.97f, 1)), DeviceName(d).c_str());
   const json unused = st.value("bodyRoles", json::object());
+  const bool conflict = unused.contains(d.serial);
+  std::string title = DeviceName(d);
+  if (conflict || d.holdLeft > 0) title += "  " + d.serial;
+  dl->AddText(ImVec2(tx, ty), Col(ImVec4(0.93f, 0.94f, 0.97f, 1)), title.c_str());
   std::string sub = d.serial;
   ImVec4 subCol(0.58f, 0.61f, 0.68f, 1);
   if (const auto u = unused.find(d.serial); u != unused.end() && u->is_object()) {
-    sub = lh::i18n::Fmt(TR("Not used, %s has this role"), u->value(NOTR("unusedBy"), std::string()).c_str());
+    sub = std::string(RoleText(u->value("role", std::string()))) + " - " + lh::i18n::Fmt(TR("Not used, %s has this role"), u->value(NOTR("unusedBy"), std::string()).c_str());
     subCol = kWarn;
   } else if (d.holdLeft > 0) {
     sub = TR("Covered, estimated");
@@ -2054,19 +2047,13 @@ bool Ui::TrackerRow(const State& s, const Device& d, float width) {
   const bool hovered = ImGui::IsItemHovered();
   ImGui::PopID();
   ImGui::SameLine(0, 0);
-  ImGui::SetCursorScreenPos(ImVec2(b.x - comboW - fs * 0.5f, a.y + (h - ImGui::GetFrameHeight()) / 2));
-  if (FromVrchat(st)) {
-    // set by VRChat: shown, not picked
-    const char* text = RoleText(role);
-    ImGui::SetCursorScreenPos(ImVec2(b.x - fs * 0.5f - ImGui::CalcTextSize(text).x, a.y + (h - lh) / 2));
-    ImGui::TextColored(kGood, "%s", text);
-  } else {
-    RoleCombo(s, d, comboW);
-  }
+  const float x = b.x - comboW - fs * 0.5f;
+  dl->AddText(ImVec2(x, a.y + fs * 0.25f), Col(kBlue), label);
+  ImGui::SetCursorScreenPos(ImVec2(x, a.y + lh + fs * 0.35f));
+  RoleCombo(d, comboW, RoleOf(st, d.serial), source == "Manual", conflict);
   const bool comboHovered = ImGui::IsItemHovered();
   ImGui::SetCursorScreenPos(ImVec2(a.x, b.y + fs * 0.35f));
   ImGui::Dummy(ImVec2(0, 0));
-  (void)role;
   return hovered || comboHovered;
 }
 
@@ -2144,15 +2131,8 @@ void Ui::Readiness(const State& s) {
   if (const json unused = st.value("bodyRoles", json::object()); unused.is_object() && !unused.empty())
     lines.push_back({false, true, TR("Two trackers share a role")});
   const json vr = VrchatStatus(st);
-  if (FromVrchat(st)) {
-    if (!vr.value("found", false)) lines.push_back({false, true, TR("VRChat's logs not found")});
-    else if (vr.value("calibratedAt", 0.0) > 0)
-      lines.push_back({true, false, lh::i18n::Fmt(TR("Calibrated in VRChat %s"), Ago(vr.value("calibratedAt", 0.0)).c_str())});
-    else {
-      lines.push_back({false, true, TR("Calibrate FBT in VRChat")});
-      lines.push_back({false, true, TR("If you're having problems, check if IK Debug is enabled in Settings > Tracking & IK > IK Debug Logging")});
-    }
-  }
+  if (FromVrchat(st) && vr.value("calibratedAt", 0.0) > 0)
+    lines.push_back({true, false, lh::i18n::Fmt(TR("Calibrated in VRChat %s"), Ago(vr.value("calibratedAt", 0.0)).c_str())});
   const json cal = st.value("bodyCalibration", json::object());
   if (cal.contains("legs")) lines.push_back({true, false, TR("Legs measured")});
   else lines.push_back({false, true, TR("Stand up straight once to measure your legs")});
@@ -2251,14 +2231,15 @@ void Ui::Estimation() {
   const bool wide = avail > fs * 52;   // at 200 % the same window is half as wide in text, so it stacks
   const float gap = ImGui::GetStyle().ItemSpacing.x;
   const float left = wide ? avail * 0.56f : avail;
-  const auto trackers = ShownTrackers(s, Settings(s));
+  const auto trackers = Trackers(s);
   std::string hovered;
 
   ImGui::BeginGroup();
   BeginPanel("trackers", ImVec2(left, 0));
   PanelTitle(TR("TRACKERS"));
+  DetectionControls(s);
   if (trackers.empty())
-    ImGui::TextDisabled("%s", FromVrchat(Settings(s)) ? TR("Waiting for VRChat calibration") : TR("Turn your trackers on to see them here"));
+    ImGui::TextDisabled("%s", TR("Turn your trackers on to see them here"));
   else {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.61f, 0.68f, 1));
     ImGui::TextUnformatted(TR("Move a tracker to find it, it lights up here."));
@@ -2327,7 +2308,7 @@ void Ui::Estimation() {
     if (!wide) ImGui::Spacing();
     const json opts = Settings(s);
     if (FromVrchat(opts) && opts.value("bodyHeightSource", std::string()) == "VRChat")
-      ImGui::Text("%s", lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), opts.value("bodyHeightCm", 0.0)).c_str());
+      ImGui::Text("%s", lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), opts.value(NOTR("bodyHeightCm"), 0.0)).c_str());
     else
       slider("bodyHeightCm", TR("Your height"), TR("Sizes your shoulders and arms. It's measured when you stand up straight in VR"),
            120, 220, TR("%.0f cm"), 175, 1);
@@ -2336,7 +2317,6 @@ void Ui::Estimation() {
   ImGui::Spacing();
   if (ImGui::Button(TR("Run the setup again"))) {
     setupStep_ = 0;
-    setupMode_ = -1;
     setupOpen_ = true;
   }
   ImGui::SameLine();
@@ -2394,7 +2374,17 @@ void Ui::EstimationIntro() {
   ImGui::PopStyleVar();
 }
 
-// The guided setup right after turning it on: roles, height, done.
+void Ui::DetectionControls(const State& s) {
+  const json detection = Settings(s).value("roleDetection", json::object());
+  const auto status = detection.value("status", std::string());
+  if (status == "sampling") {
+    ImGui::ProgressBar(float(detection.value("elapsed", 0.0) / 5), ImVec2(-1, 0), TR("Stand up straight and still"));
+    return;
+  }
+  if (status == "uncertain") ImGui::TextWrapped("%s", TR("Some roles are uncertain. Try again or pick them below."));
+  if (ImGui::Button(TR("Detect again"))) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Stand up straight and still"));
+}
+
 void Ui::EstimationSetup() {
   const char* id = NOTR("##estimation-setup");
   const State& s = client_.Current();
@@ -2412,13 +2402,8 @@ void Ui::EstimationSetup() {
   if (ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                                              ImGuiWindowFlags_NoScrollbar)) {
     UpdateMotion(s);
-    // From VRChat: how, VRChat's calibration, done. By hand: how, roles, height, legs, done.
-    const int kSteps = setupMode_ == 1 ? 5 : 3;
-    // which page a step is
-    enum Page { kHow, kVrchat, kRoles, kHeight, kLegs, kDone };
-    const Page page = setupStep_ == 0 ? kHow
-                      : setupMode_ == 0 ? (setupStep_ == 1 ? kVrchat : kDone)
-                      : setupStep_ == 1 ? kRoles : setupStep_ == 2 ? kHeight : setupStep_ == 3 ? kLegs : kDone;
+    enum Page { kHeight, kRoles, kLegs, kDone, kSteps };
+    const int page = setupStep_;
     // the steps as dots along the top
     {
       ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -2430,7 +2415,7 @@ void Ui::EstimationSetup() {
         if (i <= setupStep_) dl->AddCircleFilled(c, r, Col(kBlue), 16);
         else dl->AddCircle(c, r, Col(kOff), 16, fs * 0.1f);
       }
-      ImGui::Dummy(ImVec2(step * kSteps, r * 2));
+      ImGui::Dummy(ImVec2(step * float(kSteps), r * 2));
       ImGui::SameLine(0, fs);
       ImGui::TextDisabled("%s", lh::i18n::Fmt(TR("Step %d of %d"), setupStep_ + 1, kSteps).c_str());
     }
@@ -2447,121 +2432,38 @@ void Ui::EstimationSetup() {
       ImGui::PopTextWrapPos();
       ImGui::Spacing();
     };
-    const json vr = VrchatStatus(st);
     const json cal = st.value("bodyCalibration", json::object());
-    bool canGoOn = true;
-    // a big choice, as the installer's tiles: title, a line under it, a tag in the corner
-    const auto choice = [&](const char* title, const char* line, const char* tag, bool picked, ImVec4 tint, float w) {
-      const ImVec2 a = ImGui::GetCursorScreenPos(), size(w, fs * 7);
-      ImGui::PushID(title);
-      const bool clicked = ImGui::InvisibleButton("##choice", size);
-      const bool hovered = ImGui::IsItemHovered();
-      ImGui::PopID();
-      ImDrawList* dl = ImGui::GetWindowDrawList();
-      const ImVec2 b(a.x + size.x, a.y + size.y);
-      dl->AddRectFilled(a, b, Col(tint, picked ? 0.30f : hovered ? 0.20f : 0.10f), fs * 0.5f);
-      dl->AddRect(a, b, Col(tint, picked || hovered ? 1.f : 0.5f), fs * 0.5f, 0, fs * (picked ? 0.14f : 0.08f));
-      ImGui::PushFont(nullptr, lh::ui::kTitleSize);
-      dl->AddText(ImVec2(a.x + fs, a.y + fs * 1.2f), Col(ImVec4(0.95f, 0.96f, 0.98f, 1)), title);
-      ImGui::PopFont();
-      dl->AddText(nullptr, 0, ImVec2(a.x + fs, a.y + fs * 3.4f), Col(ImVec4(0.70f, 0.73f, 0.80f, 1)), line, nullptr, w - fs * 2);
-      if (tag) {
-        const ImVec2 ts = ImGui::CalcTextSize(tag);
-        const ImVec2 ta(b.x - ts.x - fs * 1.2f, a.y + fs * 0.5f);
-        dl->AddRectFilled(ta, ImVec2(ta.x + ts.x + fs * 0.8f, ta.y + ts.y + fs * 0.3f), Col(tint, 0.85f), fs * 0.3f);
-        dl->AddText(ImVec2(ta.x + fs * 0.4f, ta.y + fs * 0.15f), Col(ImVec4(0.05f, 0.06f, 0.08f, 1)), tag);
-      }
-      return clicked;
-    };
-    const auto pick = [&](int mode) {
-      setupMode_ = mode;
-      Send(json{{"cmd", "set"}, {"key", "vrchatCalibration"}, {"value", mode == 0}}.dump(), TR("Roles from VRChat"));
-      setupStep_ = 1;
-      setupWaitFrom_ = UnixNow();
-    };
-    if (page == kHow) {
-      heading(TR("How should your body be set up?"), TR("Automatic takes your roles, height and legs from your FBT calibration in VRChat. Manual works anywhere."));
-      const bool found = vr.value("found", false);
-      const float w = (ImGui::GetContentRegionAvail().x - fs) / 2;
-      if (choice(TR("Automatic"), TR("From VRChat"), found ? TR("Recommended") : nullptr, setupMode_ == 0, kGood, w)) pick(0);
-      ImGui::SameLine(0, fs);
-      if (choice(TR("Manual"), TR("Pick roles yourself"), nullptr, setupMode_ == 1, kBlue, w)) pick(1);
-      ImGui::Spacing();
-      ImGui::PushTextWrapPos(0);
-      if (!found) ImGui::TextColored(kWarn, "%s", TR("VRChat's logs weren't found. Run VRChat once to use Automatic."));
-      ImGui::TextColored(kBlue, "%s", TR("Automatic needs IK Debug Logging turned on in VRChat."));
-      ImGui::TextDisabled("%s", TR("Settings > Tracking & IK > IK Debug Logging"));
-      ImGui::PopTextWrapPos();
-      canGoOn = setupMode_ >= 0;
-    } else if (page == kVrchat) {
-      const double at = vr.value("calibratedAt", 0.0);
-      const bool got = at > 0 && at >= setupWaitFrom_ - 1;
-      if (!vr.value("found", false)) {
-        heading(TR("Looking for VRChat"), nullptr);
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(kWarn, "%s", TR("VRChat's logs weren't found. Start VRChat, then calibrate FBT."));
-        ImGui::PopTextWrapPos();
-        canGoOn = false;
-      } else if (!got) {
-        heading(TR("Calibrate FBT in VRChat"), TR("Stand up straight in the T-pose and confirm the calibration in VRChat."));
-        const double waited = UnixNow() - setupWaitFrom_;
-        const int dots = int(waited * 2) % 4;
-        ImGui::TextColored(kBlue, "%s%s", TR("Waiting for VRChat"), std::string(size_t(dots), '.').c_str());
-        ImGui::Spacing();
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(waited > 60 ? kWarn : kBlue, "%s", TR("If you're having problems, check if IK Debug is enabled."));
-        ImGui::TextDisabled("%s", TR("Settings > Tracking & IK > IK Debug Logging"));
-        ImGui::PopTextWrapPos();
-        if (waited > 60) {
-          ImGui::Spacing();
-          ImGui::PushTextWrapPos(0);
-          ImGui::TextColored(kWarn, "%s", TR("Nothing from VRChat yet. Turn on IK Debug Logging, restart VRChat, then calibrate again."));
-          ImGui::PopTextWrapPos();
-          if (ImGui::Button(TR("Wait again"))) setupWaitFrom_ = UnixNow();
-          ImGui::SameLine();
-          if (ImGui::Button(TR("Set up manually"))) pick(1);
-        }
-        canGoOn = false;
-      } else {
-        heading(TR("Got your calibration from VRChat"), nullptr);
-        Dot(kGood, fs * 0.28f);
-        ImGui::TextUnformatted(TR("VRChat's data is coming in"));
-        const json roles = vr.value("roles", json::object());
-        for (const Device* d : Trackers(s)) {
-          const auto it = roles.find(d->serial);
-          if (it == roles.end()) continue;
-          Dot(kGood, fs * 0.28f);
-          ImGui::Text("%s: %s", DeviceName(*d).c_str(), RoleText(it->get<std::string>()));
-        }
-        if (vr.value("eyeHeight", 0.0) > 0) {
-          Dot(kGood, fs * 0.28f);
-          ImGui::TextUnformatted(lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), st.value("bodyHeightCm", 0.0)).c_str());
-        }
-        Dot(cal.contains("legs") ? kGood : kWarn, fs * 0.28f);
-        ImGui::TextUnformatted(cal.contains("legs") ? TR("Legs measured") : TR("Legs not measured, stand still when you calibrate"));
-      }
-    } else if (page == kRoles) {
-      heading(TR("Pick your tracker roles"), TR("Stand up straight and press Detect roles, or pick them yourself. Move a tracker to find it, it lights up in the list."));
-      if (ImGui::Button(TR("Detect roles"))) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Detect roles"));
+    const bool gameHeight = st.value("bodyHeightSource", std::string()) == "VRChat";
+    if (page == kRoles) {
+      heading(TR("Pick your tracker roles"), TR("Stand still facing forward with your headset on. You can change any role."));
+      DetectionControls(s);
       ImGui::Spacing();
       const auto trackers = Trackers(s);
       if (trackers.empty()) ImGui::TextColored(kWarn, "%s", TR("No trackers connected. Turn them on and they show up here."));
       for (const Device* d : trackers) TrackerRow(s, *d, ImGui::GetContentRegionAvail().x);
     } else if (page == kHeight) {
-      heading(TR("How tall are you?"), TR("This sizes your body. It doesn't have to be exact."));
-      ImGui::Spacing();
-      ImGui::PushFont(nullptr, lh::ui::kTitleSize);
-      ImGui::SetNextItemWidth(-1);
-      ImGui::SliderFloat("##height", &setupHeight_, 120, 220, TR("%.0f cm"));
-      ImGui::PopFont();
-      setupHeight_ = std::round(setupHeight_);
-      const float bw = fs * 3;
-      if (ImGui::Button("-", ImVec2(bw, 0))) setupHeight_ = std::max(120.f, setupHeight_ - 1);
-      ImGui::SameLine();
-      if (ImGui::Button("+", ImVec2(bw, 0))) setupHeight_ = std::min(220.f, setupHeight_ + 1);
-      if (const double measured = st.value("bodyHeightMeasuredCm", 0.0); measured > 0) {
-        ImGui::SameLine(0, fs);
-        if (ImGui::Button(lh::i18n::Fmt(TR("Use the measured %.0f cm"), measured).c_str())) setupHeight_ = float(measured);
+      bool vr = FromVrchat(st);
+      if (ImGui::Checkbox(TR("Roles from VRChat"), &vr))
+        Send(json{{"cmd", "set"}, {"key", "vrchatCalibration"}, {"value", vr}}.dump(), TR("Roles from VRChat"));
+      if (vr) ImGui::TextWrapped("%s", TR("Settings > Tracking & IK > IK Debug Logging"));
+      if (gameHeight) {
+        ImGui::Text("%s", lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), st.value(NOTR("bodyHeightCm"), 0.0)).c_str());
+      } else {
+        heading(TR("How tall are you?"), TR("This sizes your body. It doesn't have to be exact."));
+        ImGui::Spacing();
+        ImGui::PushFont(nullptr, lh::ui::kTitleSize);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderFloat("##height", &setupHeight_, 120, 220, TR("%.0f cm"));
+        ImGui::PopFont();
+        setupHeight_ = std::round(setupHeight_);
+        const float bw = fs * 3;
+        if (ImGui::Button("-", ImVec2(bw, 0))) setupHeight_ = std::max(120.f, setupHeight_ - 1);
+        ImGui::SameLine();
+        if (ImGui::Button("+", ImVec2(bw, 0))) setupHeight_ = std::min(220.f, setupHeight_ + 1);
+        if (const double measured = st.value("bodyHeightMeasuredCm", 0.0); measured > 0) {
+          ImGui::SameLine(0, fs);
+          if (ImGui::Button(lh::i18n::Fmt(TR("Use the measured %.0f cm"), measured).c_str())) setupHeight_ = float(measured);
+        }
       }
     } else if (page == kLegs) {
       heading(TR("Measure your legs"), TR("Stand up straight and still, then press Measure."));
@@ -2602,14 +2504,13 @@ void Ui::EstimationSetup() {
     ImGui::SameLine();
     ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - w);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.36f, 0.62f, 1));
-    ImGui::BeginDisabled(!canGoOn);
     if (ImGui::Button(setupStep_ + 1 < kSteps ? TR("Next") : TR("Done"), ImVec2(w, h))) {
-      if (page == kHeight)
+      if (page == kHeight && !gameHeight)
         Send(json{{"cmd", "set"}, {"key", "bodyHeightCm"}, {"value", std::lround(setupHeight_)}}.dump(), TR("Your height"));
+      if (page == kHeight) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Stand up straight and still"));
       if (++setupStep_ >= kSteps) ImGui::CloseCurrentPopup();
       setupWaitFrom_ = UnixNow();
     }
-    ImGui::EndDisabled();
     ImGui::PopStyleColor();
     ImGui::EndPopup();
   }

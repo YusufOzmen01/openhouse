@@ -40,7 +40,9 @@ The body roles are set on the [Tracker estimation](#tracker-estimation) page.
 ### Tracker estimation
 Keeps trackers that lose tracking, like when you're under a blanket or lying on them, and moves them with your body. Click **Enable** to turn it on. It tells you what it does first, then walks you through setting your tracker roles and your height.
 
-- **Trackers**: your connected trackers. Move one and it lights up in the list, so you know which one it is. Pick its role (chest, waist, an elbow, hand, knee or foot) next to it. Roles are saved by the tracker's serial in `tracker_roles.json`, so they follow the tracker when you swap them and they work on SteamVR, Monado and WiVRn. A role another connected tracker has is greyed out
+- **Trackers** shows each connected tracker's role and [assignment source](configuration.md#tracker-roles). Move a tracker to highlight its row. Pick a role to override any source, **No role** to exclude it, or **Automatic** to remove the override.
+- **Setup** works without VRChat. Check your height, wear your headset and stand still facing forward with your feet apart. Openhouse looks for about a second of stable tracking within five seconds. Keep trackers visible to the base stations. Use **Detect again** for uncertain matches or after swapping trackers. Manual choices survive a retry.
+- **Measure my legs** resolves missing roles before measuring. Stand straight with your waist and both foot trackers visible. **Roles from VRChat** optionally uses confirmed FBT calibration with IK Debug Logging enabled.
 - **Body**: which joints have a tracker and what's still missing. A tracker lights up on the body when it moves and turns yellow while it's covered
 - **Move covered body**: a covered chest, waist, knee or foot moves with the joint above it
 - **Move covered arms**: a covered elbow, wrist tracker or controller moves with the joint above it

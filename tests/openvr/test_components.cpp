@@ -7,6 +7,7 @@
 #include "openvr/raw_alignment.hpp"
 #include "openvr/steam_rooms.hpp"
 #include "openvr/vrchat_calibration.hpp"
+#include "openvr/tracker_roles.hpp"
 #include "runtime/room_map.hpp"
 #include <fstream>
 #include <set>
@@ -1431,7 +1432,7 @@ TEST(VrchatCalibration, ReadsTheLog) {
   EXPECT_EQ(VrchatSlotRole(13), lh::BodyRole::Waist);
   EXPECT_EQ(VrchatSlotRole(11), lh::BodyRole::LeftFoot);
   EXPECT_EQ(VrchatSlotRole(12), lh::BodyRole::RightFoot);
-  EXPECT_FALSE(VrchatSlotRole(20));
+  EXPECT_FALSE(VrchatSlotRole(22));
   EXPECT_TRUE(ParseVrchatLine("2026.12.18 19:03:11 Debug      -  [VRCTrackingManager] [IK Debug Log] Changed player height... "
                               "tracking scale:0.7169475 eye height:1.645867", c));
   EXPECT_NEAR(c.eyeHeight, 1.645867, 1e-6);
@@ -1480,4 +1481,54 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   EXPECT_TRUE(e.confirmed);
   EXPECT_EQ(e.slots.at("LHR-0AC3E7C8"), 11);
   fs::remove_all(dir);
+}
+
+TEST(TrackerRoles, SteamAssignments) {
+  using lh::openvr::SteamTrackerRole;
+  using R = lh::BodyRole;
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_LeftWrist"), R::LeftHand);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_RightAnkle"), R::RightFoot);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_RightKnee"), R::RightKnee);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_LeftElbow"), R::LeftElbow);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_Waist"), R::Waist);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_Camera"), R::None);
+  EXPECT_EQ(SteamTrackerRole(""), R::None);
+}
+
+// Anonymized fields from XPC's Standable 3.1.0 Beta 3 profile and VRChat IK debug lines.
+TEST(TrackerRoles, StandableAndVrchat) {
+  using namespace lh::openvr;
+  using R = lh::BodyRole;
+  const auto path = std::filesystem::temp_directory_path() / "lh_test_dm_devices.json";
+  std::filesystem::remove(path);
+  EXPECT_TRUE(StandableRoles(path).empty());
+  for (const char* invalid : {"{", "[]", "null", R"({"tracker":{"role":"3","deviceType":0,"id":"tracker"}})"}) {
+    std::ofstream(path) << invalid;
+    EXPECT_TRUE(StandableRoles(path).empty());
+  }
+  std::ofstream(path) << R"({
+    "LHR-A":{"deviceType":0,"id":"LHR-A","lockRole":false,"role":3},
+    "LHR-B":{"deviceType":0,"id":"LHR-B","role":9},
+    "LHR-C":{"deviceType":0,"id":"LHR-C","role":10},
+    "LHR-D":{"deviceType":0,"id":"LHR-D","role":7},
+    "LHR-E":{"deviceType":0,"id":"LHR-E","role":15},
+    "LHR-F":{"deviceType":0,"id":"LHR-F","role":13},
+    "LHR-G":{"deviceType":0,"id":"LHR-G","role":5},
+    "LHR-H":{"deviceType":0,"id":"LHR-H","role":2},
+    "unknown":{"deviceType":0,"id":"unknown","role":32},
+    "controller":{"deviceType":3,"id":"controller","role":5},
+    "headset":{"deviceType":1,"id":"headset","role":2},
+    "proxy":{"deviceType":0,"id":"LHR-A","role":3},
+    "bad":false
+  })";
+  const lh::runtime::BodyRoles expected{{"LHR-A", R::Waist}, {"LHR-B", R::LeftFoot}, {"LHR-C", R::RightElbow},
+      {"LHR-D", R::LeftKnee}, {"LHR-E", R::RightFoot}, {"LHR-F", R::RightKnee}, {"LHR-G", R::LeftElbow}, {"LHR-H", R::Chest}};
+  EXPECT_EQ(StandableRoles(path), expected);
+  std::filesystem::remove(path);
+  VrchatCalibration event;
+  for (const char* assignment : {"LHR-A as 13", "LHR-B as 11", "LHR-C as 19", "LHR-D as 20",
+                                 "LHR-E as 12", "LHR-F as 21", "LHR-G as 18", "LHR-H as 24"})
+    ASSERT_TRUE(ParseVrchatLine(std::string("[IK Debug Log] [Steam] Avatar calibration for tracker: ") + assignment + " (primary)", event));
+  EXPECT_FALSE(ParseVrchatLine("[IK Debug Log] [Steam] Avatar calibration for tracker: LHR-G as 22 (secondary)", event));
+  for (const auto& [serial, role] : expected) EXPECT_EQ(VrchatSlotRole(event.slots.at(serial)), role);
 }

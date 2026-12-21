@@ -349,7 +349,7 @@ class Session {
   virtual void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) {
     (void)trackers; (void)controllers; (void)seconds; (void)body; (void)arms;
   }
-  // Serial -> body role (tracker_roles.json), for SetHoldCovered's
+  // Serial -> resolved body role, for SetHoldCovered's
   // body and arms. A controller with none set is its left or right hand.
   virtual void SetBodyRoles(const std::map<std::string, BodyRole>& roles) { (void)roles; }
   // The host's headset when it isn't one of ours (a streamed headset under SteamVR), in the session frame (worldFromHead), or
@@ -366,8 +366,8 @@ class Session {
   virtual std::string BodyCalibration() const { return {}; }
   virtual int BodyCalibrationVersion() const { return 0; }
   virtual void LoadBodyCalibration(const std::string& json) { (void)json; }
-  // Body roles guessed from where the lit trackers are against the headset (ours or SetHostHead's), standing: the
-  // lowest pair the feet, then knees, waist, chest and elbows by height, left and right by the head's facing. Empty
+  // Body roles guessed from where the lit trackers are against the headset (ours or SetHostHead's), standing: by
+  // body height and facing, skipping known assignments and ambiguous matches. Empty
   // without a headset or trackers.
   virtual std::map<std::string, BodyRole> GuessBodyRoles() const { return {}; }
   // Applied at once: devices that stop reading both kinds of base station go back to the

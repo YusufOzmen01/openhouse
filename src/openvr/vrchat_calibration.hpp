@@ -19,12 +19,17 @@
 
 namespace lh::openvr {
 
-// VRChat's tracker slots, as its log numbers them (read off calibrations: 11 the left foot, 12 the right, 13 the hips).
+// VRChat's tracker slots, as its log numbers them.
 inline std::optional<lh::BodyRole> VrchatSlotRole(int slot) {
   switch (slot) {
     case 11: return lh::BodyRole::LeftFoot;
     case 12: return lh::BodyRole::RightFoot;
     case 13: return lh::BodyRole::Waist;
+    case 18: return lh::BodyRole::LeftElbow;
+    case 19: return lh::BodyRole::RightElbow;
+    case 20: return lh::BodyRole::LeftKnee;
+    case 21: return lh::BodyRole::RightKnee;
+    case 24: return lh::BodyRole::Chest;
     default: return std::nullopt;
   }
 }
@@ -51,7 +56,7 @@ inline bool ParseVrchatLine(const std::string& line, VrchatCalibration& out) {
     out.eyeHeight = std::atof(line.c_str() + at + 11);
     return out.eyeHeight > 0;
   }
-  static const std::regex slot(R"(Avatar calibration for tracker: (\S+) as (\d+) \(primary\))");
+  static const std::regex slot(R"(Avatar calibration for tracker: (\S+) as (\d{1,3}) \(primary\))");
   std::smatch m;
   if (std::regex_search(line, m, slot)) {
     out.slots[m[1]] = std::atoi(m[2].str().c_str());
@@ -102,16 +107,17 @@ class VrchatLogWatcher {
     VrchatCalibration out;
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (now - lastScan_ > 10 || dirs_.empty()) {
+    if (now - lastScan_ > 10) {
       lastScan_ = now;
       dirs_ = VrchatLogDirectories();
     }
     fs::path newest;
     fs::file_time_type newestTime{};
     for (const auto& dir : dirs_)
-      for (const auto& e : fs::directory_iterator(dir, ec)) {
-        const std::string name = e.path().filename().string();
-        if (name.rfind("output_log_", 0) != 0 || e.path().extension() != ".txt") continue;
+      for (fs::directory_iterator it(dir, ec), end; it != end; it.increment(ec)) {
+        const auto& e = *it;
+        const auto name = e.path().filename().u8string();
+        if (name.rfind(u8"output_log_", 0) != 0 || e.path().extension() != ".txt") continue;
         const auto t = e.last_write_time(ec);
         if (newest.empty() || t > newestTime) newest = e.path(), newestTime = t;
       }
@@ -123,6 +129,7 @@ class VrchatLogWatcher {
       offset_ = file_.empty() ? size : 0;
       file_ = newest;
       partial_.clear();
+      pending_.reset();
       // started mid-session: the height it set earlier, from the last 4 MB
       if (offset_ > 0) {
         std::ifstream in(file_, std::ios::binary);
@@ -134,7 +141,7 @@ class VrchatLogWatcher {
         }
       }
     }
-    if (size < offset_) offset_ = 0;
+    if (size < offset_) offset_ = 0, partial_.clear(), pending_.reset();
     if (size > offset_) {
       std::ifstream in(file_, std::ios::binary);
       in.seekg(std::streamoff(offset_));
