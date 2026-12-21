@@ -3079,19 +3079,65 @@ TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
     d.pose.result = TrackingResult::RunningOk;
     d.pose.worldFromImu.position = {0, 1, 0};
   }
-  for (bool ambiguous : {true, false}) {
-    if (!ambiguous) devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  enum Scenario { Foot, Ambiguous, Offline, Disconnected, Disabled, Gone };
+  for (auto scenario : {Foot, Ambiguous, Offline, Disconnected, Disabled, Gone}) {
+    SCOPED_TRACE(scenario);
+    auto trackers = devices;
+    if (scenario == Foot) trackers[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
     RoleDetection window;
     BodyRoles result;
     for (int tick = 0; tick <= 16; ++tick) {
       const double now = tick * 0.1;
-      for (auto& d : devices) d.pose.hostTime = now;
-      devices[0].pose.valid = tick <= 10;
-      devices[1].pose.valid = tick != 5;
-      EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == 16);
+      if (tick == 11) {
+        if (scenario == Offline) trackers[0].connected = false;
+        if (scenario == Disconnected) trackers[0].pose.state = TrackingState::Disconnected;
+        if (scenario == Disabled) trackers[0].enabled = false;
+        if (scenario == Gone) trackers.erase(trackers.begin());
+      }
+      for (auto& d : trackers) {
+        d.pose.hostTime = now;
+        d.pose.valid = d.serial == "late" ? tick != 5 : tick <= 10;
+      }
+      EXPECT_EQ(window.Update(now, trackers, head, {}, 1.75, result), tick == 16);
     }
-    if (ambiguous) EXPECT_TRUE(result.empty());
-    else EXPECT_EQ(result, (BodyRoles{{"first", BodyRole::Waist}, {"late", BodyRole::LeftFoot}}));
+    if (scenario == Ambiguous) EXPECT_TRUE(result.empty());
+    else if (scenario == Foot) EXPECT_EQ(result, (BodyRoles{{"first", BodyRole::Waist}, {"late", BodyRole::LeftFoot}}));
+    else EXPECT_EQ(result, (BodyRoles{{"late", BodyRole::Waist}}));
+  }
+}
+
+TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  std::vector<DeviceUpdate> devices(3);
+  devices[0].serial = "waist";
+  devices[1].serial = "left";
+  devices[2].serial = "right";
+  devices[0].pose.worldFromImu.position = {0, 1, 0};
+  devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  for (auto& d : devices) {
+    d.connected = d.pose.valid = true;
+    d.pose.state = TrackingState::Tracking;
+    d.pose.result = TrackingResult::RunningOk;
+  }
+  enum Scenario { Dropout, Motion, Lost, Intermittent };
+  for (auto scenario : {Dropout, Motion, Lost, Intermittent}) {
+    SCOPED_TRACE(scenario);
+    RoleDetection window;
+    BodyRoles result;
+    const int finish = scenario == Lost ? 11 : scenario == Intermittent ? 50 : 21;
+    for (int tick = 0; tick <= finish; ++tick) {
+      const double now = tick * 0.1;
+      for (auto& d : devices) d.pose.hostTime = now;
+      auto& right = devices[2].pose;
+      right.valid = tick != 5 && !(scenario == Dropout && tick == 10) && !(scenario == Lost && tick >= 10) &&
+                    !(scenario == Intermittent && tick % 5 == 0);
+      right.worldFromImu.position = {0.15, 0.1, scenario == Motion && tick == 10 ? 0.1 : 0.0};
+      EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == finish);
+    }
+    BodyRoles expected{{"waist", BodyRole::Waist}, {"left", BodyRole::LeftFoot}};
+    if (scenario == Dropout || scenario == Motion) expected["right"] = BodyRole::RightFoot;
+    EXPECT_EQ(result, expected);
   }
 }
 

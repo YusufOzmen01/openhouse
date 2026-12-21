@@ -3166,7 +3166,7 @@ class Provider : public IServerTrackedDeviceProvider {
     g_experimentalFingers = flag(f, "experimentalIndexFingers", false);
     vrchatCalibration_ = f.contains("vrchatCalibration") && f["vrchatCalibration"].is_boolean()
                              ? std::optional<bool>(f["vrchatCalibration"].get<bool>()) : std::nullopt;
-    if (vrchatCalibration_ == false && vrchatLog_.Found()) vrchatLog_ = {};
+    if (vrchatCalibration_ == false) vrchatLog_ = {};
     applied_ = {{"positionSmoothingMs", position * 1000}, {"rotationSmoothingMs", rotation * 1000},
                 {"predictWithAcceleration", acceleration}, {"holdCoveredTrackers", holdCovered},
                 {"holdCoveredControllers", holdControllers}, {"holdCoveredSeconds", holdSeconds},
@@ -3300,7 +3300,10 @@ class Provider : public IServerTrackedDeviceProvider {
       hostSerials[serial] = tracker.Info().hostSerial;
       if (const auto it = file.find(serial); it != file.end() && it->is_string()) {
         const auto role = BodyRoleFromName(it->get<std::string>());
-        if (role != R::None || *it == "none") manual[serial] = role;
+        if (role != R::None || *it == "none") {
+          manual[serial] = role;
+          continue;
+        }
       }
       // The one-second settings refresh also picks up changes in SteamVR's Manage Trackers.
       if (steamvrHost_ && VRSettings()) {

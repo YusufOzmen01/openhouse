@@ -98,7 +98,7 @@ inline std::vector<std::filesystem::path> VrchatLogDirectories() {
   return out;
 }
 
-// Follows the newest log from where it was when first seen (what's already in it is an old session's).
+// Skip calibrations already on disk when watching starts, including after an opt-out.
 class VrchatLogWatcher {
  public:
   // New lines since the last call, parsed: calibrating when calibration opens; confirmed, with the slots last given,
@@ -107,7 +107,8 @@ class VrchatLogWatcher {
     VrchatCalibration out;
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (now - lastScan_ > 10) {
+    const bool initial = !lastScan_;
+    if (initial || now - *lastScan_ >= (dirs_.empty() ? 1 : 10)) {
       lastScan_ = now;
       dirs_ = VrchatLogDirectories();
     }
@@ -126,7 +127,7 @@ class VrchatLogWatcher {
     if (ec) return out;
     if (newest != file_) {
       // a log that appears while running is VRChat starting: read it from the top
-      offset_ = file_.empty() ? size : 0;
+      offset_ = initial ? size : 0;
       file_ = newest;
       partial_.clear();
       pending_.reset();
@@ -165,7 +166,6 @@ class VrchatLogWatcher {
           std::erase_if(pending_->slots, [slot](const auto& entry) { return entry.second == slot; });
           pending_->slots[serial] = slot;
         }
-        lastLine_ = now;
       }
       partial_.erase(0, start);
     }
@@ -179,7 +179,7 @@ class VrchatLogWatcher {
   uintmax_t offset_ = 0;
   std::string partial_;
   std::optional<VrchatCalibration> pending_;
-  double lastScan_ = -1e9, lastLine_ = 0;
+  std::optional<double> lastScan_;
 };
 
 }  // namespace lh::openvr

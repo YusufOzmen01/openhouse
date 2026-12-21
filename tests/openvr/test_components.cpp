@@ -1438,7 +1438,7 @@ TEST(VrchatCalibration, ReadsTheLog) {
   EXPECT_NEAR(c.eyeHeight, 1.645867, 1e-6);
 }
 
-// The watcher: an old log is read from its end; a calibration's slots come out once they stop.
+// Only a log already present at startup is read from its end.
 TEST(VrchatCalibration, FollowsTheNewestLog) {
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / "lh_vrchat_log_test";
@@ -1451,19 +1451,37 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   setenv("HOME", (dir / "home").c_str(), 1);
   const fs::path logs = dir / "home" / ".local/share/Steam/steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
 #endif
+  lh::openvr::VrchatLogWatcher split, whole, emptyDir;
+  EXPECT_FALSE(split.Poll(0).calibrating);
+  EXPECT_FALSE(whole.Poll(0).calibrating);
+  EXPECT_FALSE(split.Found());
   fs::create_directories(logs);
+  EXPECT_FALSE(emptyDir.Poll(0).calibrating);
+  EXPECT_TRUE(emptyDir.Found());
+  const auto file = logs / "output_log_2026-12-18_18-54-07.txt";
   {
-    std::ofstream old(logs / "output_log_2026-12-18_18-54-07.txt");
+    std::ofstream old(file);
     old << "x [IK Debug Log] Changed player height... tracking scale:1 eye height:1.70\n";
-    old << "x [IK Debug Log] Calibrating trackers...\n";  // an old one: not this session's
+    old << "x [IK Debug Log] Calibrating trackers...\n";
+    old << "x [IK Debug Log] [Steam] Avatar calibration for tracker: A as 20 (primary)\n";
+  }
+  EXPECT_TRUE(split.Poll(1).calibrating);
+  std::ofstream(file, std::ios::app) << "x [IK Debug Log] Restore tracking...\n";
+  for (auto* watcher : {&split, &whole, &emptyDir}) {
+    const auto event = watcher->Poll(1.5);
+    EXPECT_TRUE(event.confirmed);
+    EXPECT_EQ(event.slots, (std::map<std::string, int>{{"A", 20}}));
+    EXPECT_FALSE(watcher->Poll(2).confirmed);
   }
   lh::openvr::VrchatLogWatcher w;
   auto e = w.Poll(0);
   EXPECT_TRUE(w.Found());
   EXPECT_FALSE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_TRUE(e.slots.empty());
   EXPECT_NEAR(e.eyeHeight, 1.70, 1e-9);
   {
-    std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
+    std::ofstream more(file, std::ios::app);
     more << "x [IK Debug Log] Calibrating trackers...\n";
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 12 (primary)\n";
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: A as 20 (primary)\n";
@@ -1475,7 +1493,7 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   EXPECT_TRUE(e.slots.empty());
   {
     // confirmed: the parts again, then tracking restored
-    std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
+    std::ofstream more(file, std::ios::app);
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 11 (primary)\n";
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: B as 20 (primary)\n";
     more << "x [IK Debug Log] Restore tracking...\n";

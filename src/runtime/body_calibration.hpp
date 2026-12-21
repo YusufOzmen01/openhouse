@@ -130,7 +130,7 @@ struct RoleDetection {
   double start = 0, last = -1e9;
   std::optional<Eigen::Isometry3d> head;
   struct Sample {
-    double since, last;
+    double since;
     Eigen::Vector3d first, mean;
     int count;
   };
@@ -164,31 +164,33 @@ struct RoleDetection {
       head = headset;
       samples.clear();
     }
-    const double previous = last;
     last = now;
     const auto frame = StandingFrame(headset);
     bool recovering = false;
+    std::set<std::string> present;
     for (const auto& d : devices) {
-      if (d.role != DeviceRole::Tracker || stable.count(d.serial)) continue;
+      if (d.role != DeviceRole::Tracker || !d.enabled || !d.connected || d.pose.state == TrackingState::Disconnected) continue;
+      present.insert(d.serial);
+      if (stable.count(d.serial)) continue;
       const Eigen::Vector3d p = Eigen::Map<const Eigen::Vector3d>(d.pose.worldFromImu.position.data());
-      if (!frame || !lit(d) || !p.allFinite()) {
-        samples.erase(d.serial);
+      const auto prior = samples.find(d.serial);
+      if (!frame || !lit(d) || !p.allFinite() || (prior != samples.end() && (p - prior->second.first).norm() > 0.05)) {
+        // Give an interrupted sample one more tick to restart before matching the others.
+        if (samples.erase(d.serial) && !known.count(d.serial)) recovering = true;
         continue;
       }
-      auto& sample = samples.try_emplace(d.serial, Sample{now, previous, p, p, 0}).first->second;
-      if (sample.last != previous) sample = {now, previous, p, p, 0};
-      if ((p - sample.first).norm() > 0.05) {
-        samples.erase(d.serial);
-        continue;
-      }
-      sample.last = now;
+      auto& sample = samples.try_emplace(d.serial, Sample{now, p, p, 0}).first->second;
       sample.mean += (p - sample.mean) / ++sample.count;
       if (now - sample.since < 0.95) {
         if (!known.count(d.serial)) recovering = true;
         continue;
       }
       stable.emplace(d.serial, *frame * sample.mean);
+      samples.erase(d.serial);
     }
+    const auto gone = [&](const auto& entry) { return !present.count(entry.first); };
+    std::erase_if(samples, gone);
+    std::erase_if(stable, gone);
     const bool candidate = std::any_of(stable.begin(), stable.end(), [&](const auto& t) { return !known.count(t.first); });
     if (!timeout && (recovering || !candidate)) return false;
     for (const auto& [serial, role] : GuessStandingRoles({stable.begin(), stable.end()}, height, known)) result[serial] = role;
