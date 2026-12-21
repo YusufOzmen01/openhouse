@@ -120,8 +120,30 @@ struct DongleState {
   // Behind a NekoVR receiver's hub: the hub (its instance id) and the radio's port on it, its number ("Radio 3").
   std::string hub;
   int hubPort = 0;
+  struct WiredSync {
+    int id = 0, mode = 0, grid = 0, role = 0;
+    uint32_t base = 0, root = 0, used = 0, fallback = 0, failures = 0;
+    bool saved = false, backup = false, pending = false;
+  } wire;
   int syncMode = -1, syncRank = 0, syncPeers = 0;   // in step: -1 unknown, 0 on its own, 1 leading, 2 following (cmd 0x44)
   bool ReceiverRadio() const { return hubPort > 0 && SingleImageRadio(); }   // one of a NekoVR receiver's radios
+  int WiredId(const std::array<uint8_t, 61>& sync) const {
+    const auto* b = FirmwareBoard();
+    if (!ReceiverRadio() || !b || !b->tundra || std::memcmp(sync.data() + 34, "SW3\1", 4)) return 0;
+    const int id = sync[38];
+    return id == 1 || id == 3 || id == 4 ? id : 0;
+  }
+  // ReceiverRadios groups by USB hub. A single strap identifies only a radio.
+  static bool HasSw3Straps(const auto& radios) {
+    if (radios.size() != 3) return false;
+    unsigned ids = 0;
+    for (const auto& r : radios) {
+      const int id = r.state.wire.id;
+      if (id != 1 && id != 3 && id != 4) return false;
+      ids |= 1u << id;
+    }
+    return ids == ((1u << 1) | (1u << 3) | (1u << 4));
+  }
   void ReadBoardInfo(const std::array<uint8_t, 61>& info) {
     softdeviceVariant = info[6] != 0;
     board = info[57];
@@ -301,6 +323,7 @@ class Dongle {
   void StartChannelDiag(DiagMode mode);
   void StopChannelDiag();
   void ClearChannelDiag();
+  void SetHybrid(uint8_t id, uint32_t primary, uint32_t backup, bool enable, Done done);
   // Allowed hop channel mask (cmd 0x36, fw 0x002F+; at least 4 channels on fw 0x003A+, 5 before, 8 before 0x0030).
   void SetHome(uint16_t mask, Done done);
   // Firmware adaptive-hopping thresholds (cmd 0x30, fw 0x0034+, RAM only).

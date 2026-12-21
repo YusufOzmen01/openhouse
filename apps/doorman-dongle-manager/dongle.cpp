@@ -388,14 +388,31 @@ void Dongle::Poll(double now) {
     // Only a receiver's radios ask (their page shows it).
     bool receiverRadio = false;
     { std::lock_guard lock(mutex_); receiverRadio = state_.ReceiverRadio(); }
+    int wiredId = 0;
     if (receiverRadio && fwNow >= 0x0035) {
       const uint8_t read = 0;
       if (Command(0x44, &read, 1, &r) && r.data.size() >= 21) {
         std::lock_guard lock(mutex_);
+        if (!r.status) wiredId = state_.WiredId(r.data);
         state_.syncMode = r.data[0];
         state_.syncRank = r.data[1];
         state_.syncPeers = r.data[20];
       }
+    }
+    if (receiverRadio && fwNow >= 0x0035) {
+      const uint8_t read = 0xff;
+      DongleState::WiredSync w;
+      if (wiredId && Command(0x45, &read, 1, &r) && !r.status) {
+        const auto* b = r.data.data();
+        if (b[0] == 0x53 && b[1] == 1 && b[2] == wiredId && b[50] == 2 && b[51] == 3) {
+          w.id = b[2]; w.mode = b[3]; w.grid = b[4]; w.role = b[5];
+          w.base = Rd32(b + 30); w.root = Rd32(b + 34); w.used = Rd32(b + 38);
+          w.fallback = Rd32(b + 46); w.saved = b[52]; w.backup = b[53];
+          w.pending = b[54]; w.failures = Rd32(b + 55);
+        }
+      }
+      std::lock_guard lock(mutex_);
+      state_.wire = w;
     }
     if (fwNow >= 0x002C && Command(0x38, nullptr, 0, &r)) {   // the radios it remembers: [n][u32 per slot]
       std::lock_guard lock(mutex_);
@@ -1385,6 +1402,32 @@ void Dongle::Scan(Done done, int passes) {
       }
       done(ok && completed > 0, (ok && completed > 0) ? msg : "the dongle didn't answer the scan");
     }
+  });
+}
+
+// A 0x45 write is bound to the hardware strap, not the UI's USB port number.
+void Dongle::SetHybrid(uint8_t id, uint32_t primary, uint32_t backup, bool enable, Done done) {
+  Queue([=, this] {
+    uint8_t args[12] = {uint8_t(enable ? 6 : 0), 0x53, id};
+    for (int i = 0; i < 4; ++i) {
+      args[3+i] = uint8_t(primary >> (8*i));
+      args[7+i] = uint8_t(backup >> (8*i));
+    }
+    args[11] = 0xa5;
+    Reply r;
+    const uint8_t read = 0xff;
+    if (Snapshot().wire.id == id && Command(0x45, args, sizeof args, &r) && !r.status) {
+      for (int i = 0; i < 10; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (!Command(0x45, &read, 1, &r) || r.status) continue;
+        const auto* b = r.data.data();
+        if (b[51] == 3 && b[2] == id && b[3] == args[0] && !b[54] && bool(b[52]) == enable) {
+          if (done) done(true, TR("Saved on receiver"));
+          return;
+        }
+      }
+    }
+    if (done) done(false, TR("Setting unconfirmed. Check all three radios and retry."));
   });
 }
 

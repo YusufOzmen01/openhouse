@@ -341,6 +341,8 @@ bool DoormanDongle::TakeOpened() {
   for (int i = 0; i < kSlots; ++i) { frag_[i].clear(); packSeq_[i] = -1; }
   const uint8_t on = 1;
   Send(kCmdPacked, &on, 1);   // full stream reports; a dongle without it ignores the command and sends whole frames
+  sw3Master_ = sw3Id_ = 0;
+  sw3Until_ = -1;
   slotCount_ = 8;
   sentHome_ = -1;               // it may still have a home from before (until it's unplugged): told again
   haveSentTuning_ = false;
@@ -478,6 +480,17 @@ bool DoormanDongle::TakeChannels(ChannelReport* out) {
 
 bool DoormanDongle::TakesHome(int channels) const {
   return firmware_ >= 0x002F && channels >= DoormanMinHomeChannels(firmware_);
+}
+
+bool DoormanDongle::Sw3Active(double now, bool& hold) {
+  for (const auto& slot : slots_) {
+    if (!slot.active) continue;
+    sw3Until_ = now + 12.0;   // include live slots before identification completes
+    return true;
+  }
+  if (now >= sw3Until_) return false;
+  hold = true;
+  return true;
 }
 
 void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) {
@@ -858,6 +871,18 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
   } else if (r[0] == kCmdSync && syncSeq_ >= 0 && r[1] == (syncSeq_ & 0xff)) {
     syncSeq_ = -1;
     if (r[2] == 0 && n >= 3 + 34) OnSyncStatus(t, d);
+    // Use the existing sync poll. Board 25 covers all Tundra receivers.
+    uint32_t master = 0, base = 0;
+    int id = 0;
+    if (r[2] == 0 && n >= 3 + 47 && board_ == 25 && std::memcmp(d + 34, "SW3\1", 4) == 0) {
+      id = d[38];
+      std::memcpy(&master, d + 39, 4);
+      std::memcpy(&base, d + 43, 4);
+      if (!base || (id == 1) != (master == base)) master = 0;
+    }
+    if (master != sw3Master_ || id != sw3Id_) sw3Until_ = -1;
+    sw3Master_ = master;
+    sw3Id_ = id;
   } else if (r[0] == kCmdStats && r[2] == 0 && n >= 63 && statsSeq_ >= 0 && r[1] == (statsSeq_ & 0xff)) {
     Slot& s = slots_[statsSeq_ >> 8];
     statsSeq_ = -1;

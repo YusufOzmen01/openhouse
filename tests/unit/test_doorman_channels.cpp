@@ -27,6 +27,19 @@ TEST(DoormanChannelSettings, MHzMaskRoundTripAndValidation) {
   EXPECT_EQ(MHzArrayFromMask(mask), (nlohmann::json{2404, 2409, 2479}));
 }
 
+TEST(DoormanChannelSettings, StableReceiverOptInRoundTrip) {
+  lh::DoormanChannelPolicy policy;
+  nlohmann::json settings;
+  EXPECT_FALSE(ParsePolicy(settings).stableMultiReceiver);
+  policy.stableMultiReceiver = true;
+  WritePolicy(settings, policy);
+  EXPECT_EQ(ParsePolicy(settings), policy);
+  settings["doormanChannels"]["stableMultiReceiver"] = "true";
+  EXPECT_FALSE(ParsePolicy(settings).stableMultiReceiver);
+  WritePolicy(settings, {});
+  EXPECT_FALSE(settings.contains("doormanChannels"));
+}
+
 TEST(DoormanChannelSettings, PolicyJsonRoundTripAndCleanup) {
   lh::DoormanChannelPolicy p;
   p.globalBlacklist = uint16_t((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3));

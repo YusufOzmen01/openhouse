@@ -134,6 +134,10 @@ class DoormanDongle {
   // Reader thread. Starts opening the dongle's interfaces on a thread of its own (at most one
   // attempt every 2 s); Pump takes the dongle once they're open. True if open.
   bool Open(const DoormanDongleFound& found, double now);
+  // Reader thread. A zero master means this radio is outside a wired SW3 group.
+  uint32_t Sw3Master() const { return sw3Master_; }
+  int Sw3Id() const { return sw3Id_; }
+  bool Sw3Active(double now, bool& hold);
   bool IsOpen() const { return dev_ != nullptr; }   // reader thread
   void Pump(double now);   // reader thread: read/dispatch; closes the dongle on a read or write error
   void Close();            // detaches every tracker
@@ -360,6 +364,9 @@ class DoormanDongle {
   int liveSeq_[2] = {-1, -1};   // the live (0x29) requests in flight: slots 0-5 and 6-7
   uint8_t seq_ = 0;
   Slot slots_[kSlots];
+  uint32_t sw3Master_ = 0;
+  int sw3Id_ = 0;
+  double sw3Until_ = -1;
   std::vector<uint8_t> frag_[kSlots];   // a frame split over several stream reports, per slot
   int packSeq_[kSlots]{};
   std::atomic<int> firmware_{0};        // the dongle's firmware version (info), 0 until it says

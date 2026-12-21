@@ -108,6 +108,7 @@ def header(b):
         f'#define BANK_LAYOUT_VALVE {int(b["flash"] == "valve")}',
         f'#define BOARD_NORDIC_DFU {int(b["bootloader"] != "uf2")}',
         f'#define BOARD_PAIR_PAGE {b["pair_page"]}u',
+        f'#define BOARD_TUNDRA {int(bool(b.get("tundra")))}',
         f'#define BOARD_NEKO_SYNC {int(bool(b.get("sync")))}',
         f'#define BOARD_NEKO_RADIO {int(b["kind"] == "nekovr_radio")}',
         f'#define GPREGRET_UF2_DFU 0x{uf2:02X}',

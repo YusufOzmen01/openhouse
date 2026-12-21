@@ -195,7 +195,7 @@ void DoormanHomePlanner::PlanFresh(const std::vector<std::string>& dongles) {
   }
 }
 
-std::vector<uint16_t> DoormanHomePlanner::Homes(const std::vector<std::string>& dongles, double now) {
+std::vector<uint16_t> DoormanHomePlanner::Homes(const std::vector<std::string>& dongles, double now, bool hold) {
   change_.clear();
   if (dongles != order_ || policyDirty_) {
     const bool wasDirty = policyDirty_;
@@ -204,7 +204,7 @@ std::vector<uint16_t> DoormanHomePlanner::Homes(const std::vector<std::string>& 
     changedAt_ = now;
     if (wasDirty && change_.empty() && !dongles.empty())
       change_ = IsDefaultPolicy(policy_) && !policy_.fourWaySplit ? "channel policy reset to automatic" : "channel policy applied";
-  } else if (dongles.size() >= 2 && now - changedAt_ >= kSwapEvery) {
+  } else if (!hold && dongles.size() >= 2 && now - changedAt_ >= kSwapEvery) {
     int unpinnedCount = 0;
     for (const auto& s : order_) unpinnedCount += !dongles_[s].pinned;
     if (unpinnedCount >= 2 && unpinnedCount <= HomesMax()) Rebalance(now);

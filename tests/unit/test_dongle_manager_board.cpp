@@ -7,6 +7,44 @@ namespace {
 using openhouse::dongle::BoardName;
 using openhouse::dongle::DongleState;
 
+TEST(DongleManagerBoardTest, WiredSyncNeedsExactlyOneOfEachStrap) {
+  struct Radio { DongleState state; };
+  std::vector<Radio> group(3);
+  group[0].state.wire.id = 4;
+  group[1].state.wire.id = 1;
+  for (int id : {0, 1, 2, 3, 4, 5, 6, 7, 255}) {
+    group[2].state.wire.id = id;
+    EXPECT_EQ(DongleState::HasSw3Straps(group), id == 3);
+  }
+  group[2].state.wire.id = 3;
+  group.resize(4);
+  EXPECT_FALSE(DongleState::HasSw3Straps(group));
+  group.resize(2);
+  EXPECT_FALSE(DongleState::HasSw3Straps(group));
+}
+
+TEST(DongleManagerBoardTest, WiredSyncNeedsTundraFirmwareAndKnownStraps) {
+  DongleState state;
+  state.softdeviceVariant = true;
+  state.board = 25;
+  state.hubPort = 4;
+  ASSERT_TRUE(state.Tundra());
+  EXPECT_EQ(lh::doorman_boards::ZipName(*state.FirmwareBoard()), "tundra.zip");
+  std::array<uint8_t, 61> sync{};
+  sync[38] = 1;
+  EXPECT_EQ(state.WiredId(sync), 0);
+  std::memcpy(sync.data() + 34, "SW3\1", 4);
+  for (int id = 0; id < 8; ++id) {
+    sync[38] = uint8_t(id);
+    EXPECT_EQ(state.WiredId(sync), (id == 1 || id == 3 || id == 4) ? id : 0);
+  }
+  sync[38] = 1;
+  for (int board : {23, 24}) {
+    state.board = board;
+    EXPECT_EQ(state.WiredId(sync), 0);
+  }
+}
+
 TEST(DongleManagerBoardTest, Recv33UsesItsOwnBankUpdatePackage) {
   std::array<uint8_t, 61> info{};
   info[57] = 9;

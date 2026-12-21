@@ -64,7 +64,8 @@ class DoormanHomePlanner {
 
   // Each dongle's home now, for `dongles` (serials, in the order homes are handed out). A new set
   // of dongles or a policy change replans from scratch.
-  std::vector<uint16_t> Homes(const std::vector<std::string>& dongles, double now);
+  // Hold adaptive moves only while an isolated SW3 keeps its channel boundaries.
+  std::vector<uint16_t> Homes(const std::vector<std::string>& dongles, double now, bool hold = false);
   // A channel report: the mask the dongle hops on and its loss % per channel over its last 2 s
   // round (channels it didn't poll read 0: only those in `mask` count).
   void Observe(const std::string& dongle, uint16_t mask, const std::array<uint8_t, kDoormanChannels>& loss, double now);

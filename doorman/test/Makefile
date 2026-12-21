@@ -14,8 +14,13 @@ HDRS = $(COMMON)/doorman_codec.h $(COMMON)/doorman_lh2p.h $(COMMON)/doorman_link
 comma := ,
 all: $(B)/codec_roundtrip $(B)/cycle_sim $(B)/batch_ref $(B)/lh2gen_check
 emu: $(B)/radio_batch.bin $(B)/gen_emu.bin $(B)/gen_ref
-check: $(B)/hop_test
+check: $(B)/hop_test $(B)/wired_sync_test
 	$(B)/hop_test
+	$(B)/wired_sync_test
+
+$(B)/wired_sync_test: wired_sync_test.c ../dongle-fw/src/wired_sync.h
+	@mkdir -p $(B)
+	$(CC) $(HOSTFLAGS) $< -o $@
 
 # link.c itself, against a stand-in for the nRF registers (stub/nrf.h), built as the Pro Micro board
 $(B)/board_nosd.h: ../boards/nosd.json ../tools/boards.py
