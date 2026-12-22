@@ -515,6 +515,10 @@ class SessionImpl final : public Session, public InputSinkBase {
     calibrateAsked_ = reason;
     calibrateAskedAt_ = now_;
   }
+  void CancelBodyCalibration(const std::string& reason) override {
+    std::lock_guard lock(mutex_);
+    if (calibrateAsked_ == reason) calibrateAsked_.clear();
+  }
   std::string BodyCalibration() const override {
     std::lock_guard lock(mutex_);
     if (legs_.empty()) return {};

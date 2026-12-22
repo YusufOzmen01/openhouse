@@ -3171,8 +3171,13 @@ class Provider : public IServerTrackedDeviceProvider {
     vrchatCalibration_ = f.contains("vrchatCalibration") && f["vrchatCalibration"].is_boolean()
                              ? std::optional<bool>(f["vrchatCalibration"].get<bool>()) : std::nullopt;
     if (vrchatCalibration_ == false) {
-      vrchatLog_ = {};
-      lastVrchatLog_.reset();
+      if (lastVrchatLog_) {
+        // The measurement can still be waiting for roles here or for lit legs in the session.
+        if (detection_ && detection_->calibration == "VRChat") detection_->calibration.clear();
+        session_->CancelBodyCalibration("VRChat");
+        vrchatLog_ = {};
+        lastVrchatLog_.reset();
+      }
     } else if (!lastVrchatLog_) {
       // Establish the log offsets before acknowledging opt-in to the overlay.
       lastVrchatLog_ = session_->HostNow();

@@ -472,6 +472,9 @@ class Session {
   virtual void SetBaseBluetooth(const std::string& serial, const std::string& name, const std::string& id) {
     (void)serial; (void)name; (void)id;
   }
+
+  // Withdraw only a still-pending CalibrateBody request with this reason.
+  virtual void CancelBodyCalibration(const std::string& reason) { (void)reason; }
 };
 
 }  // namespace lh
