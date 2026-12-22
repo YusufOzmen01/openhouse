@@ -1599,6 +1599,41 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   EXPECT_TRUE(e.confirmed);
   EXPECT_EQ(e.slots, (std::map<std::string, int>{{"B", 12}}));
   EXPECT_FALSE(late.Poll(16).confirmed);
+
+  // A large append and an unterminated confirmation span another log rotation.
+  {
+    std::ofstream more(file, std::ios::binary | std::ios::app);
+    more << "[IK Debug Log] Calibrating trackers...\r\n";
+    const std::string noise(512, 'x');
+    for (int i = 0; i < 8192; ++i) more << noise << "\r\n";
+    more << "[IK Debug Log] Avatar calibration for tracker: C as 13 (primary)\r\n"
+         << "[IK Debug Log] Restore tracking...";
+  }
+  fs::last_write_time(file, now + std::chrono::seconds(60));
+  e = late.Poll(17);
+  EXPECT_TRUE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_FALSE(late.Poll(18).confirmed);
+  std::ofstream(older, std::ios::app) << "[IK Debug Log] Restore tracking...\n";
+  fs::last_write_time(older, now + std::chrono::seconds(70));
+  EXPECT_FALSE(late.Poll(19).confirmed);
+  std::ofstream(file, std::ios::app) << "\n";
+  fs::last_write_time(file, now + std::chrono::seconds(80));
+  e = late.Poll(20);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"C", 13}}));
+
+  // A replacement can be longer than the consumed lines but shorter than the unfinished tail.
+  const auto replaced = logs / "output_log_replaced.txt";
+  std::ofstream(replaced) << "[IK Debug Log] Calibrating trackers...\n" << std::string(1024, 'x');
+  fs::last_write_time(replaced, now + std::chrono::seconds(90));
+  EXPECT_TRUE(late.Poll(21).calibrating);
+  std::ofstream(replaced) << "[IK Debug Log] Changed player height... eye height:1.61\n"
+                          << "[IK Debug Log] Restore tracking...\n";
+  fs::last_write_time(replaced, now + std::chrono::seconds(100));
+  e = late.Poll(22);
+  EXPECT_NEAR(e.eyeHeight, 1.61, 1e-9);
+  EXPECT_FALSE(e.confirmed);
 #ifdef _WIN32
   _wputenv_s(L"USERPROFILE", lh::platform::ToWide(previous).c_str());
 #else

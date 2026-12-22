@@ -1669,7 +1669,7 @@ class Provider : public IServerTrackedDeviceProvider {
     vrchatRoles_.clear();
     vrchatLog_ = {};
     vrchatCalibratedAt_ = vrchatHeight_ = 0;
-    lastVrchatLog_ = -1e300;
+    lastVrchatLog_.reset();
     detectionStatus_ = "idle";
     hostHead_.reset();
     alignment_ = {};
@@ -2878,7 +2878,7 @@ class Provider : public IServerTrackedDeviceProvider {
   nlohmann::json bodyCalibration_;
   static double UnixNow() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
   lh::openvr::VrchatLogWatcher vrchatLog_;
-  double lastVrchatLog_ = -1e300;
+  std::optional<double> lastVrchatLog_;
   int bodyCalibrationSaved_ = -1;
   const nlohmann::json& BodyCalibration() {
     if (const int v = session_->BodyCalibrationVersion(); v != bodyCalibrationSaved_) {
@@ -2894,16 +2894,18 @@ class Provider : public IServerTrackedDeviceProvider {
     }
     return bodyCalibration_;
   }
+  bool UpdateVrchatHeight(double eyeHeight) {
+    // Eyes sit about 6% under the top of the head.
+    if (!(eyeHeight > 0 && std::abs(eyeHeight / 0.936 - vrchatHeight_) > 0.005)) return false;
+    vrchatHeight_ = eyeHeight / 0.936;
+    return true;
+  }
   void FollowVrchat(double now) {
-    if (now - lastVrchatLog_ < 0.5) return;
+    if (!lastVrchatLog_ || now - *lastVrchatLog_ < 0.5) return;
     lastVrchatLog_ = now;
-    // unset: looked for until found (Poll finds the logs)
-    if (vrchatCalibration_ == false) return;
     const bool found = vrchatLog_.Found();
     const auto event = vrchatLog_.Poll(now);
-    // its real height setting: eye height over 0.936 (eyes sit about 6% under the top of the head)
-    const bool heightChanged = event.eyeHeight > 0 && std::abs(event.eyeHeight / 0.936 - vrchatHeight_) > 0.005;
-    if (heightChanged) vrchatHeight_ = event.eyeHeight / 0.936;
+    const bool heightChanged = UpdateVrchatHeight(event.eyeHeight);
     if (event.calibrating) Log("VRChat calibration: started, waiting for the pose");
     if (!event.confirmed) {
       if (heightChanged || found != vrchatLog_.Found()) ApplyTuning(false);
@@ -3168,7 +3170,14 @@ class Provider : public IServerTrackedDeviceProvider {
     g_experimentalFingers = flag(f, "experimentalIndexFingers", false);
     vrchatCalibration_ = f.contains("vrchatCalibration") && f["vrchatCalibration"].is_boolean()
                              ? std::optional<bool>(f["vrchatCalibration"].get<bool>()) : std::nullopt;
-    if (vrchatCalibration_ == false) vrchatLog_ = {};
+    if (vrchatCalibration_ == false) {
+      vrchatLog_ = {};
+      lastVrchatLog_.reset();
+    } else if (!lastVrchatLog_) {
+      // Establish the log offsets before acknowledging opt-in to the overlay.
+      lastVrchatLog_ = session_->HostNow();
+      UpdateVrchatHeight(vrchatLog_.Poll(*lastVrchatLog_).eyeHeight);
+    }
     applied_ = {{"positionSmoothingMs", position * 1000}, {"rotationSmoothingMs", rotation * 1000},
                 {"predictWithAcceleration", acceleration}, {"holdCoveredTrackers", holdCovered},
                 {"holdCoveredControllers", holdControllers}, {"holdCoveredSeconds", holdSeconds},
@@ -3288,20 +3297,19 @@ class Provider : public IServerTrackedDeviceProvider {
     std::set<std::string> present;
     std::map<std::string, std::string> hostSerials;
     BodyRoles hands, manual, steam;
-    // A tracker can reconnect between the periodic snapshot and a detection request.
+    // A live tracker counts toward completion even before the next registration pass.
     for (const auto& d : updates_) {
       if (!BodyDevicePresent(d)) continue;
       const auto& serial = d.serial;
       const auto device = devices_.find(serial);
-      if (device == devices_.end()) continue;
-      const auto& tracker = *device->second;
-      if (tracker.AutoHandWand()) {
-        if (tracker.AutoHand()) hands[serial] = tracker.AutoHand() == TrackedControllerRole_LeftHand ? R::LeftHand : R::RightHand;
+      const auto* tracker = device == devices_.end() ? nullptr : device->second.get();
+      if (tracker && tracker->AutoHandWand()) {
+        if (tracker->AutoHand()) hands[serial] = tracker->AutoHand() == TrackedControllerRole_LeftHand ? R::LeftHand : R::RightHand;
         continue;
       }
       if (d.role != lh::DeviceRole::Tracker) continue;
       present.insert(serial);
-      hostSerials[serial] = tracker.Info().hostSerial;
+      hostSerials[serial] = tracker ? tracker->Info().hostSerial : serial;
       if (const auto it = file.find(serial); it != file.end() && it->is_string()) {
         const auto role = BodyRoleFromName(it->get<std::string>());
         if (role != R::None || *it == "none") {
@@ -3310,10 +3318,10 @@ class Provider : public IServerTrackedDeviceProvider {
         }
       }
       // The one-second settings refresh also picks up changes in SteamVR's Manage Trackers.
-      if (steamvrHost_ && VRSettings()) {
+      if (tracker && steamvrHost_ && VRSettings()) {
         char value[128]{};
         EVRSettingsError error = VRSettingsError_None;
-        VRSettings()->GetString(k_pch_Trackers_Section, ("/devices/" + tracker.RegisteredType()).c_str(), value, sizeof value, &error);
+        VRSettings()->GetString(k_pch_Trackers_Section, ("/devices/" + tracker->RegisteredType()).c_str(), value, sizeof value, &error);
         if (error == VRSettingsError_None)
           if (const auto role = lh::openvr::SteamTrackerRole(value); role != R::None) steam[serial] = role;
       }

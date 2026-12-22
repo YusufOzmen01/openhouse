@@ -130,7 +130,8 @@ class VrchatLogWatcher {
         if (old) {
           const auto size = e.file_size(ec);
           if (ec) continue;
-          logs_[e.path()].offset = size;
+          auto& log = logs_[e.path()];
+          log.offset = log.size = size;
         }
         if (newest.empty() || t > newestTime) {
           newest = e.path();
@@ -140,12 +141,12 @@ class VrchatLogWatcher {
       }
     if (newest.empty()) return out;
     auto& log = logs_[newest];
-    auto& [offset, partial, pending] = log;
+    auto& [offset, previousSize, pending] = log;
     if (readHeight) {
       std::ifstream in(newest, std::ios::binary);
-      const uintmax_t from = offset > (4u << 20) ? offset - (4u << 20) : 0;
+      uintmax_t from = offset > (4u << 20) ? offset - (4u << 20) : 0;
       in.seekg(std::streamoff(from));
-      for (std::string line; std::getline(in, line);) {
+      for (std::string line; from < offset && std::getline(in, line); from += line.size() + 1) {
         VrchatCalibration l;
         if (ParseVrchatLine(line, l) && l.eyeHeight > 0) out.eyeHeight = l.eyeHeight;
       }
@@ -153,33 +154,30 @@ class VrchatLogWatcher {
     }
     const auto size = fs::file_size(newest, ec);
     if (ec) return out;
-    if (size < offset) log = {};
-    if (size > offset) {
-      std::ifstream in(newest, std::ios::binary);
-      in.seekg(std::streamoff(offset));
-      std::string chunk(size - offset, '\0');
-      in.read(chunk.data(), std::streamsize(chunk.size()));
-      chunk.resize(size_t(in.gcount()));
-      offset += chunk.size();
-      partial += chunk;
-      size_t start = 0;
-      for (size_t nl; (nl = partial.find('\n', start)) != std::string::npos; start = nl + 1) {
-        VrchatCalibration line;
-        if (!ParseVrchatLine(partial.substr(start, nl - start), line)) continue;
-        if (line.calibrating) pending.emplace(), out.calibrating = true;
-        if (line.confirmed && pending) {
-          out.confirmed = true;
-          out.slots = std::move(pending->slots);
-          pending.reset();
-        }
-        if (line.eyeHeight > 0) out.eyeHeight = line.eyeHeight;
-        if (pending) for (const auto& [serial, slot] : line.slots) {
-          std::erase_if(pending->slots, [slot](const auto& entry) { return entry.second == slot; });
-          pending->slots[serial] = slot;
-        }
+    if (size < previousSize || size < offset) log = {};
+    if (size == previousSize) return out;
+    std::ifstream in(newest, std::ios::binary);
+    in.seekg(std::streamoff(offset));
+    for (std::string text; offset < size;) {
+      if (!std::getline(in, text)) return out;  // Retry from the last complete line on a read error.
+      if (text.size() >= size - offset) break;  // Its newline wasn't in this poll's snapshot.
+      if (in.eof()) return out;
+      offset += text.size() + 1;
+      VrchatCalibration line;
+      if (!ParseVrchatLine(text, line)) continue;
+      if (line.calibrating) pending.emplace(), out.calibrating = true;
+      if (line.confirmed && pending) {
+        out.confirmed = true;
+        out.slots = std::move(pending->slots);
+        pending.reset();
       }
-      partial.erase(0, start);
+      if (line.eyeHeight > 0) out.eyeHeight = line.eyeHeight;
+      if (pending) for (const auto& [serial, slot] : line.slots) {
+        std::erase_if(pending->slots, [slot](const auto& entry) { return entry.second == slot; });
+        pending->slots[serial] = slot;
+      }
     }
+    previousSize = size;
     return out;
   }
   bool Found() const { return !dirs_.empty(); }
@@ -187,8 +185,7 @@ class VrchatLogWatcher {
  private:
   std::vector<std::filesystem::path> dirs_;
   struct Log {
-    uintmax_t offset = 0;
-    std::string partial;
+    uintmax_t offset = 0, size = 0;
     std::optional<VrchatCalibration> pending;
   };
   std::map<std::filesystem::path, Log> logs_;
