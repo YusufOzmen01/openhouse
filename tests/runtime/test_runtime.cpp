@@ -3065,13 +3065,13 @@ TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
   devices[2].pose.velocity[0] = 0.5;
   devices[3].connected = false;
   RoleDetection window;
-  BodyRoles result;
   for (int tick = 0; tick <= 10; ++tick) {
     const double now = tick * 0.1;
     for (auto& d : devices) d.pose.hostTime = now;
     devices[4].pose.hostTime = 0;
-    EXPECT_EQ(window.Update(now, devices, head, {}, 1.75, result), tick == 10);
+    EXPECT_EQ(window.Update(now, devices, head, {}), tick == 10);
   }
+  auto result = window.Match(1.75, {});
   EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}}));
   window = {};
   devices.resize(2);
@@ -3081,14 +3081,16 @@ TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
     const double now = tick * 0.1;
     devices[0].pose.hostTime = devices[1].pose.hostTime = now;
     devices[1].pose.valid = tick != 5;
-    EXPECT_EQ(window.Update(now, devices, head, {{"0", BodyRole::Waist}}, 1.75, result), tick == 16);
+    EXPECT_EQ(window.Update(now, devices, head, result), tick == 16);
   }
+  std::map<BodyRole, std::string> owners;
+  const auto claims = ResolveBodyRoles(window.present, owners, {}, {}, {}, {}, result);
+  result.merge(window.Match(1.75, claims));
   EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}, {"1", BodyRole::LeftFoot}}));
   window = {};
-  BodyRoles empty;
-  EXPECT_FALSE(window.Update(4.9, devices, head, {}, 1.75, empty));
-  EXPECT_TRUE(window.Update(5, devices, std::nullopt, {}, 1.75, empty));
-  EXPECT_TRUE(empty.empty());
+  EXPECT_FALSE(window.Update(4.9, devices, head, {}));
+  EXPECT_TRUE(window.Update(5, devices, std::nullopt, {}));
+  EXPECT_TRUE(window.Match(1.75, {}).empty());
 }
 
 TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
@@ -3101,7 +3103,6 @@ TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
     auto trackers = devices;
     if (scenario == Foot) trackers[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
     RoleDetection window;
-    BodyRoles result;
     for (int tick = 0; tick <= 16; ++tick) {
       const double now = tick * 0.1;
       if (tick == 11) {
@@ -3114,8 +3115,9 @@ TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
         d.pose.hostTime = now;
         d.pose.valid = d.serial == "late" ? tick != 5 : tick <= 10;
       }
-      EXPECT_EQ(window.Update(now, trackers, head, {}, 1.75, result), tick == 16);
+      EXPECT_EQ(window.Update(now, trackers, head, {}), tick == 16);
     }
+    const auto result = window.Match(1.75, {});
     if (scenario == Ambiguous) EXPECT_TRUE(result.empty());
     else if (scenario == Foot) EXPECT_EQ(result, (BodyRoles{{"first", BodyRole::Waist}, {"late", BodyRole::LeftFoot}}));
     else EXPECT_EQ(result, (BodyRoles{{"late", BodyRole::Waist}}));
@@ -3131,16 +3133,35 @@ TEST(BodyCalibration, OnlyLiveOwnersReserveKnownRolesAtMatching) {
   devices[2].pose.worldFromImu.position = {-0.15, 0.1, 0};
   for (bool disconnect : {false, true}) {
     RoleDetection window;
-    BodyRoles result;
     for (int tick = 0; tick <= 10; ++tick) {
       const double now = tick * 0.1;
       for (auto& d : devices) d.pose.hostTime = now;
       devices[0].connected = !disconnect || tick < 10;
-      EXPECT_EQ(window.Update(now, devices, head, known, 1.75, result), tick == 10);
+      EXPECT_EQ(window.Update(now, devices, head, known), tick == 10);
     }
+    std::map<BodyRole, std::string> owners;
+    const auto result = window.Match(1.75, ResolveBodyRoles(window.present, owners, known, {}, {}, {}, {}));
     if (disconnect) EXPECT_EQ(result, (BodyRoles{{"replacement", BodyRole::Waist}}));
     else EXPECT_TRUE(result.empty());
   }
+}
+
+TEST(BodyCalibration, FinalRefreshReleasesTheWaistBeforeMatching) {
+  using R = BodyRole;
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  std::vector devices{LitTracker("A"), LitTracker("B"), LitTracker("excluded")};
+  const BodyRoles cached{{"A", R::Waist}};
+  RoleDetection window;
+  for (int tick = 0; tick <= 10; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    EXPECT_EQ(window.Update(now, devices, head, cached), tick == 10);
+  }
+  std::map<R, std::string> owners{{R::Waist, "A"}};
+  const auto claims = ResolveBodyRoles(window.present, owners, {{"excluded", R::None}}, {}, {{"A", R::Chest}}, {}, {});
+  EXPECT_TRUE(window.Match(1.2, claims).empty());
+  EXPECT_EQ(window.Match(1.75, claims), (BodyRoles{{"B", R::Waist}}));
 }
 
 TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
@@ -3154,7 +3175,6 @@ TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
   for (const auto& [scenario, finish] : cases) {
     SCOPED_TRACE(scenario);
     RoleDetection window;
-    BodyRoles result;
     for (int tick = 0; tick <= finish; ++tick) {
       const double now = tick * 0.1;
       for (auto& d : devices) d.pose.hostTime = now;
@@ -3163,11 +3183,11 @@ TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
                     !(scenario == Intermittent && tick % 5 == 0);
       right.worldFromImu.position = {0.15, 0.1, scenario == Motion && tick == 10 ? 0.1 : 0.0};
       const bool noHead = (scenario == HeadDropout && tick == 11) || (scenario == HeadLost && tick >= 11);
-      EXPECT_EQ(window.Update(now, devices, noHead ? std::nullopt : std::optional(head), {}, 1.75, result), tick == finish);
+      EXPECT_EQ(window.Update(now, devices, noHead ? std::nullopt : std::optional(head), {}), tick == finish);
     }
     BodyRoles expected{{"waist", BodyRole::Waist}, {"left", BodyRole::LeftFoot}};
     if (scenario == Dropout || scenario == Motion || scenario == HeadDropout) expected["right"] = BodyRole::RightFoot;
-    EXPECT_EQ(result, expected);
+    EXPECT_EQ(window.Match(1.75, {}), expected);
   }
 }
 

@@ -1990,11 +1990,6 @@ class Provider : public IServerTrackedDeviceProvider {
           if (!d->IsRepeater()) d->SetUpdateWarning(old.count(serial) > 0);   // (a repeater sets its own)
         }
       }
-      if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
-        lastTuning_ = now;
-        ApplyTuning(false);
-      }
-      FollowVrchat(now);
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
         lastTelemetry_ = now;
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
@@ -2008,7 +2003,12 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       AssignWandHands(updates);
       UpdateHostHead(updates, now);
-      if (detection_ && detection_->Update(now, updates, hostHead_, knownRoles_, heightLogged_, detected_)) ApplyTuning(false);
+      const bool sampled = detection_ && detection_->Update(now, updates, hostHead_, knownRoles_);
+      if (sampled || now - lastTuning_ >= 1.0) {
+        lastTuning_ = now;
+        ApplyTuning(false);
+      }
+      FollowVrchat(now);
       HandleCommands();
       if (now - lastSettings_ >= 0.25) {
         lastSettings_ = now;
@@ -3192,7 +3192,7 @@ class Provider : public IServerTrackedDeviceProvider {
     applied_["vrchat"] = {{"found", vrchatLog_.Found()}, {"calibratedAt", vrchatCalibratedAt_}, {"roles", nlohmann::json::object()},
                           {"eyeHeight", vrchatHeight_ * 0.936}};
     // Every pass, the feature on or not: a role's owner follows the real connection order, and the overlay sees it.
-    ApplyBodyRoles();
+    ApplyBodyRoles(h);
     applied_["bodyHeightMeasuredCm"] = measuredHeightCm_;
     if (const auto names = f.find("trackerNames"); names != f.end() && names->is_object())
       applied_["trackerNames"] = *names;
@@ -3278,16 +3278,20 @@ class Provider : public IServerTrackedDeviceProvider {
     ApplyTuning(false);
   }
 
-  void ApplyBodyRoles() {
+  void ApplyBodyRoles(double height) {
     using namespace lh::runtime;
     using R = lh::BodyRole;
     const auto file = ReadSettings(TrackerRolesPath());
     std::set<std::string> present;
     std::map<std::string, std::string> hostSerials;
     BodyRoles hands, manual, steam;
+    const bool matching = detection_ && detection_->finished;
     for (const auto& d : snapshot_.devices) {
-      if (d.pose.state == lh::TrackingState::Disconnected) continue;
       const auto& serial = d.info.serial;
+      // The final sample is newer than the periodic snapshot.
+      if (matching && d.info.role == lh::DeviceRole::Tracker) {
+        if (!detection_->present.count(serial)) continue;
+      } else if (d.pose.state == lh::TrackingState::Disconnected) continue;
       const auto device = devices_.find(serial);
       if (device == devices_.end()) continue;
       const auto& tracker = *device->second;
@@ -3317,8 +3321,16 @@ class Provider : public IServerTrackedDeviceProvider {
     const auto vrchat = lh::openvr::RadioRoles(vrchatRoles_, hostSerials);
     for (const auto& [serial, role] : vrchat) applied_["vrchat"]["roles"][serial] = BodyRoleName(role);
     const BodyRoles empty;
-    const auto resolved = ResolveBodyRoles(present, bodyRoleOwners_, manual, FromVrchat() ? vrchat : empty,
-                                           steam, lh::openvr::RadioRoles(standable_, hostSerials), detected_);
+    auto resolved = ResolveBodyRoles(present, bodyRoleOwners_, manual, FromVrchat() ? vrchat : empty,
+                                     steam, lh::openvr::RadioRoles(standable_, hostSerials), detected_);
+    if (matching) {
+      for (const auto& [serial, role] : detection_->Match(height, resolved)) {
+        if (!present.count(serial)) continue;
+        detected_[serial] = resolved.roles[serial] = role;
+        resolved.sources[serial] = RoleSource::Detected;
+        bodyRoleOwners_[role] = serial;
+      }
+    }
     knownRoles_.clear();
     auto& effective = applied_["trackerRoles"] = nlohmann::json::object();
     auto& sources = applied_["trackerRoleSources"] = nlohmann::json::object();

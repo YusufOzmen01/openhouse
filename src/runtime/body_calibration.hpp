@@ -145,6 +145,7 @@ struct RoleDetection {
   };
   std::map<std::string, Sample> samples;
   std::map<std::string, Eigen::Vector3d> stable;
+  std::set<std::string> present;
   bool finished = false;
   std::string calibration;
 
@@ -156,7 +157,8 @@ struct RoleDetection {
   }
 
   bool Update(double now, const std::vector<DeviceUpdate>& devices, std::optional<Eigen::Isometry3d> headset,
-              const BodyRoles& known, double height, BodyRoles& result) {
+              const BodyRoles& known) {
+    if (finished) return false;
     const bool timeout = now - start >= 5;
     if (!timeout && now - last < 0.05) return false;
     const auto lit = [now](const DeviceUpdate& d) {
@@ -176,7 +178,7 @@ struct RoleDetection {
     }
     last = now;
     bool recovering = false;
-    std::set<std::string> present;
+    present.clear();
     for (const auto& d : devices) {
       if (d.role != DeviceRole::Tracker || !d.enabled || !d.connected || d.pose.state == TrackingState::Disconnected) continue;
       present.insert(d.serial);
@@ -202,11 +204,15 @@ struct RoleDetection {
     std::erase_if(stable, gone);
     const bool candidate = std::any_of(stable.begin(), stable.end(), [&](const auto& t) { return !known.count(t.first); });
     if (!timeout && (recovering || !candidate)) return false;
-    auto live = known;  // A role owner may have disconnected since the last settings refresh.
-    std::erase_if(live, gone);
-    for (const auto& [serial, role] : GuessStandingRoles({stable.begin(), stable.end()}, height, live)) result[serial] = role;
     finished = true;
     return true;
+  }
+
+  // Match only after the final settings refresh. Manual opt-outs and conflict losers also have a source.
+  BodyRoles Match(double height, const ResolvedBodyRoles& claims) const {
+    BodyRoles known = claims.roles;
+    for (const auto& [serial, source] : claims.sources) known.try_emplace(serial, BodyRole::None);
+    return GuessStandingRoles({stable.begin(), stable.end()}, height, known);
   }
 };
 

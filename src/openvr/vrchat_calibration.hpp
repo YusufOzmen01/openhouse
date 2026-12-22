@@ -129,14 +129,15 @@ class VrchatLogWatcher {
     if (newest.empty()) return out;
     const auto size = fs::file_size(newest, ec);
     if (ec) return out;
+    auto [cursor, firstSeen] = offsets_.try_emplace(newest, 0);
+    auto& offset = cursor->second;
     if (newest != file_) {
-      // A late mount can expose an old log. Allow one coarse filesystem clock tick for immediate writes.
-      offset_ = initial || newestTime < started_ - std::chrono::milliseconds(10) ? size : 0;
       file_ = newest;
       partial_.clear();
       pending_.reset();
-      // started mid-session: the height it set earlier, from the last 4 MB
-      if (offset_ > 0) {
+      // A late mount can expose an old log. Read its height once, allowing for coarse timestamps.
+      if (firstSeen && (initial || newestTime < started_ - std::chrono::milliseconds(10))) {
+        offset = size;
         std::ifstream in(file_, std::ios::binary);
         const uintmax_t from = size > (4u << 20) ? size - (4u << 20) : 0;
         in.seekg(std::streamoff(from));
@@ -146,14 +147,14 @@ class VrchatLogWatcher {
         }
       }
     }
-    if (size < offset_) offset_ = 0, partial_.clear(), pending_.reset();
-    if (size > offset_) {
+    if (size < offset) offset = 0, partial_.clear(), pending_.reset();
+    if (size > offset) {
       std::ifstream in(file_, std::ios::binary);
-      in.seekg(std::streamoff(offset_));
-      std::string chunk(size - offset_, '\0');
+      in.seekg(std::streamoff(offset));
+      std::string chunk(size - offset, '\0');
       in.read(chunk.data(), std::streamsize(chunk.size()));
       chunk.resize(size_t(in.gcount()));
-      offset_ += chunk.size();
+      offset += chunk.size();
       partial_ += chunk;
       size_t start = 0;
       for (size_t nl; (nl = partial_.find('\n', start)) != std::string::npos; start = nl + 1) {
@@ -180,7 +181,7 @@ class VrchatLogWatcher {
  private:
   std::vector<std::filesystem::path> dirs_;
   std::filesystem::path file_;
-  uintmax_t offset_ = 0;
+  std::map<std::filesystem::path, uintmax_t> offsets_;
   std::string partial_;
   std::optional<VrchatCalibration> pending_;
   std::optional<double> lastScan_;

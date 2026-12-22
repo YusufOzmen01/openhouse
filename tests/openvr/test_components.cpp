@@ -1529,6 +1529,35 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   e = late.Poll(3);
   EXPECT_TRUE(e.confirmed);
   EXPECT_EQ(e.slots, (std::map<std::string, int>{{"LHR-0AC3E7C8", 11}, {"B", 20}, {"C", 21}}));
+
+  // A newer log disappears after the original has received ordinary writes.
+  std::ofstream(file, std::ios::app) << "ordinary log line\n";
+  EXPECT_FALSE(late.Poll(4).confirmed);
+  const auto newer = logs / "output_log_newer.txt";
+  std::ofstream(newer) << "x [IK Debug Log] Changed player height... eye height:1.62\n"
+                       << "x [IK Debug Log] Calibrating trackers...\n"
+                       << "x [IK Debug Log] Restore track";
+  fs::last_write_time(newer, fs::file_time_type::clock::now() + std::chrono::hours(1));
+  e = late.Poll(5);
+  EXPECT_TRUE(e.calibrating);
+  EXPECT_NEAR(e.eyeHeight, 1.62, 1e-9);
+  fs::remove(newer);
+  std::ofstream(file, std::ios::app) << "ing...\nx [IK Debug Log] Restore tracking...\n";
+  e = late.Poll(6);
+  EXPECT_FALSE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_TRUE(e.slots.empty());
+  EXPECT_EQ(e.eyeHeight, 0);
+
+  std::ofstream(file, std::ios::app) << "x [IK Debug Log] Calibrating trackers...\n"
+                                    << "x [IK Debug Log] Avatar calibration for tracker: D as 13 (primary)\n"
+                                    << "x [IK Debug Log] Restore tracking...\n";
+  e = late.Poll(7);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"D", 13}}));
+  EXPECT_FALSE(late.Poll(8).confirmed);
+  std::ofstream(file) << "x [IK Debug Log] Changed player height... eye height:1.67\n";
+  EXPECT_NEAR(late.Poll(9).eyeHeight, 1.67, 1e-9);
 #ifdef _WIN32
   _wputenv_s(L"USERPROFILE", lh::platform::ToWide(previous).c_str());
 #else
