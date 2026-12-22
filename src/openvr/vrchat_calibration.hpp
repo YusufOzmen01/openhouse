@@ -117,6 +117,7 @@ class VrchatLogWatcher {
     }
     fs::path newest;
     fs::file_time_type newestTime{};
+    bool readHeight = false;
     for (const auto& dir : dirs_)
       for (fs::directory_iterator it(dir, ec), end; it != end; it.increment(ec)) {
         const auto& e = *it;
@@ -124,55 +125,60 @@ class VrchatLogWatcher {
         if (name.rfind(u8"output_log_", 0) != 0 || e.path().extension() != ".txt") continue;
         const auto t = e.last_write_time(ec);
         if (ec) continue;
-        if (newest.empty() || t > newestTime) newest = e.path(), newestTime = t;
-      }
-    if (newest.empty()) return out;
-    const auto size = fs::file_size(newest, ec);
-    if (ec) return out;
-    auto [cursor, firstSeen] = offsets_.try_emplace(newest, 0);
-    auto& offset = cursor->second;
-    if (newest != file_) {
-      file_ = newest;
-      partial_.clear();
-      pending_.reset();
-      // A late mount can expose an old log. Read its height once, allowing for coarse timestamps.
-      if (firstSeen && (initial || newestTime < started_ - std::chrono::milliseconds(10))) {
-        offset = size;
-        std::ifstream in(file_, std::ios::binary);
-        const uintmax_t from = size > (4u << 20) ? size - (4u << 20) : 0;
-        in.seekg(std::streamoff(from));
-        for (std::string line; std::getline(in, line);) {
-          VrchatCalibration l;
-          if (ParseVrchatLine(line, l) && l.eyeHeight > 0) out.eyeHeight = l.eyeHeight;
+        // An append can make any old log the newest. Skip its history before that happens.
+        const bool old = (initial || t < started_ - std::chrono::milliseconds(10)) && !logs_.count(e.path());
+        if (old) {
+          const auto size = e.file_size(ec);
+          if (ec) continue;
+          logs_[e.path()].offset = size;
+        }
+        if (newest.empty() || t > newestTime) {
+          newest = e.path();
+          newestTime = t;
+          readHeight = old;
         }
       }
+    if (newest.empty()) return out;
+    auto& log = logs_[newest];
+    auto& [offset, partial, pending] = log;
+    if (readHeight) {
+      std::ifstream in(newest, std::ios::binary);
+      const uintmax_t from = offset > (4u << 20) ? offset - (4u << 20) : 0;
+      in.seekg(std::streamoff(from));
+      for (std::string line; std::getline(in, line);) {
+        VrchatCalibration l;
+        if (ParseVrchatLine(line, l) && l.eyeHeight > 0) out.eyeHeight = l.eyeHeight;
+      }
+      return out;
     }
-    if (size < offset) offset = 0, partial_.clear(), pending_.reset();
+    const auto size = fs::file_size(newest, ec);
+    if (ec) return out;
+    if (size < offset) log = {};
     if (size > offset) {
-      std::ifstream in(file_, std::ios::binary);
+      std::ifstream in(newest, std::ios::binary);
       in.seekg(std::streamoff(offset));
       std::string chunk(size - offset, '\0');
       in.read(chunk.data(), std::streamsize(chunk.size()));
       chunk.resize(size_t(in.gcount()));
       offset += chunk.size();
-      partial_ += chunk;
+      partial += chunk;
       size_t start = 0;
-      for (size_t nl; (nl = partial_.find('\n', start)) != std::string::npos; start = nl + 1) {
+      for (size_t nl; (nl = partial.find('\n', start)) != std::string::npos; start = nl + 1) {
         VrchatCalibration line;
-        if (!ParseVrchatLine(partial_.substr(start, nl - start), line)) continue;
-        if (line.calibrating) pending_.emplace(), out.calibrating = true;
-        if (line.confirmed && pending_) {
+        if (!ParseVrchatLine(partial.substr(start, nl - start), line)) continue;
+        if (line.calibrating) pending.emplace(), out.calibrating = true;
+        if (line.confirmed && pending) {
           out.confirmed = true;
-          out.slots = std::move(pending_->slots);
-          pending_.reset();
+          out.slots = std::move(pending->slots);
+          pending.reset();
         }
         if (line.eyeHeight > 0) out.eyeHeight = line.eyeHeight;
-        if (pending_) for (const auto& [serial, slot] : line.slots) {
-          std::erase_if(pending_->slots, [slot](const auto& entry) { return entry.second == slot; });
-          pending_->slots[serial] = slot;
+        if (pending) for (const auto& [serial, slot] : line.slots) {
+          std::erase_if(pending->slots, [slot](const auto& entry) { return entry.second == slot; });
+          pending->slots[serial] = slot;
         }
       }
-      partial_.erase(0, start);
+      partial.erase(0, start);
     }
     return out;
   }
@@ -180,10 +186,12 @@ class VrchatLogWatcher {
 
  private:
   std::vector<std::filesystem::path> dirs_;
-  std::filesystem::path file_;
-  std::map<std::filesystem::path, uintmax_t> offsets_;
-  std::string partial_;
-  std::optional<VrchatCalibration> pending_;
+  struct Log {
+    uintmax_t offset = 0;
+    std::string partial;
+    std::optional<VrchatCalibration> pending;
+  };
+  std::map<std::filesystem::path, Log> logs_;
   std::optional<double> lastScan_;
   std::filesystem::file_time_type started_{};
 };

@@ -1545,6 +1545,8 @@ TEST(CoveredLegs, ResolveBodyRoles) {
   r = resolve({{"LHR-B", L}, {"LHR-A", L}, {"LHR-C", BodyRole::Chest}, {"LHR-D", BodyRole::None}});
   EXPECT_EQ(r.roles, (std::map<std::string, BodyRole>{{"LHR-A", L}, {"LHR-C", BodyRole::Chest}}));  // at once: the lower serial
   EXPECT_EQ(r.unusedBy, (std::map<std::string, std::string>{{"LHR-B", "LHR-A"}}));
+  EXPECT_EQ(r.sources.at("LHR-B"), RoleSource::Manual);  // conflict loser
+  EXPECT_EQ(r.sources.at("LHR-D"), RoleSource::Manual);  // explicit opt-out
 }
 
 // A pivot on the headset follows only what a body can do: a walk is carried, a glitch in the headset's pose isn't,
@@ -3073,6 +3075,8 @@ TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
   }
   auto result = window.Match(1.75, {});
   EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}}));
+  std::map<BodyRole, std::string> owners;
+  const auto claims = ResolveBodyRoles(window.present, owners, {}, {}, {}, {}, result);
   window = {};
   devices.resize(2);
   devices[1].pose.holdLeft = 0;
@@ -3081,10 +3085,8 @@ TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
     const double now = tick * 0.1;
     devices[0].pose.hostTime = devices[1].pose.hostTime = now;
     devices[1].pose.valid = tick != 5;
-    EXPECT_EQ(window.Update(now, devices, head, result), tick == 16);
+    EXPECT_EQ(window.Update(now, devices, head, claims.sources), tick == 16);
   }
-  std::map<BodyRole, std::string> owners;
-  const auto claims = ResolveBodyRoles(window.present, owners, {}, {}, {}, {}, result);
   result.merge(window.Match(1.75, claims));
   EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}, {"1", BodyRole::LeftFoot}}));
   window = {};
@@ -3128,6 +3130,8 @@ TEST(BodyCalibration, OnlyLiveOwnersReserveKnownRolesAtMatching) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
   head.translation().y() = 1.65;
   const BodyRoles known{{"owner", BodyRole::Waist}, {"excluded", BodyRole::None}};
+  std::map<BodyRole, std::string> owners;
+  const auto cached = ResolveBodyRoles({"owner", "excluded"}, owners, known, {}, {}, {}, {});
   std::vector devices{LitTracker("owner"), LitTracker("replacement"), LitTracker("excluded")};
   devices[0].pose.valid = false;  // Occlusion alone must not free the waist.
   devices[2].pose.worldFromImu.position = {-0.15, 0.1, 0};
@@ -3137,9 +3141,8 @@ TEST(BodyCalibration, OnlyLiveOwnersReserveKnownRolesAtMatching) {
       const double now = tick * 0.1;
       for (auto& d : devices) d.pose.hostTime = now;
       devices[0].connected = !disconnect || tick < 10;
-      EXPECT_EQ(window.Update(now, devices, head, known), tick == 10);
+      EXPECT_EQ(window.Update(now, devices, head, cached.sources), tick == 10);
     }
-    std::map<BodyRole, std::string> owners;
     const auto result = window.Match(1.75, ResolveBodyRoles(window.present, owners, known, {}, {}, {}, {}));
     if (disconnect) EXPECT_EQ(result, (BodyRoles{{"replacement", BodyRole::Waist}}));
     else EXPECT_TRUE(result.empty());
@@ -3151,7 +3154,7 @@ TEST(BodyCalibration, FinalRefreshReleasesTheWaistBeforeMatching) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
   head.translation().y() = 1.65;
   std::vector devices{LitTracker("A"), LitTracker("B"), LitTracker("excluded")};
-  const BodyRoles cached{{"A", R::Waist}};
+  const RoleSources cached{{"A", RoleSource::SteamVR}};
   RoleDetection window;
   for (int tick = 0; tick <= 10; ++tick) {
     const double now = tick * 0.1;

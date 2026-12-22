@@ -1558,6 +1558,47 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   EXPECT_FALSE(late.Poll(8).confirmed);
   std::ofstream(file) << "x [IK Debug Log] Changed player height... eye height:1.67\n";
   EXPECT_NEAR(late.Poll(9).eyeHeight, 1.67, 1e-9);
+
+  // On re-enable, only the newest height matters, but both logs have a history to skip.
+  const auto older = logs / "output_log_older.txt";
+  std::ofstream(older) << "x [IK Debug Log] Changed player height... eye height:1.50\n"
+                       << "x [IK Debug Log] Calibrating trackers...\n"
+                       << "x [IK Debug Log] Avatar calibration for tracker: OLD as 13 (primary)\n"
+                       << "x [IK Debug Log] Restore tracking...\n";
+  const auto now = fs::file_time_type::clock::now();
+  fs::last_write_time(older, now - std::chrono::hours(1));
+  late = {};
+  EXPECT_NEAR(late.Poll(10).eyeHeight, 1.67, 1e-9);
+  std::ofstream(older, std::ios::app) << "ordinary log line\n";
+  fs::last_write_time(older, now + std::chrono::seconds(10));
+  e = late.Poll(11);
+  EXPECT_FALSE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_EQ(e.eyeHeight, 0);
+
+  // Each log can have a calibration and an unfinished line at the same time.
+  std::ofstream(older, std::ios::app) << "x [IK Debug Log] Calibrating trackers...\n"
+                                     << "x [IK Debug Log] Avatar calibration for tracker: A as 11 (primary)\n"
+                                     << "x [IK Debug Log] Restore track";
+  fs::last_write_time(older, now + std::chrono::seconds(20));
+  EXPECT_TRUE(late.Poll(12).calibrating);
+  std::ofstream(file, std::ios::app) << "ing...\nx [IK Debug Log] Calibrating trackers...\n"
+                                    << "x [IK Debug Log] Avatar calibration for tracker: B as 12 (pri";
+  fs::last_write_time(file, now + std::chrono::seconds(30));
+  e = late.Poll(13);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_TRUE(e.calibrating);
+  std::ofstream(older, std::ios::app) << "ing...\n";
+  fs::last_write_time(older, now + std::chrono::seconds(40));
+  e = late.Poll(14);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"A", 11}}));
+  std::ofstream(file, std::ios::app) << "mary)\nx [IK Debug Log] Restore tracking...\n";
+  fs::last_write_time(file, now + std::chrono::seconds(50));
+  e = late.Poll(15);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"B", 12}}));
+  EXPECT_FALSE(late.Poll(16).confirmed);
 #ifdef _WIN32
   _wputenv_s(L"USERPROFILE", lh::platform::ToWide(previous).c_str());
 #else

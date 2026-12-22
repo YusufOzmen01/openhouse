@@ -157,7 +157,7 @@ struct RoleDetection {
   }
 
   bool Update(double now, const std::vector<DeviceUpdate>& devices, std::optional<Eigen::Isometry3d> headset,
-              const BodyRoles& known) {
+              const RoleSources& known) {
     if (finished) return false;
     const bool timeout = now - start >= 5;
     if (!timeout && now - last < 0.05) return false;

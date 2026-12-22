@@ -152,13 +152,14 @@ inline BodyRole BodyRoleFromName(const std::string& name) {
 // A saved "none" is a manual opt-out. An absent serial can still take an automatic role.
 using BodyRoles = std::map<std::string, BodyRole>;
 enum class RoleSource { Manual, VRChat, SteamVR, Standable, Detected };
+using RoleSources = std::map<std::string, RoleSource>;
 inline const char* RoleSourceName(RoleSource source) {
   static const char* const names[] = {"Manual", "VRChat", "SteamVR", "Standable", "Detected"};
   return names[int(source)];
 }
 struct ResolvedBodyRoles {
   BodyRoles roles;  // winners only
-  std::map<std::string, RoleSource> sources;
+  RoleSources sources;
   std::map<std::string, std::string> unusedBy;  // a loser's serial -> the winner's
 };
 // First claim per serial wins. Within one source keep the connected owner, breaking new ties by serial.

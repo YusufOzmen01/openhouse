@@ -1662,7 +1662,7 @@ class Provider : public IServerTrackedDeviceProvider {
     detection_.reset();
     detected_.clear();
     standable_.clear();
-    knownRoles_.clear();
+    roleSources_.clear();
     bodyRoleOwners_.clear();
     bodyCalibrationSaved_ = -1;
     vrchatRoles_.clear();
@@ -2003,7 +2003,7 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       AssignWandHands(updates);
       UpdateHostHead(updates, now);
-      const bool sampled = detection_ && detection_->Update(now, updates, hostHead_, knownRoles_);
+      const bool sampled = detection_ && detection_->Update(now, updates, hostHead_, roleSources_);
       if (sampled || now - lastTuning_ >= 1.0) {
         lastTuning_ = now;
         ApplyTuning(false);
@@ -2733,7 +2733,7 @@ class Provider : public IServerTrackedDeviceProvider {
         return false;
       }
       ApplyTuning(false);
-      if (role.empty() && !knownRoles_.count(serial) && !detection_) detection_.emplace().start = session_->HostNow();
+      if (role.empty() && !roleSources_.count(serial) && !detection_) detection_.emplace().start = session_->HostNow();
       return true;
     }
     if (cmd == "pair") {
@@ -3265,7 +3265,8 @@ class Provider : public IServerTrackedDeviceProvider {
   std::map<std::string, std::string> bodyRoleLogged_;
   std::map<lh::BodyRole, std::string> bodyRoleOwners_;
   double heightLogged_ = 0;
-  lh::runtime::BodyRoles knownRoles_, detected_, standable_;
+  lh::runtime::RoleSources roleSources_;
+  lh::runtime::BodyRoles detected_, standable_;
   std::optional<lh::runtime::RoleDetection> detection_;
   std::string detectionStatus_ = "idle";
   std::optional<Eigen::Isometry3d> hostHead_;
@@ -3331,7 +3332,6 @@ class Provider : public IServerTrackedDeviceProvider {
         bodyRoleOwners_[role] = serial;
       }
     }
-    knownRoles_.clear();
     auto& effective = applied_["trackerRoles"] = nlohmann::json::object();
     auto& sources = applied_["trackerRoleSources"] = nlohmann::json::object();
     auto& unused = applied_["bodyRoles"] = nlohmann::json::object();
@@ -3343,7 +3343,6 @@ class Provider : public IServerTrackedDeviceProvider {
       if (const auto src = resolved.sources.find(serial); src != resolved.sources.end()) {
         sources[serial] = RoleSourceName(src->second);
         text += std::string(" (") + RoleSourceName(src->second) + ")";
-        knownRoles_[serial] = role;
       }
       if (const auto u = resolved.unusedBy.find(serial); u != resolved.unusedBy.end()) {
         unused[serial] = {{"role", BodyRoleName(resolved.roles.at(u->second))}, {"unusedBy", u->second}};
@@ -3353,9 +3352,10 @@ class Provider : public IServerTrackedDeviceProvider {
       if (logged != text && !(logged.empty() && text == "body role none")) Log(serial + ": " + text);
       logged = text;
     }
-    hands.insert(resolved.roles.begin(), resolved.roles.end());
+    roleSources_ = std::move(resolved.sources);
+    hands.merge(resolved.roles);
     session_->SetBodyRoles(hands);
-    const bool complete = !present.empty() && knownRoles_.size() == present.size();
+    const bool complete = !present.empty() && roleSources_.size() == present.size();
     if (complete) detectionStatus_ = "complete";
     else if (detection_ || detectionStatus_ != "idle") detectionStatus_ = "uncertain";
     if (detection_) {
