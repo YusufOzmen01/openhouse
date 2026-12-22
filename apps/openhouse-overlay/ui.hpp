@@ -72,7 +72,7 @@ class Ui {
   bool estimationIntro_ = false, setupOpen_ = false;
   int setupStep_ = 0;
   double setupWaitFrom_ = 0;  // unix time a step started waiting for the body calibration
-  float setupHeight_ = 175;
+  float setupHeight_ = 0;  // Only an edit overrides the driver's height.
   void Bases();
   void BaseChannelControls(const viewer::Base& base);
   void PollBaseChannels();

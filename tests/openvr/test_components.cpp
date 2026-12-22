@@ -1468,7 +1468,8 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
 #else
   const auto previous = lh::platform::Env("HOME");
   ASSERT_EQ(setenv("HOME", home.c_str(), 1), 0);
-  const auto apps = home / ".local/share/Steam/steamapps";
+  fs::create_directories(home / ".local/share/Steam/steamapps/libraryfolders.vdf");
+  const auto apps = home / ".steam/steam/steamapps";
   const auto library = dir / "second library";
   fs::create_directories(apps);
   std::ofstream(apps / "libraryfolders.vdf") << R"("libraryfolders" { "0" { "path" "/missing" } "1" { "path" ")"

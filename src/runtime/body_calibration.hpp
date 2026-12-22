@@ -86,11 +86,11 @@ inline BodyRoles GuessStandingRoles(const TrackerPositions& trackers, double hei
   for (const auto& [serial, role] : known) taken.insert(role);
   struct Fit { double cost; size_t tracker; BodyRole role; };
   std::vector<Fit> fits;
+  const auto inRange = [](const Eigen::Vector3d& p) { return p.allFinite() && std::abs(p.z()) <= 0.45; };
   for (size_t t = 0; t < trackers.size(); ++t) {
     const auto& [serial, p] = trackers[t];
-    if (known.count(serial) || !p.allFinite()) continue;
+    if (known.count(serial) || !inRange(p)) continue;
     const double h = (p.y() + tall) / tall, side = p.x();
-    if (std::abs(p.z()) > 0.45) continue;
     for (const auto& spot : spots) {
       const double dh = std::abs(h - spot.height), ds = std::abs(side - spot.side);
       if (dh > 0.09 || ds > spot.sideSlack || taken.count(spot.role)) continue;
@@ -99,7 +99,7 @@ inline BodyRoles GuessStandingRoles(const TrackerPositions& trackers, double hei
         if (std::abs(side) < 0.045 || side * spot.side < 0) continue;
         // Prefer a mirrored partner at the same height, including an already identified one.
         for (const auto& [other, q] : trackers) {
-          if (known.count(other) && known.at(other) == BodyRole::None) continue;
+          if (!inRange(q) || (known.count(other) && known.at(other) == BodyRole::None)) continue;
           if (q.x() * side >= 0 || std::abs(q.y() - p.y()) > 0.10) continue;
           if (std::abs(q.x() + side) < 0.10) { cost -= 0.25; break; }
         }

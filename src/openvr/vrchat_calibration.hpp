@@ -83,8 +83,11 @@ inline std::vector<std::filesystem::path> VrchatLogDirectories() {
   std::vector<fs::path> libraries;
   for (const auto& steam : steams) {
     libraries.push_back(steam);
-    std::ifstream vdf(steam / "steamapps" / "libraryfolders.vdf");
-    const std::string text((std::istreambuf_iterator<char>(vdf)), std::istreambuf_iterator<char>());
+    const auto file = steam / "steamapps" / "libraryfolders.vdf";
+    if (!fs::is_regular_file(file, ec)) continue;
+    std::ifstream vdf(file);
+    std::string text;
+    if (!std::getline(vdf, text, '\0')) continue;
     for (const auto& path : platform::VdfValuesOfKey(text, "path")) libraries.push_back(platform::FsPath(path));
   }
   for (const auto& lib : libraries) {

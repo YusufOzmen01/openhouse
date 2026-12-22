@@ -2408,7 +2408,7 @@ void Ui::EstimationSetup(const json& st) {
   if (setupOpen_) {
     ImGui::OpenPopup(id);
     setupOpen_ = false;
-    setupHeight_ = float(std::clamp(st.value("bodyHeightCm", 175.0), 120.0, 220.0));
+    setupHeight_ = 0;
   }
   const float fs = ImGui::GetFontSize();
   const ImVec2 vp = ImGui::GetMainViewport()->Size;
@@ -2450,6 +2450,7 @@ void Ui::EstimationSetup(const json& st) {
     };
     const auto& cal = Object(st, "bodyCalibration");
     const bool gameHeight = st.value("bodyHeightSource", std::string()) == "VRChat";
+    if (gameHeight) setupHeight_ = 0;
     if (page == kRoles) {
       heading(TR("Pick your tracker roles"), TR("Stand still facing forward with your headset on. You can change any role."));
       const bool supportsDetection = DetectionControls(st);
@@ -2466,16 +2467,16 @@ void Ui::EstimationSetup(const json& st) {
         ImGui::Text("%s", lh::i18n::Fmt(TR("Height %.0f cm from VRChat"), st.value(NOTR("bodyHeightCm"), 0.0)).c_str());
       } else {
         heading(TR("How tall are you?"), TR("This sizes your body. It doesn't have to be exact."));
+        float height = setupHeight_ > 0 ? setupHeight_ : std::clamp(st.value("bodyHeightCm", 175.f), 120.f, 220.f);
         ImGui::Spacing();
         ImGui::PushFont(nullptr, lh::ui::kTitleSize);
         ImGui::SetNextItemWidth(-1);
-        ImGui::SliderFloat("##height", &setupHeight_, 120, 220, TR("%.0f cm"));
+        if (ImGui::SliderFloat("##height", &height, 120, 220, TR("%.0f cm"))) setupHeight_ = std::round(height);
         ImGui::PopFont();
-        setupHeight_ = std::round(setupHeight_);
         const float bw = fs * 3;
-        if (ImGui::Button("-", ImVec2(bw, 0))) setupHeight_ = std::max(120.f, setupHeight_ - 1);
+        if (ImGui::Button("-", ImVec2(bw, 0))) setupHeight_ = std::max(120.f, std::round(height) - 1);
         ImGui::SameLine();
-        if (ImGui::Button("+", ImVec2(bw, 0))) setupHeight_ = std::min(220.f, setupHeight_ + 1);
+        if (ImGui::Button("+", ImVec2(bw, 0))) setupHeight_ = std::min(220.f, std::round(height) + 1);
         if (const double measured = st.value("bodyHeightMeasuredCm", 0.0); measured > 0) {
           ImGui::SameLine(0, fs);
           if (ImGui::Button(lh::i18n::Fmt(TR("Use the measured %.0f cm"), measured).c_str())) setupHeight_ = float(measured);
@@ -2521,7 +2522,7 @@ void Ui::EstimationSetup(const json& st) {
     ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - w);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.36f, 0.62f, 1));
     if (ImGui::Button(setupStep_ + 1 < kSteps ? TR("Next") : TR("Done"), ImVec2(w, h))) {
-      if (page == kHeight && !gameHeight)
+      if (page == kHeight && setupHeight_ > 0)
         Send(json{{"cmd", "set"}, {"key", "bodyHeightCm"}, {"value", std::lround(setupHeight_)}}.dump(), TR("Your height"));
       if (page == kHeight && !DetectionStatus(st).empty()) Send(json{{"cmd", "detectRoles"}}.dump(), TR("Stand up straight and still"));
       if (++setupStep_ >= kSteps) ImGui::CloseCurrentPopup();

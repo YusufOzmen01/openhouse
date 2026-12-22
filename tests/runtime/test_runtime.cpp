@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -3025,18 +3026,33 @@ TEST(BodyCalibration, RotatedStandingSetsAndMissingFeet) {
   EXPECT_EQ(GuessRoles(head, trackers, 1.75, {{"other", BodyRole::Chest}}), expected);
 }
 
+TEST(BodyCalibration, OnlyPlausiblePositionsCountForSymmetry) {
+  TrackerPositions trackers{{"right", {0.09, -0.595, 0}}};
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
+  trackers.emplace_back("left", Eigen::Vector3d(-0.09, -0.595, 2));
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
+  trackers.back().second.z() = NAN;
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
+  trackers.back().second.z() = 0;
+  EXPECT_EQ(GuessStandingRoles(trackers, 1.75, {}), (BodyRoles{{"left", BodyRole::LeftElbow}, {"right", BodyRole::RightElbow}}));
+}
+
+namespace {
+DeviceUpdate LitTracker(const std::string& serial) {
+  DeviceUpdate d;
+  d.serial = serial;
+  d.connected = d.pose.valid = true;
+  d.pose.state = TrackingState::Tracking;
+  d.pose.result = TrackingResult::RunningOk;
+  d.pose.worldFromImu.position = {0, 1, 0};
+  return d;
+}
+}  // namespace
+
 TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
   head.translation().y() = 1.65;
-  std::vector<DeviceUpdate> devices(5);
-  int i = 0;
-  for (auto& d : devices) {
-    d.serial = std::to_string(i++);
-    d.connected = d.pose.valid = true;
-    d.pose.state = TrackingState::Tracking;
-    d.pose.result = TrackingResult::RunningOk;
-    d.pose.worldFromImu.position = {0, 1, 0};
-  }
+  std::vector devices{LitTracker("0"), LitTracker("1"), LitTracker("2"), LitTracker("3"), LitTracker("4")};
   devices[1].pose.holdLeft = 3;
   devices[2].pose.velocity[0] = 0.5;
   devices[3].connected = false;
@@ -3070,15 +3086,7 @@ TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
 TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
   head.translation().y() = 1.65;
-  std::vector<DeviceUpdate> devices(2);
-  devices[0].serial = "first";
-  devices[1].serial = "late";
-  for (auto& d : devices) {
-    d.connected = true;
-    d.pose.state = TrackingState::Tracking;
-    d.pose.result = TrackingResult::RunningOk;
-    d.pose.worldFromImu.position = {0, 1, 0};
-  }
+  const std::vector devices{LitTracker("first"), LitTracker("late")};
   enum Scenario { Foot, Ambiguous, Offline, Disconnected, Disabled, Gone };
   for (auto scenario : {Foot, Ambiguous, Offline, Disconnected, Disabled, Gone}) {
     SCOPED_TRACE(scenario);
@@ -3110,16 +3118,7 @@ TEST(BodyCalibration, OnlyLiveOwnersReserveKnownRolesAtMatching) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
   head.translation().y() = 1.65;
   const BodyRoles known{{"owner", BodyRole::Waist}, {"excluded", BodyRole::None}};
-  std::vector<DeviceUpdate> devices(3);
-  devices[0].serial = "owner";
-  devices[1].serial = "replacement";
-  devices[2].serial = "excluded";
-  for (auto& d : devices) {
-    d.connected = d.pose.valid = true;
-    d.pose.state = TrackingState::Tracking;
-    d.pose.result = TrackingResult::RunningOk;
-    d.pose.worldFromImu.position = {0, 1, 0};
-  }
+  std::vector devices{LitTracker("owner"), LitTracker("replacement"), LitTracker("excluded")};
   devices[0].pose.valid = false;  // Occlusion alone must not free the waist.
   devices[2].pose.worldFromImu.position = {-0.15, 0.1, 0};
   for (bool disconnect : {false, true}) {
@@ -3139,17 +3138,8 @@ TEST(BodyCalibration, OnlyLiveOwnersReserveKnownRolesAtMatching) {
 TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
   head.translation().y() = 1.65;
-  std::vector<DeviceUpdate> devices(3);
-  devices[0].serial = "waist";
-  devices[1].serial = "left";
-  devices[2].serial = "right";
-  devices[0].pose.worldFromImu.position = {0, 1, 0};
+  std::vector devices{LitTracker("waist"), LitTracker("left"), LitTracker("right")};
   devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
-  for (auto& d : devices) {
-    d.connected = d.pose.valid = true;
-    d.pose.state = TrackingState::Tracking;
-    d.pose.result = TrackingResult::RunningOk;
-  }
   enum Scenario { Dropout, Motion, Lost, Intermittent, HeadDropout, HeadLost };
   const std::pair<Scenario, int> cases[] = {{Dropout, 21}, {Motion, 21}, {Lost, 11}, {Intermittent, 50},
                                            {HeadDropout, 22}, {HeadLost, 12}};
