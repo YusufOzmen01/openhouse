@@ -3417,9 +3417,18 @@ class Provider : public IServerTrackedDeviceProvider {
   void TakeHostPoses(const nlohmann::json& j, double now) {
     appHead_ = j.contains("head") ? PoseFromArray(j.at("head")) : std::nullopt;
     appDevices_.clear();
-    if (const auto it = j.find("devices"); it != j.end() && it->is_object())
-      for (const auto& [serial, pose] : it->items())
-        if (const auto p = PoseFromArray(pose)) appDevices_[serial] = *p;
+    if (const auto it = j.find("devices"); it != j.end() && it->is_object()) {
+      // Resolve only our registered devices, and keep the alignment lookup keyed by radio.
+      for (const auto& [serial, device] : devices_) {
+        if (!device->Active() || device->Info().role == lh::DeviceRole::BaseStation) continue;
+        const auto& host = device->Info().hostSerial;
+        auto pose = it->end();
+        if (!host.empty() && host != serial && !devices_.count(host)) pose = it->find(host);
+        if (pose == it->end()) pose = it->find(serial);
+        if (pose != it->end())
+          if (const auto p = PoseFromArray(*pose)) appDevices_[serial] = *p;
+      }
+    }
     appPosesAt_ = now;
   }
   void UpdateHostHead(const std::vector<lh::DeviceUpdate>& updates, double now) {

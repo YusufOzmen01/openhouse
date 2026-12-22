@@ -76,35 +76,44 @@ inline BodyRoles GuessStandingRoles(const TrackerPositions& trackers, double hei
   BodyRoles out;
   if (trackers.empty() || !(height >= 1.2 && height <= 2.2)) return out;
   const double tall = height * 0.936;
-  // where each role sits: height as a share of eye height, sideways (m, + right), and how far sideways may stray
-  struct Spot { BodyRole role; double height, side, sideSlack; };
-  const Spot spots[] = {{BodyRole::LeftFoot, 0.06, -0.12, 0.25},  {BodyRole::RightFoot, 0.06, 0.12, 0.25},
-                        {BodyRole::LeftKnee, 0.30, -0.11, 0.2},   {BodyRole::RightKnee, 0.30, 0.11, 0.2},
-                        {BodyRole::Waist, 0.57, 0, 0.15},         {BodyRole::Chest, 0.78, 0, 0.12},
-                        {BodyRole::LeftElbow, 0.68, -0.30, 0.25}, {BodyRole::RightElbow, 0.68, 0.30, 0.25}};
+  // Height as a share of eye height, distance from the centerline (m), and how far sideways a tracker may stray.
+  struct Spot { BodyRole left, right; double height, side, sideSlack; };
+  const Spot spots[] = {{BodyRole::LeftFoot, BodyRole::RightFoot, 0.06, 0.12, 0.25},
+                        {BodyRole::LeftKnee, BodyRole::RightKnee, 0.30, 0.11, 0.2},
+                        {BodyRole::Waist, BodyRole::Waist, 0.57, 0, 0.15},
+                        {BodyRole::Chest, BodyRole::Chest, 0.78, 0, 0.12},
+                        {BodyRole::LeftElbow, BodyRole::RightElbow, 0.68, 0.30, 0.25}};
+  constexpr double kMaxCost = 1.35, kPairBonus = 0.25;
+  const auto costAt = [tall](const Eigen::Vector3d& p, const Spot& spot) -> std::optional<double> {
+    if (!p.allFinite() || std::abs(p.z()) > 0.45 || (spot.side != 0 && std::abs(p.x()) < 0.045)) return std::nullopt;
+    const double dh = std::abs((p.y() + tall) / tall - spot.height), ds = std::abs(std::abs(p.x()) - spot.side);
+    if (dh > 0.09 || ds > spot.sideSlack) return std::nullopt;
+    return dh / 0.09 + ds / spot.sideSlack;
+  };
   std::set<BodyRole> taken;
   for (const auto& [serial, role] : known) taken.insert(role);
   struct Fit { double cost; size_t tracker; BodyRole role; };
   std::vector<Fit> fits;
-  const auto inRange = [](const Eigen::Vector3d& p) { return p.allFinite() && std::abs(p.z()) <= 0.45; };
   for (size_t t = 0; t < trackers.size(); ++t) {
     const auto& [serial, p] = trackers[t];
-    if (known.count(serial) || !inRange(p)) continue;
-    const double h = (p.y() + tall) / tall, side = p.x();
+    if (known.count(serial)) continue;
     for (const auto& spot : spots) {
-      const double dh = std::abs(h - spot.height), ds = std::abs(side - spot.side);
-      if (dh > 0.09 || ds > spot.sideSlack || taken.count(spot.role)) continue;
-      double cost = dh / 0.09 + ds / spot.sideSlack;
+      const auto role = p.x() < 0 ? spot.left : spot.right;
+      auto cost = costAt(p, spot);
+      if (!cost || taken.count(role)) continue;
       if (spot.side != 0) {
-        if (std::abs(side) < 0.045 || side * spot.side < 0) continue;
-        // Prefer a mirrored partner at the same height, including an already identified one.
+        const auto opposite = p.x() < 0 ? spot.right : spot.left;
         for (const auto& [other, q] : trackers) {
-          if (!inRange(q) || (known.count(other) && known.at(other) == BodyRole::None)) continue;
-          if (q.x() * side >= 0 || std::abs(q.y() - p.y()) > 0.10) continue;
-          if (std::abs(q.x() + side) < 0.10) { cost -= 0.25; break; }
+          if (q.x() * p.x() >= 0 || std::abs(q.y() - p.y()) > 0.10 || std::abs(q.x() + p.x()) >= 0.10) continue;
+          const auto it = known.find(other);
+          if (it == known.end() ? taken.count(opposite) != 0 : it->second != opposite) continue;
+          const auto partner = costAt(q, spot);
+          if (!partner || *partner - kPairBonus > kMaxCost) continue;
+          *cost -= kPairBonus;
+          break;
         }
       }
-      if (cost <= 1.35) fits.push_back({cost, t, spot.role});
+      if (*cost <= kMaxCost) fits.push_back({*cost, t, role});
     }
   }
   // Require a clear best match in both directions. Never give a runner-up the other side by default.

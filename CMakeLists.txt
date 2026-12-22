@@ -491,7 +491,7 @@ if(LH_BUILD_VIEWER)
         if(OPENXR_HEADERS)
           add_executable(openhouse-headpose apps/openhouse-headpose/main.cpp)
           target_include_directories(openhouse-headpose PRIVATE ${OPENXR_HEADERS})
-          target_link_libraries(openhouse-headpose PRIVATE ${CMAKE_DL_LIBS})
+          target_link_libraries(openhouse-headpose PRIVATE ${CMAKE_DL_LIBS} nlohmann_json::nlohmann_json)
           target_compile_options(openhouse-headpose PRIVATE -Wno-missing-field-initializers)  # OpenXR's {XR_TYPE_...} style
           install(TARGETS openhouse-headpose RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
         else()

@@ -3029,11 +3029,19 @@ TEST(BodyCalibration, RotatedStandingSetsAndMissingFeet) {
 TEST(BodyCalibration, OnlyPlausiblePositionsCountForSymmetry) {
   TrackerPositions trackers{{"right", {0.09, -0.595, 0}}};
   EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
-  trackers.emplace_back("left", Eigen::Vector3d(-0.09, -0.595, 2));
+  trackers.emplace_back("left", Eigen::Vector3d(-0.01, -0.50, 0));
+  EXPECT_FALSE(GuessStandingRoles(trackers, 1.75, {}).count("right"));
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {{"left", BodyRole::Chest}}).empty());
+  trackers.back().second = Eigen::Vector3d(-0.06, -0.65, 0);  // Cannot qualify as an elbow even with a partner.
+  EXPECT_FALSE(GuessStandingRoles(trackers, 1.75, {}).count("right"));
+  trackers.back().second = Eigen::Vector3d(-0.09, -0.595, 2);
   EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
   trackers.back().second.z() = NAN;
   EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
   trackers.back().second.z() = 0;
+  EXPECT_FALSE(GuessStandingRoles(trackers, 1.75, {{"other", BodyRole::LeftElbow}}).count("right"));
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {{"left", BodyRole::LeftKnee}}).empty());
+  EXPECT_EQ(GuessStandingRoles(trackers, 1.75, {{"left", BodyRole::LeftElbow}}), (BodyRoles{{"right", BodyRole::RightElbow}}));
   EXPECT_EQ(GuessStandingRoles(trackers, 1.75, {}), (BodyRoles{{"left", BodyRole::LeftElbow}, {"right", BodyRole::RightElbow}}));
 }
 

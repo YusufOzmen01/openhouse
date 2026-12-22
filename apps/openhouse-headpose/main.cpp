@@ -1,9 +1,9 @@
 // openhouse-headpose: the headset's pose for the driver under Monado and WiVRn, which, unlike SteamVR, don't give
-// drivers the pose of a headset that isn't theirs (a standalone one streamed in). The driver starts it there while
-// Move covered body or arms is on; it exits when the driver or the runtime goes.
+// drivers the pose of a headset that isn't theirs (a standalone one streamed in). The driver runs it during tracker
+// role detection or while Move covered body or arms is on.
 //
-// A headless OpenXR client (XR_MND_headless): the headset (the view space) and every device of ours (XR_MNDX_xdev_space,
-// by serial) in one runtime space, about 60 times a second, sent as the telemetry command
+// A headless OpenXR client (XR_MND_headless): the headset (the view space) and devices identified by serial
+// (XR_MNDX_xdev_space) in one runtime space, about 60 times a second, sent as the telemetry command
 //   {"type":"command","cmd":"hostPose","head":[x,y,z,qw,qx,qy,qz],"devices":{"LHR-...":[x,y,z,qw,qx,qy,qz]}}
 // The driver learns where that space sits in its own from a still device of ours, as it does under SteamVR.
 // The OpenXR loader is opened at run time, so the package doesn't need it to start.
@@ -18,6 +18,7 @@
 #define XR_USE_TIMESPEC 1
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#include <nlohmann/json.hpp>
 
 #include <cerrno>
 #include <cstdarg>
@@ -126,16 +127,20 @@ std::string PoseJson(const XrPosef& p) {
   return s;
 }
 
-// A serial of ours (LHR-...) in a device's serial or name, else "".
-std::string OurSerial(const XrXDevPropertiesMNDX& p) {
-  for (const char* text : {p.serial, p.name}) {
+// Some runtimes embed the radio serial in a longer string. Others only expose the registered maker serial.
+std::string DeviceKey(const XrXDevPropertiesMNDX& p) {
+  std::string serial(p.serial, strnlen(p.serial, sizeof p.serial));
+  const std::string name(p.name, strnlen(p.name, sizeof p.name));
+  for (const char* text : {serial.c_str(), name.c_str()}) {
     const char* at = std::strstr(text, "LHR-");
-    if (!at) continue;
-    std::string s(at, 4);
-    for (const char* c = at + 4; (*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'F'); ++c) s += *c;
-    if (s.size() == 12) return s;
+    if (at && std::strspn(at + 4, "0123456789ABCDEF") == 8) {
+      serial.assign(at, 12);
+      break;
+    }
   }
-  return "";
+  if (serial.empty()) return {};
+  // Escape the serial once when the device list changes.
+  return nlohmann::json(serial).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + ":";
 }
 
 // Gone with the runtime: the process that started it (the runtime's service, which loads the driver) ending, or the
@@ -249,7 +254,7 @@ int Run() {
 
   XrXDevListMNDX list = XR_NULL_HANDLE;
   uint64_t listGeneration = ~0ull;
-  std::map<std::string, XrSpace> ours;
+  std::map<std::string, XrSpace> spaces;
   const auto refreshDevices = [&] {
     if (!list) {
       XrCreateXDevListInfoMNDX li{XR_TYPE_CREATE_XDEV_LIST_INFO_MNDX, nullptr};
@@ -258,8 +263,8 @@ int Run() {
     uint64_t g = 0;
     if (XR_FAILED(generation(list, &g)) || g == listGeneration) return;
     // a new generation: the old list's ids are stale, so its spaces go with it
-    for (auto& [serial, space] : ours) destroySpace(space);
-    ours.clear();
+    for (auto& [key, space] : spaces) destroySpace(space);
+    spaces.clear();
     destroyList(list);
     list = XR_NULL_HANDLE;
     XrCreateXDevListInfoMNDX li{XR_TYPE_CREATE_XDEV_LIST_INFO_MNDX, nullptr};
@@ -273,13 +278,13 @@ int Run() {
       XrGetXDevInfoMNDX gi{XR_TYPE_GET_XDEV_INFO_MNDX, nullptr, id};
       XrXDevPropertiesMNDX p{XR_TYPE_XDEV_PROPERTIES_MNDX};
       if (XR_FAILED(properties(list, &gi, &p)) || !p.canCreateSpace) continue;
-      const std::string serial = OurSerial(p);
-      if (serial.empty() || ours.count(serial)) continue;
+      const std::string key = DeviceKey(p);
+      if (key.empty() || spaces.count(key)) continue;
       XrCreateXDevSpaceInfoMNDX ci{XR_TYPE_CREATE_XDEV_SPACE_INFO_MNDX, nullptr, list, id, {{0, 0, 0, 1}, {0, 0, 0}}};
       XrSpace s = XR_NULL_HANDLE;
-      if (XR_SUCCEEDED(createXDevSpace(session, &ci, &s))) ours[serial] = s;
+      if (XR_SUCCEEDED(createXDevSpace(session, &ci, &s))) spaces[key] = s;
     }
-    Log("%zu devices of ours", ours.size());
+    Log("%zu device spaces", spaces.size());
   };
 
   bool running = false, done = false;
@@ -324,10 +329,12 @@ int Run() {
       line += locate(view, &head) ? PoseJson(head) : "null";
       line += ",\"devices\":{";
       bool first = true;
-      for (const auto& [serial, space] : ours) {
+      for (const auto& [key, space] : spaces) {
         XrPosef p;
         if (!locate(space, &p)) continue;
-        line += (first ? "\"" : ",\"") + serial + "\":" + PoseJson(p);
+        if (!first) line += ',';
+        line += key;
+        line += PoseJson(p);
         first = false;
       }
       line += "}}\n";
