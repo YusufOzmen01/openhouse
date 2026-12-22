@@ -134,6 +134,10 @@ inline BodyRoles GuessRoles(const std::optional<Eigen::Isometry3d>& head, Tracke
   return GuessStandingRoles(trackers, height, known);
 }
 
+inline bool BodyDevicePresent(const DeviceUpdate& d) {
+  return d.enabled && d.connected && d.pose.state != TrackingState::Disconnected;
+}
+
 // Sample at 20 Hz. Dropouts reset only unfinished samples.
 struct RoleDetection {
   double start = 0, last = -1e9;
@@ -180,7 +184,7 @@ struct RoleDetection {
     bool recovering = false;
     present.clear();
     for (const auto& d : devices) {
-      if (d.role != DeviceRole::Tracker || !d.enabled || !d.connected || d.pose.state == TrackingState::Disconnected) continue;
+      if (d.role != DeviceRole::Tracker || !BodyDevicePresent(d)) continue;
       present.insert(d.serial);
       if (stable.count(d.serial)) continue;
       const Eigen::Vector3d p = Eigen::Map<const Eigen::Vector3d>(d.pose.worldFromImu.position.data());

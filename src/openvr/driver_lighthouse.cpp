@@ -1659,6 +1659,7 @@ class Provider : public IServerTrackedDeviceProvider {
     g_recorder.Close();
     devices_.clear();
     snapshot_ = {};
+    updates_.clear();
     detection_.reset();
     detected_.clear();
     standable_.clear();
@@ -1877,7 +1878,7 @@ class Provider : public IServerTrackedDeviceProvider {
         const bool queued = session_->PowerOff(serial);
         Log("power-off " + serial + (queued ? " queued" : " ignored (replay/offline/disabled)"));
       }
-      const auto updates = session_->Updates();
+      updates_ = session_->Updates();
       // Base stations, configs and the room only change slowly.
       if (now - lastSnapshot_ > 0.25 || devices_.empty()) {
         lastSnapshot_ = now;
@@ -1992,18 +1993,18 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
         lastTelemetry_ = now;
-        g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
+        g_telemetry.PublishState(now, snapshot_, updates_, session_->Receivers(),
                                  {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
                                   session_->RoomResets()},
                                  session_->DoormanDongles());
       }
-      for (const auto& u : updates) {
+      for (const auto& u : updates_) {
         auto found = devices_.find(u.serial);
         if (found != devices_.end()) found->second->Update(u, SteadyNowFor(now));
       }
-      AssignWandHands(updates);
-      UpdateHostHead(updates, now);
-      const bool sampled = detection_ && detection_->Update(now, updates, hostHead_, roleSources_);
+      AssignWandHands(updates_);
+      UpdateHostHead(updates_, now);
+      const bool sampled = detection_ && detection_->Update(now, updates_, hostHead_, roleSources_);
       if (sampled || now - lastTuning_ >= 1.0) {
         lastTuning_ = now;
         ApplyTuning(false);
@@ -2142,6 +2143,7 @@ class Provider : public IServerTrackedDeviceProvider {
   std::atomic<bool> stop_{false};
   std::map<std::string, std::unique_ptr<Device>> devices_;
   lh::SessionSnapshot snapshot_;
+  std::vector<lh::DeviceUpdate> updates_;
   lh::openvr::RawAlignment alignment_;
   bool steamFrame_ = false;
   // The host frame eases into a changed room frame (a base re-solved moves it a few mm or cm)
@@ -3286,13 +3288,10 @@ class Provider : public IServerTrackedDeviceProvider {
     std::set<std::string> present;
     std::map<std::string, std::string> hostSerials;
     BodyRoles hands, manual, steam;
-    const bool matching = detection_ && detection_->finished;
-    for (const auto& d : snapshot_.devices) {
-      const auto& serial = d.info.serial;
-      // The final sample is newer than the periodic snapshot.
-      if (matching && d.info.role == lh::DeviceRole::Tracker) {
-        if (!detection_->present.count(serial)) continue;
-      } else if (d.pose.state == lh::TrackingState::Disconnected) continue;
+    // A tracker can reconnect between the periodic snapshot and a detection request.
+    for (const auto& d : updates_) {
+      if (!BodyDevicePresent(d)) continue;
+      const auto& serial = d.serial;
       const auto device = devices_.find(serial);
       if (device == devices_.end()) continue;
       const auto& tracker = *device->second;
@@ -3300,7 +3299,7 @@ class Provider : public IServerTrackedDeviceProvider {
         if (tracker.AutoHand()) hands[serial] = tracker.AutoHand() == TrackedControllerRole_LeftHand ? R::LeftHand : R::RightHand;
         continue;
       }
-      if (d.info.role != lh::DeviceRole::Tracker) continue;
+      if (d.role != lh::DeviceRole::Tracker) continue;
       present.insert(serial);
       hostSerials[serial] = tracker.Info().hostSerial;
       if (const auto it = file.find(serial); it != file.end() && it->is_string()) {
@@ -3324,7 +3323,7 @@ class Provider : public IServerTrackedDeviceProvider {
     const BodyRoles empty;
     auto resolved = ResolveBodyRoles(present, bodyRoleOwners_, manual, FromVrchat() ? vrchat : empty,
                                      steam, lh::openvr::RadioRoles(standable_, hostSerials), detected_);
-    if (matching) {
+    if (detection_ && detection_->finished) {
       for (const auto& [serial, role] : detection_->Match(height, resolved)) {
         if (!present.count(serial)) continue;
         detected_[serial] = resolved.roles[serial] = role;
@@ -3353,8 +3352,8 @@ class Provider : public IServerTrackedDeviceProvider {
       logged = text;
     }
     roleSources_ = std::move(resolved.sources);
-    hands.merge(resolved.roles);
-    session_->SetBodyRoles(hands);
+    resolved.roles.merge(hands);
+    session_->SetBodyRoles(resolved.roles);
     const bool complete = !present.empty() && roleSources_.size() == present.size();
     if (complete) detectionStatus_ = "complete";
     else if (detection_ || detectionStatus_ != "idle") detectionStatus_ = "uncertain";

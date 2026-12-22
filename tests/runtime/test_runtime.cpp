@@ -3194,6 +3194,38 @@ TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
   }
 }
 
+TEST(BodyCalibration, FootReconnectedBeforeFirstSampleKeepsDetectionOpen) {
+  using R = BodyRole;
+  std::vector devices{LitTracker("W"), LitTracker("L"), LitTracker("R")};
+  devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  devices[2].pose.worldFromImu.position = {0.15, 0.1, 0};
+  const BodyRoles manual{{"W", R::Waist}, {"L", R::LeftFoot}};
+  std::map<R, std::string> owners;
+  ResolvedBodyRoles claims;
+  const auto refresh = [&] {
+    std::set<std::string> present;
+    for (const auto& d : devices) if (BodyDevicePresent(d)) present.insert(d.serial);
+    claims = ResolveBodyRoles(present, owners, manual, {}, {}, {}, {});
+    return !present.empty() && claims.sources.size() == present.size();
+  };
+  devices[2].connected = false;
+  ASSERT_TRUE(refresh());
+  devices[2].connected = true;
+  RoleDetection window;
+  window.calibration = "button";
+  EXPECT_TRUE(window.RolesApplied(refresh(), owners).empty());
+  ASSERT_FALSE(window.finished);
+
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  for (int tick = 0; tick <= 10; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    EXPECT_EQ(window.Update(now, devices, head, claims.sources), tick == 10);
+  }
+  EXPECT_EQ(window.Match(1.75, claims), (BodyRoles{{"R", R::RightFoot}}));
+}
+
 TEST(BodyCalibration, LateFootAssignmentMeasuresOnceEvenIfOtherTrackersAreMissing) {
   using R = BodyRole;
   for (bool complete : {true, false}) {

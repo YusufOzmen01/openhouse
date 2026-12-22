@@ -168,11 +168,10 @@ inline ResolvedBodyRoles ResolveBodyRoles(const std::set<std::string>& present, 
                                           const BodyRoles& standable, const BodyRoles& detected) {
   ResolvedBodyRoles out;
   std::map<BodyRole, std::string> kept;
-  BodyRoles requested;
   const auto assign = [&](RoleSource source, const BodyRoles& roles) {
     for (const auto& [serial, role] : roles) {
       if (!present.count(serial) || !out.sources.emplace(serial, source).second || role == BodyRole::None) continue;
-      requested[serial] = role;
+      out.roles[serial] = role;
       auto& winner = kept[role];
       if (winner.empty() || (out.sources.at(winner) == source && owners[role] == serial)) winner = serial;
     }
@@ -182,9 +181,9 @@ inline ResolvedBodyRoles ResolveBodyRoles(const std::set<std::string>& present, 
   assign(RoleSource::SteamVR, steam);
   assign(RoleSource::Standable, standable);
   assign(RoleSource::Detected, detected);
-  for (const auto& [role, serial] : kept) out.roles[serial] = role;
-  for (const auto& [serial, role] : requested)
-    if (kept.at(role) != serial) out.unusedBy[serial] = kept.at(role);
+  for (const auto& [serial, role] : out.roles)
+    if (const auto& winner = kept.at(role); winner != serial) out.unusedBy[serial] = winner;
+  for (const auto& [serial, winner] : out.unusedBy) out.roles.erase(serial);
   owners = std::move(kept);
   return out;
 }
