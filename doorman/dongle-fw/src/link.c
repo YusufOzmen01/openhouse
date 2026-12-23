@@ -1315,6 +1315,8 @@ static int auto_may_listen(int n)
 #define SYNC_RETRY_MS     500u
 #define SYNC_BLOCK_MS    1400u                 /* a follower this long without its leader: the listen that stops the POLLs */
 #define SYNC_SLICE_END_US  80u                 /* a short listen ends this long before the next POLL, to set it up */
+#define SYNC_YOUNG_MS   20000u                 /* just started: looks for others often */
+#define SYNC_HELLO_MS    6000u                 /* and doesn't lead yet: its JOINs come every 2 cycles until then */
 #define SYNC_NEAR_MS    20000u                 /* a dongle heard this long ago is still looked for often */
 #define SYNC_LISTEN_US   22000u
 #define SYNC_RX_GUARD_US   1000u                 /* radio ramp, JOIN airtime and transmit lag */
@@ -1379,6 +1381,7 @@ static void sy_schedule(int *beacon, int *listen)
 /* A JOIN heard from another dongle (p: its frame, n its length, ta: its address time). */
 static GRP_M uint32_t sy_root_heard;
 static GRP_M uint8_t sy_root_misses;
+static GRP_M uint32_t sy_on_ms;                /* when its first device came on (0: none on) */
 static GRP_M uint32_t sy_near_ms;              /* a dongle that would lead this one was heard (0: never) */
 static uint32_t sy_hits0(void) { return sy_root_heard; }
 static void sy_heard(const uint8_t *p, int n, uint32_t ta)
@@ -1529,7 +1532,8 @@ static int sy_discover_due(int n)
   }
   /* A dongle that would lead this one is about: its JOINs come every 8 cycles once it leads (~100 ms with ten
      devices), and a listen catches one in five of them. At one listen in 5 s joining it took ~15-25 s. */
-  const int near = sy_near_ms && ms_ticks - sy_near_ms < SYNC_NEAR_MS;
+  /* Just started counts too: its first JOIN of a leader is the slow one to get. */
+  const int near = (sy_near_ms && ms_ticks - sy_near_ms < SYNC_NEAR_MS) || !sy_on_ms || ms_ticks - sy_on_ms < SYNC_YOUNG_MS;
   const uint32_t interval = near || (sy_lost && ms_ticks - sy_lost_ms < 10000u) ? SYNC_RETRY_MS : SYNC_DISCOVER_MS;
   return sy_mode == SY_ALONE && ms_ticks - sy_disc_ms >= interval;
 }
@@ -1560,7 +1564,12 @@ static void sy_decide(int n, int sat)
   (void)sat;
   if (!link_on || sy_off) { sy_mode = SY_ALONE; return; }      /* repeaters move its cycle: on its own */
   if (sy_mode == SY_FOLLOW && (ms_ticks - sy_root_ms > SYNC_LOST_MS || sy_root != lowest)) { sy_mode = SY_ALONE; sy_lost++; sy_lost_ms = ms_ticks; }
-  if (sy_mode != SY_FOLLOW) sy_mode = live && lowest == net_base ? SY_LEAD : SY_ALONE;
+  /* A dongle that just started doesn't lead at once: on its own its JOINs come often enough for the others' listen
+     every 5 s to hear one. They then look for it often (sy_near_ms); as a leader's, one in five was heard. */
+  if (!n) sy_on_ms = 0;
+  else if (!sy_on_ms) sy_on_ms = ms_ticks ? ms_ticks : 1;
+  const int hello = sy_mode == SY_ALONE && ms_ticks - sy_on_ms < SYNC_HELLO_MS;
+  if (sy_mode != SY_FOLLOW) sy_mode = live && lowest == net_base && !hello ? SY_LEAD : SY_ALONE;
   if (sy_mode == SY_LEAD) {                                 /* the shared cycle: the most any of them needs */
     /* The count-0 cycle just ended with its beacon. Take the tuple its followers heard before
        working out what the next beacon will announce. */

@@ -147,6 +147,7 @@ static void reset_all(uint32_t ms)
   memset(chs, 0, sizeof chs); memset(rc, 0, sizeof rc);
   mask = next_mask = 0xFFFF; home = home_host = 0xFFFF; home_set = 0; ch_eval_ms = 0; cycle = 0;
   sp_n = sp_cand = 0; sp_since_ms = sp_seen_ms = 0;
+  sy_on_ms = ms - 60000u; sy_near_ms = 0;                   /* on for a while */
   ch_cfg.bad = CH_BAD_PCT; ch_cfg.min_on = 0; ch_cfg.everywhere = CH_EVERYWHERE_PCT; ch_cfg.flags = 0;
   ref_mask = ref_next = 0xFFFF; ref_eval_ms = 0;
   ms_ticks = ms;
@@ -812,7 +813,7 @@ static void test_repeater_target(void)
 static void test_sync_cycle(void)
 {
   uint8_t beacon[DML_JOIN_LEN_S] = { DML_JOIN };
-  ms_ticks = 1000; link_on = 1; net_base = 1;
+  ms_ticks = 1000; link_on = 1; net_base = 1; sy_on_ms = ms_ticks - 60000u;
   sy_peer[0].base = 2; sy_peer[0].ms = ms_ticks;
   sy_need_slot = 799; sy_need_r8 = 0;
   sy_decide(5, 0);
@@ -1806,8 +1807,41 @@ static void test_join_time(void)
   }
   CHECK(joined == 30 && worst < 12000u && sum / 30u < 5000u, "joined %u of 30, on average after %u ms, at worst %u ms", joined, sum / 30u, worst);
   printf("  joining a leader heard of: %u of 30, on average after %u ms, at worst %u ms\n", joined, sum / 30u, worst);
+  /* A dongle just started next to a leader it never heard: looks often too. */
+  sum = worst = 0; joined = 0;
+  for (unsigned k = 0; k < 30; k++) {
+    repeater_main(0, 0, 10);
+    const uint32_t root = 1; net_base = 2; sy_on_ms = 0; sy_lost = 0; sy_disc_ms = ms_ticks;
+    uint8_t *join = air_sibling + 1;
+    memset(air_sibling, 0, sizeof air_sibling);
+    air_sibling[0] = DML_JOIN_LEN_S; join[0] = DML_JOIN; memcpy(join + 1, &root, sizeof root);
+    join[30] = DML_SYNC_F_LEAD; join[31] = 150; join[32] = 10;
+    follower_steady_slot = 150; follower_revert_at = 0;
+    follower_beacon_interval = follower_steady_interval = SYNC_EVERY * P;
+    follower_beacon = t_c + 3000u + k * (SYNC_EVERY * P / 30u);
+    air_sibling_tx = follower_beacon;
+    radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+    const uint32_t start = ms_ticks;
+    while (sy_mode != SY_FOLLOW && ms_ticks - start < 30000u) link_poll();
+    const uint32_t took = ms_ticks - start;
+    joined += sy_mode == SY_FOLLOW; sum += took; if (took > worst) worst = took;
+    air_tracker_poll = NULL; air_sibling_tx = 0;
+  }
+  CHECK(joined == 30 && worst < 12000u && sum / 30u < 5000u, "just started: joined %u of 30, on average after %u ms, at worst %u ms", joined, sum / 30u, worst);
+  printf("  just started next to a leader: %u of 30, on average after %u ms, at worst %u ms\n", joined, sum / 30u, worst);
+  /* the lowest base just started: heard others, but says hello first */
+  repeater_main(0, 0, 3); net_base = 1; sy_on_ms = 0;
+  sy_peer[0].base = 2; sy_peer[0].ms = ms_ticks;
+  sy_decide(3, 0);
+  CHECK(sy_mode == SY_ALONE, "a dongle that just started doesn't lead yet");
+  ms_ticks += SYNC_HELLO_MS; sy_peer[0].ms = ms_ticks;
+  sy_decide(3, 0);
+  CHECK(sy_mode == SY_LEAD, "after SYNC_HELLO_MS it does");
+  ms_ticks += 100; sy_peer[0].ms = ms_ticks; sy_on_ms = ms_ticks;
+  sy_decide(3, 0);
+  CHECK(sy_mode == SY_LEAD, "and goes on leading");
   /* nobody around: a listen every 5 s as before */
-  repeater_main(0, 0, 3); sy_near_ms = 0; sy_lost = 0; sy_disc_ms = ms_ticks;
+  repeater_main(0, 0, 3); sy_lost = 0; sy_disc_ms = ms_ticks;
   ms_ticks += SYNC_RETRY_MS;
   CHECK(!sy_discover_due(3), "nobody heard: no extra listens");
   ms_ticks += SYNC_DISCOVER_MS;
