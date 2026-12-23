@@ -424,7 +424,10 @@ start, slot length and slot count, so all send their POLLs at the same moments a
 - A follower takes slot and count from the leader's beacon and its cycle start from the beacon's address time (TIMER3
   capture) - 64 us - [33] + 700 us; small errors (under 150 us) are corrected by half each beacon. Its own beacon goes
   2 x rank cycles after the leader's (rank: 1 + the dongles between the leader's base and its own; up to 4 in step).
-  2 s without the leader's beacon: on its own again.
+  2 s without the leader's beacon: on its own again. From 500 ms without it, each cycle leaves two neighbouring slots
+  without a POLL and listens in them, moving on so every slot of all 8 cycles is covered (`sy_scan_slot`); only after
+  1.4 s does it listen in one piece (up to ~100 ms, no POLLs). That long listen used to come at 500 ms and stopped every
+  device for up to ~50 ms, then restarted the cycle ("fell behind", upstream issue 305).
 - Repeaters: every cycle in step is count x slot + the shared repeater room + the 700 us window. A main's NEEDs
   and its repeaters' SREPs go in the room (after every dongle's slots, never in the window); a repeater follows its
   main's NEEDs and beacon, so it's in step with all of them.

@@ -1302,6 +1302,8 @@ static int auto_may_listen(int n)
 #define SYNC_RECOVER_EARLY_US 700u             /* a late recovery listen opens this long before the tail, not 200 us */
 #define SYNC_RECOVER_MIN_US 300u               /* a JOIN needs this: 40 us ramp, 180 us on the air, and margin */
 #define SYNC_RETRY_MS     500u
+#define SYNC_BLOCK_MS    1400u                 /* a follower this long without its leader: the listen that stops the POLLs */
+#define SYNC_SLICE_END_US  80u                 /* a short listen ends this long before the next POLL, to set it up */
 #define SYNC_LISTEN_US   22000u
 #define SYNC_RX_GUARD_US   1000u                 /* radio ramp, JOIN airtime and transmit lag */
 #define SYNC_PERIOD_GROWTH_US 400u               /* per-cycle growth allowed for in a recovery scan */
@@ -1419,9 +1421,36 @@ static void sy_listen(uint32_t until, int service, int stop_on_root)
       }
       NRF_RADIO->TASKS_START = 1;
     }
-    if (service && idle_hook) idle_hook();
+    if (service && idle_hook && (service == 1 || (int32_t)(until - us_now()) > 200)) idle_hook();
+    if (service == 2 && (int32_t)(until - us_now()) > 150) decode_some();   /* (as wait_until) */
   }
   radio_off();
+}
+/* A follower that stopped hearing its leader, short listens between its POLLs (it used to stop all of them for up to
+   ~50 ms at once, and restart its cycle after). Each cycle leaves two neighbouring slots without a POLL and listens in
+   them. The leader's JOIN comes every SYNC_EVERY cycles, at one place of one of them while the grids don't move, so
+   the pair moves on by a slot each SYNC_EVERY cycles: after sy_n rounds every slot of all of them was listened in.
+   Within a round the pairs of following cycles lie apart, so no device is left out for long. With under 4 slots every
+   other cycle, for the same reason. A JOIN across the end of a cycle (~400 us there) is
+   missed: sy_discover_due's long listen, from SYNC_BLOCK_MS, is for those.
+   Returns the first slot of this cycle's pair, -1 for none. */
+static GRP_M uint16_t sy_scan;                 /* cycles since the short listens began */
+static GRP_M uint32_t sy_tail_early;           /* the join window's listen opens this long before it, at least */
+static int sy_scan_slot(int n)
+{
+  if (!n || sy_mode != SY_FOLLOW || ms_ticks - sy_root_ms < SYNC_RETRY_MS) { sy_scan = 0; return -1; }
+  const unsigned slots = sy_n ? sy_n : 1u, c = sy_scan % SYNC_EVERY, round = sy_scan / SYNC_EVERY;
+  sy_scan++;
+  if (slots < 4u) return (c + round) & 1u ? -1 : (int)((round / 2u + c) % slots);
+  return (int)((round + 2u * c) % slots);
+}
+/* The listen in that pair. The last slot runs into the join window: the window's own listen opens early instead,
+   when it has one (window), so no JOIN falls between the two. */
+static void sy_slice(int first, uint32_t len, int window)
+{
+  if (first == (int)sy_n - 1 && window) { sy_tail_early = len; return; }
+  const uint32_t last = (uint32_t)first + 2u < sy_n ? (uint32_t)first + 2u : sy_n;
+  sy_listen(t_c + last * len - SYNC_SLICE_END_US, 2, 1);
 }
 /* The end of a cycle in step: the join window, the same for all of them (period_us: this cycle's length). */
 static uint8_t sy_in;                          /* this cycle runs in step */
@@ -1443,7 +1472,9 @@ static void sy_window(int beacon, int listen)
     const int wide = recover && ms_ticks - sy_root_ms >= SYNC_RECOVER_LATE_MS;
     const uint32_t h = sy_hits0();
     sy_sibling_rx = listen == SY_RX_SIBLING;
-    wait_until(sy_tail - (wide ? SYNC_RECOVER_EARLY_US : 200u));
+    uint32_t early = wide ? SYNC_RECOVER_EARLY_US : 200u;
+    if (sy_tail_early > early) early = sy_tail_early;
+    wait_until(sy_tail - early);
     const uint32_t end = sy_tail + 600u;
     /* A POLL or NEED that ran late can leave no room for a whole JOIN. */
     if (listen != SY_RX_RECOVER || (int32_t)(end - us_now()) >= (int32_t)SYNC_RECOVER_MIN_US)
@@ -1461,9 +1492,10 @@ static int sy_discover_due(int n)
   if (!n || sy_off) return 0;
   if (sy_mode == SY_FOLLOW) {
     /* A missed JOIN can leave us using a stale period, so the next scheduled listens
-       may miss clean beacons too. Try the discovery listen before giving up the leader. */
+       may miss clean beacons too. The short listens (sy_scan_slot) come first, from SYNC_RETRY_MS;
+       try the discovery listen before giving up the leader. */
     const uint32_t age = ms_ticks - sy_root_ms;
-    return age >= SYNC_RETRY_MS && age < SYNC_LOST_MS && ms_ticks - sy_disc_ms >= SYNC_RETRY_MS;
+    return age >= SYNC_BLOCK_MS && age < SYNC_LOST_MS && ms_ticks - sy_disc_ms >= SYNC_RETRY_MS;
   }
   const uint32_t interval = sy_lost && ms_ticks - sy_lost_ms < 10000u ? SYNC_RETRY_MS : SYNC_DISCOVER_MS;
   return sy_mode == SY_ALONE && ms_ticks - sy_disc_ms >= interval;
@@ -3000,6 +3032,8 @@ void link_poll(void)
     if (n && !join && sy_rx == SY_RX_NONE && sy_mode == SY_FOLLOW && sy_root_misses == SYNC_RECOVER_MISSES)
       sy_rx = SY_RX_RECOVER;
   }
+  const int scan = sync ? sy_scan_slot(n) : -1;             /* the leader not heard: two slots to listen in */
+  sy_tail_early = 0;
   if (!hw || !n) wait_until(t_c);                           /* mode 3: the compare starts the first POLL */
   if (hx_usb_cost > 40) hx_usb_cost -= (hx_usb_cost - 40 + 15) / 16;   /* decays back toward 40 us */
   hop_cycle_start();
@@ -3009,6 +3043,10 @@ void link_poll(void)
     if (!((plan >> i) & 1)) continue;
     const uint32_t target = t_c + off, len = slot_len[i];
     off += len;
+    if (scan >= 0 && (k == scan || k == scan + 1)) {        /* left out this time, to hear the leader */
+      if (k++ == scan) sy_slice(scan, slot_us, sy_rx != SY_RX_NONE && !sat);
+      continue;
+    }
     if (!hw) wait_until(target);
     k++;
     if (slot_skipping(&sl[i])) continue;                    /* its place, left empty */
@@ -3038,6 +3076,10 @@ void link_poll(void)
     ex_hist[dur / 50 < EX_BUCKETS ? dur / 50 : EX_BUCKETS - 1]++; ex_hn++;
     ex_sum += dur; ex_n++;
     if (dur > ex_max) ex_max = dur;
+  }
+  if (scan >= k) {                                          /* the shared slots after its own devices' */
+    wait_until(t_c + (uint32_t)scan * slot_us);
+    sy_slice(scan, slot_us, sy_rx != SY_RX_NONE && !sat);
   }
   if (++ex_cycles >= 32) {                                  /* 90th percentile of the last 32 cycles */
     uint32_t c = 0, b = 0;

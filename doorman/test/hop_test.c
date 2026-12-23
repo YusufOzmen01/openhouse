@@ -18,6 +18,7 @@
  *   9. Boot import from both legacy pairing pages keeps the slot data and repeater settings.
  *  10. A follower that missed a change of period, with the leader back on the old one: which phases its tail
  *      listens find without the retry scan (spare tails, sibling turns, probe turns), also while relaying.
+ *  12. A follower that stops hearing its leader keeps polling every device while it looks for it.
  *  11. In step with more devices than the shared count: no restart storm, every device polled in turn.
  *   hop_test            exit status 0 when every check passed */
 #include <stdio.h>
@@ -841,6 +842,7 @@ static void test_sync_cycle(void)
         "rank-2 follower takes the beacon's tuple regardless of its own needs");
 }
 
+/* The long listen on its own (no short listens in this model: link_poll runs those, see test_sync_drought). */
 static uint32_t sync_missed_period(uint8_t slot8, uint8_t slots, uint8_t from, uint8_t to, unsigned *scans)
 {
   const uint32_t last_tail = 1000000;
@@ -895,7 +897,7 @@ static void test_sync_missed_period(void)
 {
   unsigned scans;
   const uint32_t legacy = sync_missed_period(250, 5, 100, 150, &scans);
-  CHECK(legacy && legacy <= 600000u && scans == 1,
+  CHECK(legacy && legacy <= (SYNC_BLOCK_MS + 100u) * 1000u && scans == 1,
         "single missed period change: recovered at %u us with %u scan(s)", legacy, scans);
   printf("  missed period change: reacquired after %u us with %u scan(s)\n", legacy, scans);
   sy_r8 = 100;
@@ -929,11 +931,13 @@ static void test_sync_missed_period(void)
   ms_ticks = 5092;
   CHECK(!sy_discover_due(5), "isolated missed beacon stays on the ordinary grid");
   ms_ticks = 5500;
-  CHECK(sy_discover_due(5), "500 ms without a beacon starts a recovery scan");
+  CHECK(!sy_discover_due(5), "500 ms without a beacon: only the short listens, no POLL held up");
+  ms_ticks = 5000 + SYNC_BLOCK_MS;
+  CHECK(sy_discover_due(5), "still none after SYNC_BLOCK_MS starts a recovery scan");
   sy_disc_ms = ms_ticks;
-  ms_ticks = 5999;
+  ms_ticks = 5499 + SYNC_BLOCK_MS;
   CHECK(!sy_discover_due(5), "a recovery scan waits 500 ms before retry");
-  ms_ticks = 6000;
+  ms_ticks = 5500 + SYNC_BLOCK_MS;
   CHECK(sy_discover_due(5) && !sy_discover_due(0), "retry only with active devices");
   sy_r8 = 255;
   CHECK(sy_discover_us() == 103000u, "recovery is capped at the largest legal beacon interval plus RX guard");
@@ -1367,7 +1371,7 @@ static int follower_restart_resume(uint8_t from, uint8_t to, unsigned shift_beac
   const uint32_t start_ms = ms_ticks, heard_before = sy_hits0(), relayed = sats[0].sreps;
   const uint32_t period = shift_beacons ? old_period : new_period;
   uint32_t previous_poll = 0, max_gap = 0;
-  while (ms_ticks - start_ms < 700u) {
+  while (ms_ticks - start_ms < SYNC_LOST_MS - 100u) {       /* (the short listens, then the long one) */
     link_poll();
     uint32_t gap = air_launch - previous_poll;
     if (previous_poll && gap > max_gap) max_gap = gap;
@@ -1414,7 +1418,7 @@ static void test_follower_restart_phases(void)
       char *list = found ? tails : scan;
       sprintf(list + strlen(list), " %u", k);
     }
-    printf("  rank 2, slot %u -> %u us and back after k JOINs: tail listens find k =%s; the retry scan k =%s\n",
+    printf("  rank 2, slot %u -> %u us and back after k JOINs: short listens find k =%s; the long one k =%s\n",
            sweep[i].from * 8u, sweep[i].to * 8u, tails, scan);
   }
 
@@ -1480,6 +1484,86 @@ static void test_sibling_turn_recovery(void)
           open[i].misses, open[i].age, lead_us, open[i].lead_us);
   }
   air_sibling_tx = 0;
+}
+
+/* A follower that stops hearing its leader keeps polling (issue 305). It used to listen for the leader's JOIN in one
+   blocking piece after 500 ms, ~50 ms without a POLL to anyone, then restarted its cycle ("fell behind").
+   quiet_ms: the leader's JOINs don't arrive for this long. shift_us: its grid moved by this meanwhile. */
+static uint32_t drought_last[DML_SLOTS], drought_gap[DML_SLOTS];
+static int drought_answer(uint32_t start, uint8_t ch, const uint8_t *p)
+{
+  (void)ch;
+  const unsigned i = p[1];
+  if (i < DML_SLOTS) {
+    if (drought_last[i] && start - drought_last[i] > drought_gap[i]) drought_gap[i] = start - drought_last[i];
+    drought_last[i] = start;
+  }
+  return 1;
+}
+typedef struct { uint32_t gap, period, found_ms; unsigned behind, lost, blocked; int follows; } drought_t;
+static drought_t drought_run(int slots, unsigned quiet_ms, uint32_t shift_us)
+{
+  repeater_main(0, 0, slots);
+  const uint32_t root = 1, period = (uint32_t)slots * 59u * 8u + 700u;
+  uint8_t *join = air_sibling + 1;
+  memset(air_sibling, 0, sizeof air_sibling);
+  air_sibling[0] = DML_JOIN_LEN_S;
+  join[0] = DML_JOIN;
+  memcpy(join + 1, &root, sizeof root);
+  join[30] = DML_SYNC_F_LEAD; join[31] = 59; join[32] = (uint8_t)slots;
+  net_base = 2;
+  const uint32_t last = t_c - 700u;
+  sy_heard(join, DML_JOIN_LEN_S, last + TX_ADDR_US);
+  t_c -= period; cycle_len = period;
+  follower_beacon_interval = follower_steady_interval = SYNC_EVERY * period;
+  follower_steady_slot = 59; follower_revert_at = 0;
+  follower_beacon = last + shift_us + follower_beacon_interval;
+  while (follower_beacon - last < quiet_ms * 1000u) follower_beacon += follower_beacon_interval;
+  air_sibling_tx = follower_beacon;
+  radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+  memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+  sy_disc_ms = ms_ticks; sy_behind = sy_lost = 0;
+  const uint32_t start = ms_ticks, heard = sy_hits0();
+  uint32_t disc = sy_disc_ms;
+  drought_t r = { .period = period };
+  while (ms_ticks - start < 2300u) {
+    link_poll();
+    if (sy_disc_ms != disc) { disc = sy_disc_ms; r.blocked++; }
+    if (!r.found_ms && sy_hits0() != heard) r.found_ms = ms_ticks - start;
+    if (r.found_ms && ms_ticks - start > r.found_ms + 100u) break;
+  }
+  for (int i = 0; i < slots; i++) if (drought_gap[i] > r.gap) r.gap = drought_gap[i];
+  r.behind = sy_behind; r.lost = sy_lost; r.follows = sy_mode == SY_FOLLOW;
+  air_tracker_poll = NULL; air_sibling_tx = 0;
+  return r;
+}
+static void test_sync_drought(void)
+{
+  static const uint8_t counts[] = { 1, 2, 3, 4, 5, 8, 10 };
+  uint32_t worst = 0;
+  for (unsigned i = 0; i < sizeof counts; i++)
+    for (unsigned quiet = 600; quiet <= 1200; quiet += 300) {
+      const drought_t r = drought_run(counts[i], quiet, 0);
+      CHECK(r.follows && r.found_ms && !r.lost, "%u devices, leader quiet %u ms: found again", counts[i], quiet);
+      CHECK(!r.behind && !r.blocked && r.gap <= 4u * r.period,
+            "%u devices, leader quiet %u ms: keeps polling (longest gap %u us, cycle %u us, restarts %u, blocking listens %u)",
+            counts[i], quiet, r.gap, r.period, r.behind, r.blocked);
+      if (r.gap / r.period > worst) worst = r.gap / r.period;
+    }
+  /* The leader's grid moved: its JOINs fall anywhere in the follower's cycle. Short listens find most of them; the
+     blocking one is left for the rest, and nobody is lost. */
+  unsigned runs = 0, sliced = 0, found = 0;
+  for (unsigned i = 2; i < sizeof counts; i += 2) {
+    const uint32_t span = SYNC_EVERY * (counts[i] * 59u * 8u + 700u);
+    for (unsigned k = 1; k < 40; k++) {
+      const drought_t r = drought_run(counts[i], 0, span / 40u * k);
+      runs++; found += r.found_ms && r.follows && !r.lost; sliced += r.found_ms && !r.blocked && !r.behind;
+    }
+  }
+  CHECK(found == runs, "leader's grid moved: found again %u of %u times", found, runs);
+  CHECK(sliced * 100u >= runs * 85u, "leader's grid moved: without a blocking listen %u of %u times", sliced, runs);
+  printf("  leader quiet or moved: longest gap for a device %u cycles; moved grid found %u of %u, %u without a blocking listen\n",
+         worst, found, runs, sliced);
 }
 
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
@@ -2389,6 +2473,7 @@ int main(int argc, char **argv)
   test_follower_restart_resume(97, 103, 3, 0);
   test_follower_restart_resume(91, 97, 3, 1);
   test_follower_restart_phases();
+  test_sync_drought();
   test_sibling_turn_recovery();
   test_recovery_listen_room();
   test_coast_rebase(100, 0, 0);
