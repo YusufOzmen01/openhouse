@@ -1848,6 +1848,35 @@ static void test_join_time(void)
   CHECK(sy_discover_due(3), "but still one every SYNC_DISCOVER_MS");
 }
 
+/* On the fewest channels it may use (HOME_MIN), one of them jammed: it takes another in its place. It kept the jammed
+   one, a third of every device's answers lost, until a channel's time-out ended (seen live: 15 s at 20-34 %). */
+static void test_floor_swap(void)
+{
+  for (int good = 0; good < 2; good++) {                    /* 0: every other channel is bad too; 1: one of them is fine */
+    reset_all(100000); run_radio_clock = 0; radio_step = NULL;
+    home = 0xAAAA;
+    const uint16_t on3 = 1u << 7 | 1u << 11 | 1u << 13;
+    mask = next_mask = on3; ch_eval_ms = ms_ticks;
+    for (int c = 0; c < DML_NHOP; c++) { chs[c].strikes = 4; chs[c].off_until_ms = ms_ticks + 280000u; }
+    int rounds = 0, fewest = 16; unsigned lost = 0, polls = 0;
+    const int jammed = 11, fine = 5;
+    while (rounds < 15) {
+      for (int c = 0; c < DML_NHOP; c++) if ((mask >> c) & 1) {
+        const int bad = c == jammed || (c != 7 && c != 13 && !(good && c == fine));
+        chs[c].polls = 200; chs[c].lost = bad ? 160 : 4;
+        polls += 200; lost += chs[c].lost;
+      }
+      ms_ticks += 2000; hop_cycle_start(); hop_cycle_start(); rounds++;
+      const int n = popc(mask); if (n < fewest) fewest = n;
+      CHECK(!(mask & ~home) && n >= HOME_MIN && (mask & (1u << 7)) && (mask & (1u << 13)), "round %d: stays in its home with the clean ones (%04x)", rounds, mask);
+    }
+    if (good) CHECK((mask >> fine) & 1 && !((mask >> jammed) & 1), "the jammed channel is swapped for the clean one (%04x)", mask);
+    printf("  one of 3 channels jammed, %s: %u %% lost over 30 s, mask %04x\n", good ? "a clean one among the others" : "the others no better", 100u * lost / polls, mask);
+    if (good) CHECK(lost * 100u < polls * 20u, "%u %% lost", 100u * lost / polls);
+  }
+  reset_all(100000);
+}
+
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
 static void test_recovery_listen_room(void)
 {
@@ -2768,6 +2797,7 @@ int main(int argc, char **argv)
   radio_step = NULL; run_radio_clock = 0;
   test_current_join_lag();
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
+  test_floor_swap();
   test_late_service();
   test_full_cycle();
   test_join_time();

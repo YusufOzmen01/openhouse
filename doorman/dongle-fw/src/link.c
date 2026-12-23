@@ -1832,6 +1832,7 @@ static void join_request(const uint8_t *r, int n)
 #define HOME_KEEP   4
 #define HOME_MIN    3
 #define CH_CLEAR_LOST 5
+#define CH_JAMMED_PCT 25
 /* The smallest home cmd 0x36 takes: 4, so four dongles split the 16 channels (4 each, all kept on; a clearly
    bad one may still go down to HOME_MIN). 5 before 0x003A, 8 before 0x0030. */
 #define HOME_MIN_SIZE 4
@@ -1935,6 +1936,23 @@ static void channels_eval(void)
     if (off > 300000u) off = 300000u;
     chs[worst].off_until_ms = ms_ticks + off;
     if (chs[worst].strikes < 8) chs[worst].strikes++;
+  }
+  /* At the fewest channels and one of them jammed: another takes its place, the one off the longest, whether its time
+     is over or not (in a home: on all 16 there are more left). Otherwise a third of every device's answers stayed lost until some time-out ended. */
+  if (in_home && on <= least && !everywhere) {
+    int worst = -1, in = -1;
+    for (int k = 0; k < DML_NHOP; k++) {
+      if ((m >> k) & 1) {
+        if (chs[k].polls >= 20 && chs[k].loss_pct >= CH_JAMMED_PCT && chs[k].loss_pct >= 3 * typical &&
+            (worst < 0 || chs[k].loss_pct > chs[worst].loss_pct)) worst = k;
+      } else if (((home >> k) & 1) && (in < 0 || (int32_t)(chs[k].off_until_ms - chs[in].off_until_ms) < 0)) in = k;
+    }
+    if (worst >= 0 && in >= 0) {
+      m = (uint16_t)((m & ~(1u << worst)) | 1u << in);
+      chs[worst].off_until_ms = ms_ticks + 300000u;         /* the last one to be tried again */
+      if (chs[worst].strikes < 8) chs[worst].strikes++;
+      chs[in].off_until_ms = ms_ticks;
+    }
   }
   int back = -1;                                             /* one expired channel back per round */
   for (int k = 0; k < DML_NHOP; k++)
