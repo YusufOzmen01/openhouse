@@ -266,8 +266,11 @@ Ui::Ui() : driver_(lh::telemetry::kDefaultPort) {
   // Kept in a variable: items() refers to the object it came from.
   const json devices = j.is_object() ? j.value("devices", json::object()) : json::object();
   if (devices.is_object())
-    for (const auto& [id, v] : devices.items())
+    for (const auto& [id, v] : devices.items()) {
       known_[id] = {v.value("serial", ""), v.value("model", ""), v.value("nickname", "")};
+      const json h = v.value("health", json::object());
+      if (h.is_object() && !h.empty()) health_.Restore(id, {h.value("on_s", 0.0), h.value("worse_s", 0.0), h.value("dropouts", 0.0)});
+    }
   // timing mode pinned per dongle: {"OHDG-...": 1}
   const json modes = j.is_object() ? j.value("timing_modes", json::object()) : json::object();
   if (modes.is_object())
@@ -288,7 +291,11 @@ Ui::~Ui() {
 
 void Ui::SaveSettings() {
   json devices = json::object();
-  for (const auto& [id, k] : known_) devices[id] = {{"serial", k.serial}, {"model", k.model}, {"nickname", k.nickname}};
+  for (const auto& [id, k] : known_) {
+    devices[id] = {{"serial", k.serial}, {"model", k.model}, {"nickname", k.nickname}};
+    if (const auto h = health_.Past(id); h.onSeconds >= 1)
+      devices[id]["health"] = {{"on_s", std::round(h.onSeconds)}, {"worse_s", std::round(h.worseSeconds)}, {"dropouts", h.dropouts}};
+  }
   std::error_code ec;
   fs::create_directories(SettingsPath().parent_path(), ec);
   json modes = json::object();
@@ -435,10 +442,85 @@ void Ui::Poll(double now) {
     }
   }
   PollRepeaters(snapshots, now);
+  PollHealth(snapshots, now);
   if (knownDirty_ && now - lastSave_ > 2.0) {  // a file write: not every frame
     SaveSettings();
     lastSave_ = now;
   }
+}
+
+// ---- health ----
+
+void Ui::PollHealth(const std::vector<DongleState>& all, double now) {
+  for (const auto& d : all) {
+    const auto at = healthAt_.find(d.serial);
+    if (!d.open || (at != healthAt_.end() && now - at->second < 1.0)) continue;
+    healthAt_[d.serial] = now;
+    std::vector<lh::device_health::Sample> devices;
+    for (const auto& s : d.slots)
+      if (s.used && !s.pairId.empty()) devices.push_back({s.pairId, s.active, s.lossPercent, s.rssiDongle});
+    health_.Step(devices, now);
+  }
+  if (now - healthSaved_ >= 60) { healthSaved_ = now; knownDirty_ = true; }
+}
+
+void Ui::HealthCell(const SlotState& s) {
+  using lh::device_health::State;
+  if (!s.used) { ImGui::TextDisabled("-"); return; }
+  const State state = health_.Of(s.pairId);
+  switch (state) {
+    case State::Off: ImGui::TextDisabled("-"); break;
+    case State::Measuring: ImGui::TextDisabled("%s", TR("Measuring")); break;
+    case State::Good: ImGui::TextColored(kGood, "%s", TR("Good")); break;
+    case State::WeakSignal: ImGui::TextColored(kBad, "%s", TR("Weak signal")); break;
+    case State::LosingData: ImGui::TextColored(kBad, "%s", TR("Losing data")); break;
+    case State::OftenWorse: ImGui::TextColored(kWarn, "%s", TR("Often worse")); break;
+    case State::DropsOut: ImGui::TextColored(kWarn, "%s", TR("Drops out")); break;
+  }
+  if (!ImGui::IsItemHovered()) return;
+  std::string tip;
+  if (state == State::WeakSignal) tip = TR("Its signal is much weaker than the others'. Covered, far away, or its antenna");
+  else if (state == State::LosingData) tip = TR("It loses more than the others with a good signal");
+  else if (state == State::OftenWorse) tip = TR("Fine now, but it often did worse than the others");
+  else if (state == State::DropsOut) tip = TR("It keeps disconnecting and coming back: check its battery and charge contacts");
+  else if (state == State::Measuring) tip = TR("Needs at least 3 devices on for half a minute to compare");
+  if (const double loss = health_.Loss(s.pairId), typical = health_.TypicalLoss(s.pairId); loss >= 0 && typical >= 0)
+    tip += (tip.empty() ? "" : "\n") + lh::i18n::Fmt(TR("Loss %.1f %%, the others typically %.1f %%"), loss, typical);
+  if (const auto h = health_.Past(s.pairId); h.onSeconds >= 60)
+    tip += (tip.empty() ? "" : "\n") + lh::i18n::Fmt(TR("In %.1f hours: worse than the others %.0f %% of the time, dropped out %.0f times"),
+                                                     h.onSeconds / 3600, 100 * h.worseSeconds / h.onSeconds, h.dropouts);
+  if (!tip.empty()) ImGui::SetTooltip("%s", tip.c_str());
+}
+
+// A device's name, a click to change it.
+void Ui::NameCell(const std::shared_ptr<Dongle>& dongle, const SlotState& s, int slot) {
+  if (!s.used || !dongle) { ImGui::TextDisabled(TR("Empty")); return; }
+  ImGui::PushID(slot);
+  if (ImGui::Selectable(DeviceLabel(s).c_str())) {
+    std::snprintf(rename_, sizeof rename_, "%s", s.nickname.c_str());
+    ImGui::OpenPopup(NOTR("name device"));
+  }
+  if (ImGui::IsItemHovered()) {
+    const std::string who = s.nickname.empty() ? std::string() : s.id.model + "  " + s.id.serial + "\n";
+    ImGui::SetTooltip("%s%s", who.c_str(), TR("Click to name it"));
+  }
+  if (ImGui::BeginPopup(NOTR("name device"))) {
+    ImGui::TextDisabled("%s %s", s.id.model.c_str(), s.id.serial.c_str());
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+    if (ImGui::InputText("##name", rename_, sizeof rename_, ImGuiInputTextFlags_EnterReturnsTrue)) {
+      known_[s.pairId].nickname = rename_;
+      knownDirty_ = true;
+      if (dongle->Snapshot().names) dongle->SetName(slot, rename_, Report(TR("Rename")));
+      else dongle->SetNickname(slot, rename_);
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::TextDisabled(TR("Enter to save"));
+    ImGui::Separator();
+    if (ImGui::MenuItem(TR("Clear its health history"))) { health_.Reset(s.pairId); knownDirty_ = true; }
+    ImGui::EndPopup();
+  }
+  ImGui::PopID();
 }
 
 // ---- layout ----
@@ -900,10 +982,11 @@ void Ui::Overview(const DongleState& d) {
 
   ImGui::Spacing();
   ImGui::SeparatorText(TR("Slots"));
-  if (ImGui::BeginTable("slots", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+  if (ImGui::BeginTable("slots", 8, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
     ImGui::TableSetupColumn(TR("Slot"), ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 4);
     ImGui::TableSetupColumn(TR("Device"));
     ImGui::TableSetupColumn(TR("Status"), ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 7);
+    ImGui::TableSetupColumn(TR("Health"), ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 7);
     ImGui::TableSetupColumn(TR("Signal"), ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 8);
     ImGui::TableSetupColumn(TR("Loss"), ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 5);
     ImGui::TableSetupColumn(TR("Data"), ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 6);
@@ -917,11 +1000,14 @@ void Ui::Overview(const DongleState& d) {
       ImGui::Text("%d", i);
       ImGui::TableNextColumn();
       ImGui::AlignTextToFramePadding();
-      if (s.used) ImGui::TextUnformatted(DeviceLabel(s).c_str()); else ImGui::TextDisabled(TR("Empty"));
+      NameCell(Current(), s, i);
       ImGui::TableNextColumn();
       ImGui::AlignTextToFramePadding();
       if (!s.used) ImGui::TextDisabled("-");
       else { Dot(s.active ? kGood : kOff, 5, true); ImGui::TextColored(s.active ? kGood : kOff, s.active ? TR("Connected") : TR("Off")); }
+      ImGui::TableNextColumn();
+      ImGui::AlignTextToFramePadding();
+      HealthCell(s);
       ImGui::TableNextColumn();
       ImGui::AlignTextToFramePadding();
       if (s.active) { SignalBars(s.rssiDongle); ImGui::SameLine(); ImGui::TextColored(RssiColor(s.rssiDongle), TR("%d dBm"), s.rssiDongle); }

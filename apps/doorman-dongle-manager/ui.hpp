@@ -4,6 +4,7 @@
 #pragma once
 #include <array>
 #include <filesystem>
+#include "common/device_health.hpp"
 #include "common/doorman_boards.hpp"
 #include <atomic>
 #include <cstdint>
@@ -109,6 +110,13 @@ class Ui {
   // remembered devices, by pairing id: serial, model, nickname (settings file)
   struct Known { std::string serial, model, nickname; };
   std::map<std::string, Known> known_;
+  // How each device does next to the others on its dongle (common/device_health.hpp), by pairing id; saved with known_
+  lh::device_health::Tracker health_;
+  std::map<std::string, double> healthAt_;   // per dongle serial: last step
+  double healthSaved_ = 0;
+  void PollHealth(const std::vector<DongleState>& all, double now);
+  void HealthCell(const SlotState& s);
+  void NameCell(const std::shared_ptr<Dongle>& dongle, const SlotState& s, int slot);
   bool knownDirty_ = false;   // known_ or keepModes_ changed: save the settings file
   // timing mode kept per dongle serial ("timing_modes" in the settings file), re-applied at connect
   std::map<std::string, int> keepModes_;
