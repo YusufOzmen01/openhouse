@@ -1464,6 +1464,21 @@ static void sy_slice(int first, uint32_t len, int window)
   const uint32_t last = (uint32_t)first + 2u < sy_n ? (uint32_t)first + 2u : sy_n;
   sy_listen(t_c + last * len - SYNC_SLICE_END_US, 2, 1);
 }
+/* A full dongle: ten busy devices need a little more than the longest cycle has (PERIOD_MAX_US). The lateness added up
+   from cycle to cycle, until the beacons of a dongle in step went out too late to be heard, or it started listening
+   too late for another's, and whole cycles were dropped. So the answers get shorter until the cycle ends in time:
+   TRIM_STEP bytes for a late one, a byte back for TRIM_OK in time (about 3 % end late then). Every device keeps its
+   POLL each cycle. (Leaving POLLs out instead cost far more of them than the time it won.) */
+#define TRIM_LATE_US 150
+#define TRIM_STEP      4u
+#define TRIM_OK        8u
+#define TRIM_MAX      96u
+static GRP_M uint8_t resp_trim, trim_ok;       /* bytes off the answers; cycles in time since the last change */
+static void trim_cycle(int32_t late, int full)
+{
+  if (full && late > TRIM_LATE_US) { resp_trim = (uint8_t)(resp_trim + TRIM_STEP > TRIM_MAX ? TRIM_MAX : resp_trim + TRIM_STEP); trim_ok = 0; }
+  else if (resp_trim && ++trim_ok >= TRIM_OK) { trim_ok = 0; resp_trim--; }
+}
 /* The end of a cycle in step: the join window, the same for all of them (period_us: this cycle's length). */
 static uint8_t sy_in;                          /* this cycle runs in step */
 static GRP_M uint32_t sy_win, sy_win_ok, sy_behind;   /* windows listened in, the leader heard in them; restarts */
@@ -2975,6 +2990,7 @@ void link_poll(void)
     if (own > slot_us && worst > slot_us) max_resp = (uint8_t)(slot_us > 450u + 4u * 32u ? (slot_us - 450u) / 4u : 32u);
     sy_cnt = (uint8_t)((sy_cnt + 1u) % SYNC_EVERY);
   }
+  if (max_resp > resp_trim + 64) max_resp = (uint8_t)(max_resp - resp_trim);   /* a full dongle (trim_cycle) */
   if (sync && n > (int)sy_n && sy_n) {                      /* (n, sy_need_n, max_resp: still the whole count) */
     uint32_t keep = 0; int c = 0, last = sy_trim_rr;
     for (int j = 0; j < DML_SLOTS && c < (int)sy_n; j++) {
@@ -3152,6 +3168,7 @@ void link_poll(void)
     wait_until(t_c + (uint32_t)scan * slot_us);
     sy_slice(scan, slot_us, sy_rx != SY_RX_NONE && !sat);
   }
+  if (n) trim_cycle((int32_t)(us_now() - (t_c + off)), period_us + slot_us / 2u > PERIOD_MAX_US);
   if (++ex_cycles >= 32) {                                  /* 90th percentile of the last 32 cycles */
     uint32_t c = 0, b = 0;
     while (b < EX_BUCKETS - 1 && (c += ex_hist[b]) * 10 < ex_hn * 9) b++;
@@ -3418,6 +3435,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     d[20] = (uint8_t)live;
     put32(d + 21, sy_win); put32(d + 25, sy_win_ok); put32(d + 29, sy_behind); d[33] = sy_r8;
     put32(d + 34, sy_trims);                                /* cycles that polled only sy_n of its devices */
+    d[38] = resp_trim;
     return 1;
   }
   /* repeater mode: [0 disable / 1 enable / 0xFF read] -> [enabled]. Disabled: never a repeater, on its own or

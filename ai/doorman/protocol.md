@@ -430,6 +430,9 @@ start, slot length and slot count, so all send their POLLs at the same moments a
   device for up to ~50 ms, then restarted the cycle ("fell behind", upstream issue 305).
   Back on the grid: a cycle is made longer, or, when a POLL can't say one that long (PERIOD_MAX_US), shorter with only
   the slots that fit. Before, 10 x 1200 us + 700 left 50 us a cycle for it: up to 3 s off the grid, then lost again.
+- A full dongle (ten busy devices, the cycle at PERIOD_MAX_US): when a cycle's slots end over 150 us late the answers
+  get 4 B shorter, and a byte longer again for 8 cycles in time (`trim_cycle`, cmd 0x44 [38]: the bytes off). Without it
+  its beacons went out too late for the others' listen.
 - Channels are shared out between the dongles in step, also on different PCs (`home_split`; the driver only knows
   its own PC's): JOIN [30] bit 7 (`DML_SYNC_F_SPLIT`): has devices and no home from its host; the leader's bits 4-5: how
   many share, less one. Each takes every n-th channel from its place by net base (2: 8 + 8, up to 4: 4 each), after 2 s

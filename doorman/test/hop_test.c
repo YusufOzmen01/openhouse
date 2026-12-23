@@ -1179,6 +1179,8 @@ static void air_need(const uint8_t *p, int len, uint32_t start, uint32_t end)
   stub_ppi = ppi;
 }
 
+static uint32_t air_takes, air_jitter;                     /* a 187-byte exchange ends this long after its start (0: as short as it is), +- jitter;
+                                                              7 us less a byte asked for less: on the air and decoded */
 static int (*air_tracker_poll)(uint32_t, uint8_t, const uint8_t *);
 static void (*observe_air_join)(uint32_t, const uint8_t *);
 static unsigned air_join_compares;
@@ -1258,6 +1260,8 @@ static void repeater_air(void)
       memcpy(air_reply, reply, sizeof reply);
       air_reply_addr = end + 175u;
       air_reply_end = air_reply_addr + 4u * (3u + DML_RESP_HDR);
+      if (air_takes) air_reply_end = start + air_takes - 7u * (p[7] < 187 ? 187u - p[7] : 0u) +
+                                     (air_jitter ? (uint32_t)rand() % (2u * air_jitter) - air_jitter : 0u);
     }
   }
   if (!air_reply_end || (int32_t)(now - air_reply_addr) < 0) return;
@@ -1716,6 +1720,58 @@ static void test_late_service(void)
   poll_one(0, cur_ch, t, 1, t - 300u);
   CHECK(!late_last || late_last - t < 400u, "late, a short answer expected: work stops in time (%u us)", late_last - t);
   idle_hook = NULL;
+}
+
+/* Ten busy devices whose exchanges take a little longer than the shared slot can be (PERIOD_MAX_US): the lateness adds
+   up from cycle to cycle. The leader's beacons then went out too late for its followers' listen (600 us from the tail,
+   a JOIN takes 220), and a whole cycle was dropped at a time. Now the answers get shorter until the cycle fits. */
+static uint32_t full_us; static unsigned full_beacons, full_late; static uint32_t full_lag;
+static void full_join(uint32_t t, const uint8_t *pkt)
+{
+  if (pkt[1] != DML_JOIN) return;
+  const int32_t lag = (int32_t)(t - sy_tail);
+  full_beacons++;
+  if (lag > 350) full_late++;
+  if (lag > (int32_t)full_lag) full_lag = (uint32_t)lag;
+}
+static void test_full_cycle(void)
+{
+  static const uint16_t takes[] = { 1150, 1210, 1250, 1350, 1500 };
+  for (unsigned c = 0; c < sizeof takes / sizeof *takes; c++) {
+    repeater_main(0, 0, 10);
+    net_base = 1; air_slots = 0;
+    sy_peer[0].base = 2; sy_peer[0].flags = DML_SYNC_F_FOLLOW; sy_peer[0].slot8 = 150; sy_peer[0].n = 10;
+    for (int i = 0; i < 10; i++) sl[i].ans_len = 187;
+    full_us = air_takes = takes[c]; air_jitter = 200; resp_trim = trim_ok = 0; srand(1); full_beacons = full_late = 0; full_lag = 0;
+    air_tracker_poll = drought_answer; observe_air_join = full_join;
+    memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+    sy_behind = 0;
+    uint32_t before[10], least = ~0u, most = 0, gap = 0;
+    for (int i = 0; i < 10; i++) before[i] = sl[i].polls;
+    uint32_t t0 = stub_timer3.CC[0]; int settled = 0;
+    while (stub_timer3.CC[0] - t0 < 3000000u) {
+      if (!settled && stub_timer3.CC[0] - t0 > 1000000u) {   /* the first second: finding the size */
+        settled = 1; t0 = stub_timer3.CC[0]; full_beacons = full_late = 0; full_lag = 0; sy_behind = 0;
+        memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+        for (int i = 0; i < 10; i++) before[i] = sl[i].polls;
+      }
+      ms_ticks = stub_timer3.CC[0] / 1000u; sy_peer[0].ms = ms_ticks;
+      for (int i = 0; i < 10; i++) sl[i].last_resp_ms = ms_ticks;
+      link_poll();
+    }
+    for (int i = 0; i < 10; i++) {
+      const uint32_t n = sl[i].polls - before[i];
+      if (n < least) least = n;
+      if (n > most) most = n;
+      if (drought_gap[i] > gap) gap = drought_gap[i];
+    }
+    CHECK(sy_mode == SY_LEAD && full_beacons > 20 && full_late * 10u <= full_beacons, "%u us an exchange: %u of %u beacons too late to be heard (worst %u us)", full_us, full_late, full_beacons, full_lag);
+    CHECK(!sy_behind, "%u us an exchange: %u cycles dropped whole", full_us, sy_behind);
+    CHECK(least * 100u >= most * 98u && least >= 3u * 76u && gap < 2u * 12750u, "%u us an exchange: every device polled every cycle (%u-%u POLLs, longest gap %u us)", full_us, least, most, gap);
+    printf("  10 devices, %u us an exchange in 1200 us slots: beacon at most %u us late (%u of %u too late), %u-%u polls/s each, %u cycles dropped, answers %u B\n",
+           full_us, full_lag, full_late, full_beacons, least / 3u, most / 3u, sy_behind, max_resp);
+  }
+  air_takes = air_jitter = 0; resp_trim = 0; air_tracker_poll = NULL; observe_air_join = NULL;
 }
 
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
@@ -2639,6 +2695,7 @@ int main(int argc, char **argv)
   test_current_join_lag();
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
   test_late_service();
+  test_full_cycle();
   test_home_split();
   test_torn_save();                                         /* last: it leaves a list behind */
   printf("hop_test: %d checks, %d failed\n", checks, fails);
