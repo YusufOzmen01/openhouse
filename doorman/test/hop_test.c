@@ -1692,6 +1692,32 @@ static void test_home_split(void)
   printf("  channels shared between 2-4 dongles in step: apart, all 16 used, host settings kept\n");
 }
 
+/* A dongle behind its schedule still does its work while an exchange is on the air (USB here; decoding goes by the
+   same limit). It only did with time left before the next POLL, so once late it waited each answer out idle and
+   decoded after it: with ten busy devices 1583 us an exchange in 1200 us slots, never caught up again. */
+static unsigned late_calls; static uint32_t late_last;
+static void late_hook(void) { late_calls++; late_last = stub_timer3.CC[0]; }
+static void test_late_service(void)
+{
+  for (int late = 0; late < 2; late++) {
+    repeater_main(0, 0, 1);
+    air_slots = 0;                                          /* (every POLL answered) */
+    sl[0].ans_len = 187;                                    /* a busy device: its last answer was a full one */
+    idle_hook = late_hook; late_calls = 0;
+    const uint32_t t = stub_timer3.CC[0];
+    poll_one(0, cur_ch, t, 1, late ? t - 300u : t + 1200u); /* the next POLL: already due, or a slot away */
+    CHECK(late_calls > 10, "%s: USB served %u times while the exchange was on the air", late ? "late" : "in time", late_calls);
+  }
+  /* near the end of what the last answer took, no more: the next exchange isn't held up */
+  repeater_main(0, 0, 1);
+  air_slots = 1; pairs.used = 1;                            /* (this one gets no answer: the longest wait) */
+  sl[0].ans_len = 0; late_last = 0;
+  const uint32_t t = stub_timer3.CC[0];
+  poll_one(0, cur_ch, t, 1, t - 300u);
+  CHECK(!late_last || late_last - t < 400u, "late, a short answer expected: work stops in time (%u us)", late_last - t);
+  idle_hook = NULL;
+}
+
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
 static void test_recovery_listen_room(void)
 {
@@ -2612,6 +2638,7 @@ int main(int argc, char **argv)
   radio_step = NULL; run_radio_clock = 0;
   test_current_join_lag();
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
+  test_late_service();
   test_home_split();
   test_torn_save();                                         /* last: it leaves a list behind */
   printf("hop_test: %d checks, %d failed\n", checks, fails);

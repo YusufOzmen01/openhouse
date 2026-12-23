@@ -331,6 +331,7 @@ typedef struct {
   uint8_t au_wait;                      /* too early for a handout: 'n' every second until its 'N' can have one */
   uint32_t au_ctr, au_bctr, au_kx_ms, au_pair_ms, au_ask_ms;
   int16_t au_w_end;                     /* the 'w' frame's end in down_buf while it isn't acked (0: none) */   /* raw -dBm; min/max reset on read (0x29) */
+  uint8_t ans_len;                 /* its last answer on the air, bytes: how long the next one keeps the radio busy */
 } slot_t;
 static slot_t sl[DML_SLOTS];
 
@@ -991,6 +992,7 @@ static GRP_D uint8_t tmode = 3, tmode_req = 3;
 #define HX_ARM_MIN_US    10            /* a start closer than this is done by software */
 #define HX_DOWN_MAX      64            /* max downlink bytes per POLL (one air-update block) */
 #define HX_PREP_US       30u           /* after an exchange: take the answer, set up the next */
+#define HX_ANSWER_US    160u           /* a POLL's end to the start of its answer, at least */
 static uint8_t hx_buf[2 + DML_MAXLEN];
 static GRP_D uint32_t hx_usb_cost = 100;    /* recent worst idle_hook() (USB) pass, us; decays */
 static GRP_M uint32_t ex_t_tx;              /* TXREADY time of the last exchange (start + ramp-up) */
@@ -1052,6 +1054,13 @@ static int hx_txrx(uint8_t ch, uint32_t base, uint8_t prefix, uint32_t target, i
   __enable_irq();
   uint32_t t_rx = 0;
   int r, rx = 0;
+  /* Behind schedule (the next start already due) there's still time for work: the radio is busy until this answer
+     ends, about as long as the slot's last one. Without this a late dongle waited every answer out idle and decoded it
+     after, which made it later still: ten busy devices took 1583 us each in 1200 us slots, for good. */
+  if (next_t && s) {
+    const uint32_t ends = tstart + HX_RAMP_US + 4u * (9u + plen) + HX_ANSWER_US + 4u * (9u + s->ans_len);
+    if ((int32_t)(ends - next_t) > 0) next_t = ends;
+  }
   for (;;) {
     /* received; the END -> DISABLE short stops the radio */
     if (NRF_RADIO->EVENTS_CRCOK || NRF_RADIO->EVENTS_CRCERROR) {
@@ -1094,6 +1103,7 @@ static int poll_slot_hw(slot_t *s, uint8_t i, uint8_t ch, uint32_t target, int t
   if (p16) radio_pre(1);
   int n = hx_txrx(ch, net_base, (uint8_t)(DML_SLOT_PREFIX + i), target, timed, next_t, 400, s);
   if (p16) radio_pre(0);
+  s->ans_len = (uint8_t)(n > 0 ? n : 0);
   s->poll_t = ex_t_tx - HX_RAMP_US;
   while (decode_step(s)) {}                                 /* its previous answer first (usually done by now) */
   return poll_end(s, i, hx_buf, n, hop);
