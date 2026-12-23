@@ -1634,7 +1634,11 @@ void Ui::ApplyChannelPolicy(const std::string& note) {
     for (const auto& dg : dongles) serials.push_back(dg->Serial());
     lh::usb::DoormanHomePlanner planner;
     planner.SetPolicy(channelPolicy_);
-    const std::vector<uint16_t> homes = planner.Homes(serials, now_);
+    std::vector<uint16_t> homes = planner.Homes(serials, now_);
+    // As the driver: dongles that share the channels out themselves are left to it.
+    if (lh::usb::DoormanChannelsAutomatic(channelPolicy_) &&
+        std::all_of(dongles.begin(), dongles.end(), [](const auto& dg) { return dg->Snapshot().sharesChannels; }))
+      homes.assign(homes.size(), 0xFFFF);
     for (size_t i = 0; i < dongles.size(); ++i) {
       const auto snap = dongles[i]->Snapshot();
       // Same rule as DoormanDongle::TakesHome: a home below the firmware minimum falls back to all 16.

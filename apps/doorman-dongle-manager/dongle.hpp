@@ -170,6 +170,7 @@ struct DongleState {
   uint16_t channelMask = 0;
   uint16_t homeMask = 0xFFFF;
   bool haveHome = false;
+  bool sharesChannels = false;       // its firmware shares the channels out with the dongles it hears (cmd 0x36 [6..7])
   // firmware adaptive-hopping tuning (cmd 0x30, fw 0x0034+)
   // low latency (cmd 0x4A, fw 0x0051+): off as ever, on drops late frames instead of queueing them;
   // per slot, what its radio says it runs (0xFF: not known, an older radio)

@@ -420,6 +420,7 @@ void Dongle::Poll(double now) {
         std::lock_guard lock(mutex_);
         state_.homeMask = uint16_t(r.data[0] | r.data[1] << 8);
         state_.haveHome = true;
+        state_.sharesChannels = (r.data[6] | r.data[7]) != 0;
       }
     }
     if (Command(kChannels, nullptr, 0, &r)) {

@@ -1315,6 +1315,7 @@ static int auto_may_listen(int n)
 #define SYNC_RETRY_MS     500u
 #define SYNC_BLOCK_MS    1400u                 /* a follower this long without its leader: the listen that stops the POLLs */
 #define SYNC_SLICE_END_US  80u                 /* a short listen ends this long before the next POLL, to set it up */
+#define SYNC_NEAR_MS    20000u                 /* a dongle heard this long ago is still looked for often */
 #define SYNC_LISTEN_US   22000u
 #define SYNC_RX_GUARD_US   1000u                 /* radio ramp, JOIN airtime and transmit lag */
 #define SYNC_PERIOD_GROWTH_US 400u               /* per-cycle growth allowed for in a recovery scan */
@@ -1378,6 +1379,7 @@ static void sy_schedule(int *beacon, int *listen)
 /* A JOIN heard from another dongle (p: its frame, n its length, ta: its address time). */
 static GRP_M uint32_t sy_root_heard;
 static GRP_M uint8_t sy_root_misses;
+static GRP_M uint32_t sy_near_ms;              /* a dongle that would lead this one was heard (0: never) */
 static uint32_t sy_hits0(void) { return sy_root_heard; }
 static void sy_heard(const uint8_t *p, int n, uint32_t ta)
 {
@@ -1396,6 +1398,7 @@ static void sy_heard(const uint8_t *p, int n, uint32_t ta)
   if (k < 0) k = old;
   sy_peer[k].base = nb; sy_peer[k].ms = ms_ticks; sy_peer[k].slot8 = p[28]; sy_peer[k].n = p[29]; sy_peer[k].flags = p[30];
   sy_peer[k].r8 = p[34];
+  if (nb < net_base) sy_near_ms = ms_ticks ? ms_ticks : 1;
   /* the leader's beacon: its next cycle starts 700 us after the beacon's start (its address - TX_ADDR_US - its
      own lag, p[33]) */
   if ((p[30] & DML_SYNC_F_LEAD) && nb < net_base && (sy_mode != SY_FOLLOW || nb == sy_root || nb < sy_root) && p[31] && p[32]) {
@@ -1524,7 +1527,10 @@ static int sy_discover_due(int n)
     const uint32_t age = ms_ticks - sy_root_ms;
     return age >= SYNC_BLOCK_MS && age < SYNC_LOST_MS && ms_ticks - sy_disc_ms >= SYNC_RETRY_MS;
   }
-  const uint32_t interval = sy_lost && ms_ticks - sy_lost_ms < 10000u ? SYNC_RETRY_MS : SYNC_DISCOVER_MS;
+  /* A dongle that would lead this one is about: its JOINs come every 8 cycles once it leads (~100 ms with ten
+     devices), and a listen catches one in five of them. At one listen in 5 s joining it took ~15-25 s. */
+  const int near = sy_near_ms && ms_ticks - sy_near_ms < SYNC_NEAR_MS;
+  const uint32_t interval = near || (sy_lost && ms_ticks - sy_lost_ms < 10000u) ? SYNC_RETRY_MS : SYNC_DISCOVER_MS;
   return sy_mode == SY_ALONE && ms_ticks - sy_disc_ms >= interval;
 }
 
@@ -1604,7 +1610,9 @@ static void home_split(int n)
       else at += sy_peer[i].base < net_base && (sy_peer[i].flags & DML_SYNC_F_FOLLOW);
     }
   }
-  if (cnt < 2 || cnt > DML_SPLIT_MAX || at >= cnt) cnt = at = 0;
+  if (cnt > DML_SPLIT_MAX) cnt = DML_SPLIT_MAX;             /* 5 to 8: two at most on a share, not all on all 16 */
+  at %= DML_SPLIT_MAX;
+  if (cnt < 2 || at >= cnt) cnt = at = 0;
   sp_n = (uint8_t)cnt;
   const uint8_t cand = (uint8_t)(cnt << 4 | at);
   if (cand != sp_cand) { sp_cand = cand; sp_since_ms = ms_ticks; }

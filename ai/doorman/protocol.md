@@ -417,7 +417,8 @@ start, slot length and slot count, so all send their POLLs at the same moments a
   (`DML_SYNC_F_FOLLOW` 1, `DML_SYNC_F_LEAD` 2), [31] [32] the shared slot / 8 us and slot count (leader), [33] how
   late its last beacon started after its due time, us, [34] the repeater room it needs / 8 us, [35] the shared
   repeater room / 8 us (leader).
-- A dongle on its own with devices listens 22 ms on the join channel every 5 s. The lowest net base leads: a fixed
+- A dongle on its own with devices listens 22 ms on the join channel every 5 s (every 500 ms for 20 s after it heard one
+  that would lead it). The lowest net base leads: a fixed
   cycle (count x slot + 700 us window, every cycle), its beacon every 8 cycles at the window's start, listening for
   the others in the windows of even cycles between. A change of the shared cycle is announced in a beacon and taken
   from the cycle after it.
@@ -435,9 +436,10 @@ start, slot length and slot count, so all send their POLLs at the same moments a
   its beacons went out too late for the others' listen.
 - Channels are shared out between the dongles in step, also on different PCs (`home_split`; the driver only knows
   its own PC's): JOIN [30] bit 7 (`DML_SYNC_F_SPLIT`): has devices and no home from its host; the leader's bits 4-5: how
-  many share, less one. Each takes every n-th channel from its place by net base (2: 8 + 8, up to 4: 4 each), after 2 s
+  many share, less one. Each takes every n-th channel from its place by net base (2: 8 + 8, up to 4: 4 each, 5 to 8: two on the same 4), after 2 s
   unchanged, and keeps it 30 s after sync is lost. A home set by cmd 0x36 wins and takes the dongle out of it; 0x36
-  answers the host's home in [0..1], the one in use in [6..7] and the number sharing in [8].
+  answers the host's home in [0..1], the one in use in [6..7] and the number sharing in [8]. The driver and the dongle manager set no homes when every
+  dongle on the PC answers [6..7] (older firmware: 0) and the user set no channels.
 - Repeaters: every cycle in step is count x slot + the shared repeater room + the 700 us window. A main's NEEDs
   and its repeaters' SREPs go in the room (after every dongle's slots, never in the window); a repeater follows its
   main's NEEDs and beacon, so it's in step with all of them.

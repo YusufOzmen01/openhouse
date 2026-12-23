@@ -154,6 +154,9 @@ class DoormanDongle {
   // Its firmware takes a home of `channels` (0x002F+, at least DoormanMinHomeChannels). False until it
   // says its firmware. Any thread.
   bool TakesHome(int channels) const;
+  // Its firmware shares the channels out with every dongle it hears, on other PCs too, while its home is all 16.
+  // False until it answered a home. Any thread.
+  bool SharesChannels() const { return sharesChannels_; }
   // Adaptive-hopping thresholds (cmd 0x30, firmware 0x0034+, RAM only). Sent once firmware is known
   // and re-sent on every open. Any thread.
   void SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning);
@@ -367,6 +370,7 @@ class DoormanDongle {
   bool logBoot_ = false;                // its next info reply logs its uptime, reset reason and crash record
   std::array<int, 4> usbLogged_{};      // the USB counters last logged (0x02); -1: none since it opened
   std::atomic<uint16_t> wantHome_{0xFFFF};
+  std::atomic<bool> sharesChannels_{false};
   int sentHome_ = -1;                   // what it was told since it opened (-1: nothing yet)
   DoormanChannelPolicy::HopTuning wantTuning_;   // under mutex_
   DoormanChannelPolicy::HopTuning sentTuning_;   // reader thread

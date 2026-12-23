@@ -770,6 +770,42 @@ TEST_F(Doorman, TwoDonglesSplitTheChannelsAndOneLeftGetsThemAllBack) {
   EXPECT_EQ(LastHome("B0"), 0xFFFF);
 }
 
+// Firmware that shares the channels out over the air (it answers the home in use) is left to it, until the user picks
+// channels or an older dongle is among them.
+TEST_F(Doorman, DonglesThatShareTheChannelsThemselvesGetNoHomes) {
+  const auto home = [](uint8_t lo, uint8_t hi) {
+    std::vector<uint8_t> r(64, 0);
+    r[0] = 0x36; r[1] = 1; r[3] = r[4] = 0xFF; r[9] = lo; r[10] = hi;
+    return r;
+  };
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  Queue("A0", Info(0x005D));
+  Queue("B0", Info(0x005D));
+  Step();
+  Step();
+  Queue("A0", home(0xFF, 0xFF));
+  Queue("B0", home(0x55, 0x55));
+  Step();
+  Connect("A", 0, kA1, 0b1);
+  Connect("B", 0, kB1, 0b1);
+  Step();
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  EXPECT_EQ(LastHome("B0"), 0xFFFF);
+  EXPECT_EQ(sink.CountContaining("they share the radio channels out themselves"), 1u);
+  EXPECT_EQ(sink.CountContaining("radio channels split between them"), 0u);
+
+  lh::DoormanChannelPolicy policy;
+  policy.globalBlacklist = 0x000F;
+  transport->SetDoormanChannelPolicy(policy);
+  Step();
+  Step();
+  EXPECT_EQ(LastHome("A0") & 0x000F, 0);   // the user's choice wins
+  EXPECT_EQ(LastHome("B0") & 0x000F, 0);
+  EXPECT_EQ(LastHome("A0") & LastHome("B0"), 0);
+}
+
 TEST_F(Doorman, ADongleTooOldForItsShareKeepsAllChannelsAndIsReported) {
   Plug("A", L"TESTA");
   Plug("B", L"TESTB");

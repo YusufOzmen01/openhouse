@@ -107,7 +107,7 @@ enum { DML_POLL = 0x01, DML_RESP = 0x02, DML_JOIN = 0x03, DML_JREQ = 0x04 };
    dongle has devices and no channels set by its host. With LEAD, bits 4-5: how many share, less one (0: nobody). */
 #define DML_SYNC_F_SPLIT   0x80
 #define DML_SYNC_N_SHIFT   4
-#define DML_SPLIT_MAX      4                  /* 4 channels each */
+#define DML_SPLIT_MAX      4                  /* shares, 4 channels each; with more dongles two take the same one */
 /* Tagged feature reads: the host sends [0xC5][tag][report id]; the radio asks the main MCU with
    ['P'][report id] and sends the answer back as [0xC4][tag][answer without the 'P']. The main MCU's
    answers carry no id, so without the tag a late answer was taken for the next request. */

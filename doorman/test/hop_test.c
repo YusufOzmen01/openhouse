@@ -1653,14 +1653,14 @@ static void split_view(int me, int count, unsigned no_split, uint8_t lead_flags)
 }
 static void test_home_split(void)
 {
-  for (int count = 2; count <= 5; count++)
+  for (int count = 2; count <= 8; count++)
     for (unsigned no_split = 0; no_split < 1u << count; no_split++) {
       if (no_split & 1) continue;                           /* (the leader not sharing: below) */
       const int sharing = count - popc(no_split);
       split_view(0, count, no_split, 0);
       home_split(3);
       const uint8_t lead = split_flags();
-      uint16_t all = 0; int took = 0;
+      uint16_t all = 0; int took = 0, use[DML_NHOP] = { 0 };
       for (int me = 0; me < count; me++) {
         split_view(me, count, no_split, lead);
         if ((no_split >> me) & 1) home_host = home = 0x0FF0;   /* its host set its channels */
@@ -1668,11 +1668,14 @@ static void test_home_split(void)
         CHECK(home == ((no_split >> me) & 1 ? 0x0FF0 : 0xFFFF), "not before SPLIT_ON_MS");
         ms_ticks += 1; home_split(3);
         if ((no_split >> me) & 1) { CHECK(home == 0x0FF0, "channels set by the host stay"); continue; }
-        if (sharing < 2 || sharing > DML_SPLIT_MAX) { CHECK(home == 0xFFFF, "%d sharing: all 16", sharing); continue; }
-        CHECK(home_set && popc(home) >= HOME_MIN_SIZE && !(home & all), "dongle %d of %d (%d share): %04x, its own channels", me, count, sharing, home);
+        if (sharing < 2) { CHECK(home == 0xFFFF, "%d sharing: all 16", sharing); continue; }
+        CHECK(home_set && popc(home) >= HOME_MIN_SIZE && (sharing > DML_SPLIT_MAX || !(home & all)), "dongle %d of %d (%d share): %04x, its own channels", me, count, sharing, home);
         all |= home; took++;
+        for (int c = 0; c < DML_NHOP; c++) use[c] += (home >> c) & 1;
       }
-      if (sharing >= 2 && sharing <= DML_SPLIT_MAX) CHECK(took == sharing && all == 0xFFFF, "%d dongles take all 16 between them (%04x)", took, all);
+      if (sharing < 2) continue;
+      CHECK(took == sharing && all == 0xFFFF, "%d dongles take all 16 between them (%04x)", took, all);
+      for (int c = 0; c < DML_NHOP; c++) CHECK(use[c] <= (sharing > DML_SPLIT_MAX ? 2 : 1), "%d dongles: %d of them on one channel", sharing, use[c]);
     }
   /* an older leader, or one whose host set its channels: nobody shares */
   split_view(1, 2, 0, DML_SYNC_F_LEAD);
@@ -1693,7 +1696,7 @@ static void test_home_split(void)
   cmd_home(0x00FF, NULL, NULL);
   CHECK(home == 0x00FF, "the host's channels at once");
   run_radio_clock = 0; radio_step = NULL; reset_all(100000);
-  printf("  channels shared between 2-4 dongles in step: apart, all 16 used, host settings kept\n");
+  printf("  channels shared between 2-8 dongles in step: apart up to 4, two on a channel at most up to 8, host settings kept\n");
 }
 
 /* A dongle behind its schedule still does its work while an exchange is on the air (USB here; decoding goes by the
@@ -1772,6 +1775,43 @@ static void test_full_cycle(void)
            full_us, full_lag, full_late, full_beacons, least / 3u, most / 3u, sy_behind, max_resp);
   }
   air_takes = air_jitter = 0; resp_trim = 0; air_tracker_poll = NULL; observe_air_join = NULL;
+}
+
+/* How long a dongle on its own takes to join a leader it has heard of. A leader's JOIN comes every 8 cycles (~100 ms
+   with ten devices), so a 22 ms listen catches about one in five: at one every 5 s that took ~25 s. */
+static void test_join_time(void)
+{
+  const uint32_t P = 10u * 150u * 8u + 700u;
+  uint32_t worst = 0, sum = 0; unsigned joined = 0;
+  for (unsigned k = 0; k < 30; k++) {
+    repeater_main(0, 0, 10);
+    const uint32_t root = 1; net_base = 2;
+    uint8_t *join = air_sibling + 1;
+    memset(air_sibling, 0, sizeof air_sibling);
+    air_sibling[0] = DML_JOIN_LEN_S; join[0] = DML_JOIN; memcpy(join + 1, &root, sizeof root);
+    sy_near_ms = 0; sy_lost = 0; sy_disc_ms = ms_ticks;
+    sy_heard(join, DML_JOIN_LEN_S, t_c);                    /* heard while it was on its own too: no leader yet */
+    CHECK(sy_mode == SY_ALONE, "a dongle on its own isn't followed");
+    join[30] = DML_SYNC_F_LEAD; join[31] = 150; join[32] = 10;
+    follower_steady_slot = 150; follower_revert_at = 0;
+    follower_beacon_interval = follower_steady_interval = SYNC_EVERY * P;
+    follower_beacon = t_c + 3000u + k * (SYNC_EVERY * P / 30u);
+    air_sibling_tx = follower_beacon;
+    radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+    const uint32_t start = ms_ticks;
+    while (sy_mode != SY_FOLLOW && ms_ticks - start < 30000u) link_poll();
+    const uint32_t took = ms_ticks - start;
+    joined += sy_mode == SY_FOLLOW; sum += took; if (took > worst) worst = took;
+    air_tracker_poll = NULL; air_sibling_tx = 0;
+  }
+  CHECK(joined == 30 && worst < 12000u && sum / 30u < 5000u, "joined %u of 30, on average after %u ms, at worst %u ms", joined, sum / 30u, worst);
+  printf("  joining a leader heard of: %u of 30, on average after %u ms, at worst %u ms\n", joined, sum / 30u, worst);
+  /* nobody around: a listen every 5 s as before */
+  repeater_main(0, 0, 3); sy_near_ms = 0; sy_lost = 0; sy_disc_ms = ms_ticks;
+  ms_ticks += SYNC_RETRY_MS;
+  CHECK(!sy_discover_due(3), "nobody heard: no extra listens");
+  ms_ticks += SYNC_DISCOVER_MS;
+  CHECK(sy_discover_due(3), "but still one every SYNC_DISCOVER_MS");
 }
 
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
@@ -2696,6 +2736,7 @@ int main(int argc, char **argv)
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
   test_late_service();
   test_full_cycle();
+  test_join_time();
   test_home_split();
   test_torn_save();                                         /* last: it leaves a list behind */
   printf("hop_test: %d checks, %d failed\n", checks, fails);
