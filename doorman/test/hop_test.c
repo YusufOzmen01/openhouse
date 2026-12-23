@@ -145,7 +145,8 @@ static void ref_eval(void)
 static void reset_all(uint32_t ms)
 {
   memset(chs, 0, sizeof chs); memset(rc, 0, sizeof rc);
-  mask = next_mask = 0xFFFF; home = 0xFFFF; home_set = 0; ch_eval_ms = 0; cycle = 0;
+  mask = next_mask = 0xFFFF; home = home_host = 0xFFFF; home_set = 0; ch_eval_ms = 0; cycle = 0;
+  sp_n = sp_cand = 0; sp_since_ms = sp_seen_ms = 0;
   ch_cfg.bad = CH_BAD_PCT; ch_cfg.min_on = 0; ch_cfg.everywhere = CH_EVERYWHERE_PCT; ch_cfg.flags = 0;
   ref_mask = ref_next = 0xFFFF; ref_eval_ms = 0;
   ms_ticks = ms;
@@ -1622,6 +1623,75 @@ static void test_sync_realign(void)
   }
 }
 
+/* Dongles in step share the channels out over the air. count dongles, bases 1..count, each seen from its own side:
+   what the leader announces is taken from its real beacon byte. no_split: a bit per dongle that doesn't share. */
+static uint8_t split_flags(void)                          /* p[30], as join_beacon sends it */
+{
+  uint8_t f = sy_mode == SY_FOLLOW ? DML_SYNC_F_FOLLOW : sy_mode == SY_LEAD ? DML_SYNC_F_LEAD : 0;
+  pkt_tx[1 + 30] = 0;
+  run_radio_clock = 1; radio_step = repeater_air; sy_tail = stub_timer3.CC[0];
+  join_beacon(0);
+  CHECK((pkt_tx[1 + 30] & (DML_SYNC_F_FOLLOW | DML_SYNC_F_LEAD)) == f, "the beacon still says how it's in step");
+  return pkt_tx[1 + 30];
+}
+static void split_view(int me, int count, unsigned no_split, uint8_t lead_flags)
+{
+  repeater_main(0, 0, 3);
+  net_base = (uint32_t)me + 1u; sy_need_n = 3;
+  sy_root = 1; sy_mode = me ? SY_FOLLOW : SY_LEAD;
+  int k = 0;
+  for (int i = 0; i < count; i++) {
+    if (i == me || (me && i > me)) continue;               /* a follower doesn't hear those above it */
+    sy_peer[k].base = (uint32_t)i + 1u; sy_peer[k].ms = ms_ticks;
+    sy_peer[k].flags = i ? (uint8_t)(DML_SYNC_F_FOLLOW | ((no_split >> i) & 1 ? 0 : DML_SYNC_F_SPLIT)) : lead_flags;
+    k++;
+  }
+}
+static void test_home_split(void)
+{
+  for (int count = 2; count <= 5; count++)
+    for (unsigned no_split = 0; no_split < 1u << count; no_split++) {
+      if (no_split & 1) continue;                           /* (the leader not sharing: below) */
+      const int sharing = count - popc(no_split);
+      split_view(0, count, no_split, 0);
+      home_split(3);
+      const uint8_t lead = split_flags();
+      uint16_t all = 0; int took = 0;
+      for (int me = 0; me < count; me++) {
+        split_view(me, count, no_split, lead);
+        if ((no_split >> me) & 1) home_host = home = 0x0FF0;   /* its host set its channels */
+        home_split(3); ms_ticks += SPLIT_ON_MS - 1; home_split(3);
+        CHECK(home == ((no_split >> me) & 1 ? 0x0FF0 : 0xFFFF), "not before SPLIT_ON_MS");
+        ms_ticks += 1; home_split(3);
+        if ((no_split >> me) & 1) { CHECK(home == 0x0FF0, "channels set by the host stay"); continue; }
+        if (sharing < 2 || sharing > DML_SPLIT_MAX) { CHECK(home == 0xFFFF, "%d sharing: all 16", sharing); continue; }
+        CHECK(home_set && popc(home) >= HOME_MIN_SIZE && !(home & all), "dongle %d of %d (%d share): %04x, its own channels", me, count, sharing, home);
+        all |= home; took++;
+      }
+      if (sharing >= 2 && sharing <= DML_SPLIT_MAX) CHECK(took == sharing && all == 0xFFFF, "%d dongles take all 16 between them (%04x)", took, all);
+    }
+  /* an older leader, or one whose host set its channels: nobody shares */
+  split_view(1, 2, 0, DML_SYNC_F_LEAD);
+  home_split(3); ms_ticks += SPLIT_ON_MS; home_split(3);
+  CHECK(home == 0xFFFF, "a leader that doesn't share: all 16");
+  /* kept while sync drops out, given back when the other dongle is gone */
+  split_view(1, 2, 0, DML_SYNC_F_LEAD | DML_SYNC_F_SPLIT | 1u << DML_SYNC_N_SHIFT);
+  home_split(3); ms_ticks += SPLIT_ON_MS; home_split(3);
+  CHECK(home == 0xAAAA, "the follower of two: the odd channels (%04x)", home);
+  uint16_t h, m; cmd_home(0, &h, &m);
+  CHECK(h == 0xFFFF, "cmd 0x36 still answers what the host set");
+  home_set = 0; cmd_home(0xFFFF, NULL, NULL);
+  CHECK(home == 0xAAAA && !home_set, "all 16 set again (the driver, on every open): the share stays");
+  sy_mode = SY_ALONE; home_split(3); ms_ticks += SPLIT_HOLD_MS - 1; home_split(3);
+  CHECK(home == 0xAAAA, "the share is kept through a loss of sync");
+  ms_ticks += 1; home_split(3);
+  CHECK(home == 0xFFFF && home_set, "and given back after SPLIT_HOLD_MS");
+  cmd_home(0x00FF, NULL, NULL);
+  CHECK(home == 0x00FF, "the host's channels at once");
+  run_radio_clock = 0; radio_step = NULL; reset_all(100000);
+  printf("  channels shared between 2-4 dongles in step: apart, all 16 used, host settings kept\n");
+}
+
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
 static void test_recovery_listen_room(void)
 {
@@ -1952,7 +2022,7 @@ static void test_repeater_restart(void)
   }
   uint8_t follow[DML_JOIN_LEN_S];
   memcpy(follow, pkt_tx + 1, sizeof follow);
-  CHECK(sy_mode == SY_FOLLOW && !sy_r8 && follow[30] == DML_SYNC_F_FOLLOW && follow[34] > 0,
+  CHECK(sy_mode == SY_FOLLOW && !sy_r8 && follow[30] == (DML_SYNC_F_FOLLOW | DML_SYNC_F_SPLIT) && follow[34] > 0,
         "absent follower requests probe reserve even at shared zero (advertises %u us)", follow[34] * 8u);
 
   repeater_main(1, 0, 6);
@@ -2023,7 +2093,7 @@ static void coast_follower(uint8_t tag, int ppm, uint8_t pinned)
   t_c -= COAST_PERIOD;
   cycle_len = COAST_PERIOD;
   cycle = (uint8_t)(tag - 1);
-  home = 0x0FFF; mask = next_mask = COAST_OLD_MASK; ch_eval_ms = ms_ticks;
+  home = home_host = 0x0FFF; mask = next_mask = COAST_OLD_MASK; ch_eval_ms = ms_ticks;
   memset(coast, 0, sizeof coast);
   memset(coast_n, 0, sizeof coast_n);
   coast_epoch = stub_timer3.CC[0]; coast_ppm = ppm; coast_drop = 0;
@@ -2542,6 +2612,7 @@ int main(int argc, char **argv)
   radio_step = NULL; run_radio_clock = 0;
   test_current_join_lag();
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
+  test_home_split();
   test_torn_save();                                         /* last: it leaves a list behind */
   printf("hop_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;

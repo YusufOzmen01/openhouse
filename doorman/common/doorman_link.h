@@ -103,6 +103,11 @@ enum { DML_POLL = 0x01, DML_RESP = 0x02, DML_JOIN = 0x03, DML_JREQ = 0x04 };
    only see each other as dongles on their own. */
 #define DML_SYNC_F_FOLLOW  0x04               /* in step with another dongle's beacon */
 #define DML_SYNC_F_LEAD    0x08               /* others follow it: [31] [32] are the shared cycle */
+/* Channels shared out between dongles in step, on any PC (each PC's driver only knows its own dongles). SPLIT: this
+   dongle has devices and no channels set by its host. With LEAD, bits 4-5: how many share, less one (0: nobody). */
+#define DML_SYNC_F_SPLIT   0x80
+#define DML_SYNC_N_SHIFT   4
+#define DML_SPLIT_MAX      4                  /* 4 channels each */
 /* Tagged feature reads: the host sends [0xC5][tag][report id]; the radio asks the main MCU with
    ['P'][report id] and sends the answer back as [0xC4][tag][answer without the 'P']. The main MCU's
    answers carry no id, so without the tag a late answer was taken for the next request. */
@@ -153,6 +158,13 @@ enum { DML_NEED = 0x06, DML_SREP = 0x07, DML_SREQ = 0x08, DML_SBYE = 0x09 };
 /* Top bit set in every byte: never a network base (they have it clear) or the join base. */
 #define DML_SAT_BASE(net)  ((net) ^ 0x80808080u)
 
+/* Share i of n: every n-th channel, not a block of them. Wi-Fi covers 4 or 5 neighbours, so each gets clean ones. */
+static inline uint16_t dml_share(int n, int i)
+{
+  uint16_t m = 0;
+  for (int k = i; k < DML_NHOP; k += n) m |= (uint16_t)(1u << k);
+  return m;
+}
 /* channel for a cycle: the (cycle % n)-th allowed hop channel */
 static inline uint8_t dml_channel(uint8_t cycle, uint16_t mask)
 {

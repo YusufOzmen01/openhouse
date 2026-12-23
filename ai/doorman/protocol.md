@@ -430,6 +430,11 @@ start, slot length and slot count, so all send their POLLs at the same moments a
   device for up to ~50 ms, then restarted the cycle ("fell behind", upstream issue 305).
   Back on the grid: a cycle is made longer, or, when a POLL can't say one that long (PERIOD_MAX_US), shorter with only
   the slots that fit. Before, 10 x 1200 us + 700 left 50 us a cycle for it: up to 3 s off the grid, then lost again.
+- Channels are shared out between the dongles in step, also on different PCs (`home_split`; the driver only knows
+  its own PC's): JOIN [30] bit 7 (`DML_SYNC_F_SPLIT`): has devices and no home from its host; the leader's bits 4-5: how
+  many share, less one. Each takes every n-th channel from its place by net base (2: 8 + 8, up to 4: 4 each), after 2 s
+  unchanged, and keeps it 30 s after sync is lost. A home set by cmd 0x36 wins and takes the dongle out of it; 0x36
+  answers the host's home in [0..1], the one in use in [6..7] and the number sharing in [8].
 - Repeaters: every cycle in step is count x slot + the shared repeater room + the 700 us window. A main's NEEDs
   and its repeaters' SREPs go in the room (after every dongle's slots, never in the window); a repeater follows its
   main's NEEDs and beacon, so it's in step with all of them.

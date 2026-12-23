@@ -441,6 +441,7 @@ static uint8_t cur_ch;
    a row; on disjoint homes (0x00FF / 0xFF00) they never share a channel. Devices follow it through the mask
    like any mask change. RAM only: the host sets it. */
 static uint16_t home = 0xFFFF;
+static uint16_t home_host = 0xFFFF;        /* what the host set (cmd 0x36); all 16: shared out in step (home_split) */
 static uint8_t home_set;                   /* a new home, taken at the next cycle start */
 
 /* per hop channel loss statistics (for adaptive hopping) */
@@ -1555,6 +1556,41 @@ static void sy_decide(int n, int sat)
   (void)n;
 }
 
+/* Dongles in step send at the same moments, so on the same channel they hit each other, for many cycles in a row
+   when their masks are alike. The driver gives the dongles of one PC separate channels; here the ones in step agree on
+   it themselves, for dongles on different PCs: the leader hears them all and says how many share, and each takes the
+   share of its place among them (lowest net base first; a follower hears every one below it). Taken after
+   SPLIT_ON_MS unchanged, kept SPLIT_HOLD_MS after the last sign of it: a new home starts judging its channels afresh,
+   so a lost beacon or two shouldn't change it. Channels set by the host stay as set. */
+#define SPLIT_ON_MS    2000u
+#define SPLIT_HOLD_MS 30000u
+static GRP_M uint8_t sp_n, sp_cand;            /* how many share now (leader: also announced); the share seen, [n << 4 | i] */
+static GRP_M uint32_t sp_since_ms, sp_seen_ms;
+static void home_split(int n)
+{
+  int cnt = 0, at = 0;
+  if (home_host == 0xFFFF && n && sy_mode != SY_ALONE) {
+    const int lead = sy_mode == SY_LEAD;
+    if (lead) cnt = 1;
+    for (int i = 0; i < SYNC_PEERS; i++) {
+      if (!sy_peer[i].base || !(sy_peer[i].flags & DML_SYNC_F_SPLIT)) continue;
+      if (lead) cnt += (sy_peer[i].flags & DML_SYNC_F_FOLLOW) != 0;
+      else if (sy_peer[i].base == sy_root) { cnt = ((sy_peer[i].flags >> DML_SYNC_N_SHIFT) & 3) + 1; at++; }
+      else at += sy_peer[i].base < net_base && (sy_peer[i].flags & DML_SYNC_F_FOLLOW);
+    }
+  }
+  if (cnt < 2 || cnt > DML_SPLIT_MAX || at >= cnt) cnt = at = 0;
+  sp_n = (uint8_t)cnt;
+  const uint8_t cand = (uint8_t)(cnt << 4 | at);
+  if (cand != sp_cand) { sp_cand = cand; sp_since_ms = ms_ticks; }
+  if (cnt) sp_seen_ms = ms_ticks;
+  uint16_t h = home;
+  if (home_host != 0xFFFF) h = home_host;
+  else if (cnt) { if (ms_ticks - sp_since_ms >= SPLIT_ON_MS) h = dml_share(cnt, at); }
+  else if (home != 0xFFFF && ms_ticks - sp_seen_ms >= SPLIT_HOLD_MS) h = 0xFFFF;
+  if (h != home) { home = h; home_set = 1; }
+}
+
 /* Standby (cmd 0x4F): when each slot's device last said it is in standby, and the slots to wake. */
 static uint32_t stby_ms[DML_SLOTS];
 static uint16_t stby_wake;
@@ -1603,6 +1639,10 @@ static void join_beacon(int timed)
   }
   p[28] = (uint8_t)(sy_need_slot / 8u + 1u > 255 ? 255 : sy_need_slot / 8u + 1u); p[29] = sy_need_n;
   p[30] = (uint8_t)(sy_mode == SY_FOLLOW ? DML_SYNC_F_FOLLOW : sy_mode == SY_LEAD ? DML_SYNC_F_LEAD : 0);
+  if (sy_need_n && home_host == 0xFFFF) {
+    p[30] |= DML_SYNC_F_SPLIT;
+    if (sy_mode == SY_LEAD && sp_n) p[30] |= (uint8_t)((sp_n - 1) << DML_SYNC_N_SHIFT);
+  }
   p[31] = sy_mode == SY_LEAD ? sy_next_slot8 : 0; p[32] = sy_mode == SY_LEAD ? sy_next_n : 0; p[33] = sy_d;
   p[34] = sy_need_r8; p[35] = sy_mode == SY_LEAD ? sy_next_r8 : 0;
   pkt_tx[0] = DML_JOIN_LEN_S;
@@ -2916,6 +2956,7 @@ void link_poll(void)
     sy_need_r8 = (uint8_t)(r > 255u ? 255u : r);
   }
   sy_decide(n, sat);
+  home_split(n);
   const int sync = sy_mode != SY_ALONE && sy_slot8;
   if (sync) {
     const uint32_t own = slot_us;
@@ -3583,10 +3624,11 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     int hn = 0;
     for (int k = 0; k < DML_NHOP; k++) hn += (h >> k) & 1;
     if (h && hn < HOME_MIN_SIZE) { *st = 2; return 1; }     /* fewer than 4 channels: refused, nothing changed */
-    if (h && h != home) { home = h; home_set = 1; }         /* taken at the next cycle start; the same home again: nothing */
+    /* Taken at the next cycle start; the same again: nothing (all 16 again leaves a share of them as it is). */
+    if (h && h != home_host) { home_host = h; if (h != home) { home = h; home_set = 1; } }
     int keep, least; home_floors(&keep, &least);
-    d[0] = (uint8_t)home; d[1] = (uint8_t)(home >> 8); d[2] = (uint8_t)mask; d[3] = (uint8_t)(mask >> 8);
-    d[4] = (uint8_t)keep; d[5] = (uint8_t)least; return 1;
+    d[0] = (uint8_t)home_host; d[1] = (uint8_t)(home_host >> 8); d[2] = (uint8_t)mask; d[3] = (uint8_t)(mask >> 8);
+    d[4] = (uint8_t)keep; d[5] = (uint8_t)least; d[6] = (uint8_t)home; d[7] = (uint8_t)(home >> 8); d[8] = sp_n; return 1;
   }
   case 0x27:                                                /* channels: mask, loss % per hop channel */
     d[0] = (uint8_t)mask; d[1] = (uint8_t)(mask >> 8);
