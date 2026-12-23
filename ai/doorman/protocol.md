@@ -428,6 +428,8 @@ start, slot length and slot count, so all send their POLLs at the same moments a
   without a POLL and listens in them, moving on so every slot of all 8 cycles is covered (`sy_scan_slot`); only after
   1.4 s does it listen in one piece (up to ~100 ms, no POLLs). That long listen used to come at 500 ms and stopped every
   device for up to ~50 ms, then restarted the cycle ("fell behind", upstream issue 305).
+  Back on the grid: a cycle is made longer, or, when a POLL can't say one that long (PERIOD_MAX_US), shorter with only
+  the slots that fit. Before, 10 x 1200 us + 700 left 50 us a cycle for it: up to 3 s off the grid, then lost again.
 - Repeaters: every cycle in step is count x slot + the shared repeater room + the 700 us window. A main's NEEDs
   and its repeaters' SREPs go in the room (after every dongle's slots, never in the window); a repeater follows its
   main's NEEDs and beacon, so it's in step with all of them.

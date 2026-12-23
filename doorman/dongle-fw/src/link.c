@@ -1330,6 +1330,7 @@ static uint32_t sy_period(void) { return (uint32_t)(sy_n ? sy_n : 1) * sy_slot8 
    newly promoted leader's 472 us x 1, its listens off the leader's grid, for seconds. Now it polls sy_n of them a
    cycle, in turn, and stays on the grid; its beacon still carries the whole count, so the leader grows the tuple. */
 static GRP_M uint8_t sy_trim_rr;
+static GRP_M uint8_t sy_short;                 /* a cycle made shorter to get back on the leader's grid: its slots (0: not one) */
 static GRP_M uint32_t sy_trims;                /* cycles polled short that way (cmd 0x44 [34]) */
 
 /* Probe on an occasional own beacon turn, even when no other follower is known.
@@ -3006,6 +3007,7 @@ void link_poll(void)
        start that missed its beacons until it counted as lost and was found again seconds later. */
     if (sync) { sy_behind++; if (sy_mode == SY_FOLLOW) sy_anchor_new = 1; }
   }
+  sy_short = 0;
   if (sync && sy_mode == SY_FOLLOW && sy_anchor_new) {
     /* The leader's cycle starts at sy_anchor + j x P: this cycle is made longer (or, by a little, shorter) so
        the next one starts with one of them. Never longer than a POLL can say: the rest the cycle after. */
@@ -3016,7 +3018,25 @@ void link_poll(void)
     /* small ones halved: one late beacon (USB at the leader) moved every cycle after it */
     int32_t corr = m > 150 ? P - m : m < -150 ? -m : -m / 2;
     sy_anchor_new = 0;
-    if ((uint32_t)((int32_t)period_us + corr) > PERIOD_MAX_US) { corr = (int32_t)(PERIOD_MAX_US - period_us); sy_anchor_new = 1; }
+    if ((uint32_t)((int32_t)period_us + corr) > PERIOD_MAX_US) {
+      /* No room to make it that much longer (10 x 1200 us + 700 leaves 50 us: up to 3 s off the grid, every JOIN
+         missed, until the leader counted as lost). A shorter cycle instead, with the POLLs that fit in it; when the
+         leader's next start is too close for one, half the way to the one after, and the rest the next cycle. */
+      int32_t len = corr;                                   /* to the leader's next start: corr is within a cycle */
+      if (len < (int32_t)(slot_us + sat_r + 700u)) { len = (len + P) / 2; sy_anchor_new = 1; }
+      if (len > (int32_t)PERIOD_MAX_US) { len = (int32_t)PERIOD_MAX_US; sy_anchor_new = 1; }
+      corr = len - P;
+      const int fit = (int)(((uint32_t)len - sat_r - 700u) / slot_us);
+      uint32_t keep = 0; int c = 0, last = sy_trim_rr;
+      for (int j = 0; j < DML_SLOTS && c < fit; j++) {
+        const int i = (sy_trim_rr + j) % DML_SLOTS;
+        if ((plan >> i) & 1) { keep |= 1u << i; c++; last = i; }
+      }
+      sy_trim_rr = (uint8_t)((last + 1) % DML_SLOTS);
+      rebase_slots |= (uint16_t)(plan & ~keep);             /* left out: placed again at their next POLL */
+      plan = keep;
+      sy_short = (uint8_t)fit;
+    }
     period_us = (uint32_t)((int32_t)period_us + corr); cycle_len = period_us;
     if (sat) sat_len = period_us;                           /* (the NEEDs announce the corrected start) */
     /* the leader's cycle at sy_anchor is number 1 (after its beacon's): this one's number from the next's */
@@ -3032,7 +3052,7 @@ void link_poll(void)
     if (n && !join && sy_rx == SY_RX_NONE && sy_mode == SY_FOLLOW && sy_root_misses == SYNC_RECOVER_MISSES)
       sy_rx = SY_RX_RECOVER;
   }
-  const int scan = sync ? sy_scan_slot(n) : -1;             /* the leader not heard: two slots to listen in */
+  const int scan = sync && !sy_short ? sy_scan_slot(n) : -1;             /* the leader not heard: two slots to listen in */
   sy_tail_early = 0;
   if (!hw || !n) wait_until(t_c);                           /* mode 3: the compare starts the first POLL */
   if (hx_usb_cost > 40) hx_usb_cost -= (hx_usb_cost - 40 + 15) / 16;   /* decays back toward 40 us */
@@ -3088,7 +3108,7 @@ void link_poll(void)
     memset(ex_hist, 0, sizeof ex_hist); ex_hn = 0; ex_cycles = 0;
   }
   if (sat) {                                                /* repeaters: NEEDs, then the join beacon (no re-polls) */
-    const uint32_t tn = t_c + (uint32_t)(sync ? sy_n : k) * slot_us;   /* in step: after every one's slots */
+    const uint32_t tn = t_c + (uint32_t)(sync ? sy_short ? sy_short : sy_n : k) * slot_us;   /* in step: after every one's slots */
     /* The last POLL got no answer, but a late one may still be on the air: start the NEEDs only after the
        longest possible answer (turnaround + full RESP) would have ended. */
     uint32_t tg = tn;

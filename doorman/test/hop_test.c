@@ -1566,6 +1566,62 @@ static void test_sync_drought(void)
          worst, found, runs, sliced);
 }
 
+/* Back on the leader's grid once a JOIN of it was heard, also when the shared cycle is nearly as long as a POLL can
+   say (10 x 1200 us + 700, PERIOD_MAX_US 12750: two dongles with 8 and 10 trackers). The cycle was only ever made
+   longer, there by 50 us at a time: up to 3 s off the grid, missing every JOIN, until it was on its own again.
+   Returns the ms from the JOIN heard to the next one heard in the count-0 window (0: never). */
+static uint32_t realign_run(int slots, uint8_t slot8, uint32_t shift_us, uint32_t *gap)
+{
+  repeater_main(0, 0, slots);
+  const uint32_t root = 1, period = (uint32_t)slots * slot8 * 8u + 700u;
+  uint8_t *join = air_sibling + 1;
+  memset(air_sibling, 0, sizeof air_sibling);
+  air_sibling[0] = DML_JOIN_LEN_S;
+  join[0] = DML_JOIN;
+  memcpy(join + 1, &root, sizeof root);
+  join[30] = DML_SYNC_F_LEAD; join[31] = slot8; join[32] = (uint8_t)slots;
+  net_base = 2;
+  const uint32_t last = t_c - 700u;
+  sy_heard(join, DML_JOIN_LEN_S, last + shift_us + TX_ADDR_US);   /* the JOIN heard: shift_us off this one's grid */
+  t_c -= period; cycle_len = period;
+  follower_beacon_interval = follower_steady_interval = SYNC_EVERY * period;
+  follower_steady_slot = slot8; follower_revert_at = 0;
+  follower_beacon = last + shift_us + follower_beacon_interval;
+  air_sibling_tx = follower_beacon;
+  radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+  memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+  sy_disc_ms = ms_ticks; sy_behind = sy_lost = sy_win_ok = 0;
+  const uint32_t start = ms_ticks;
+  uint32_t at = 0;
+  while (!at && ms_ticks - start < 3000u) {
+    link_poll();
+    CHECK(period_us <= PERIOD_MAX_US, "realigning: a cycle of %u us, longer than a POLL can say", period_us);
+    if (sy_win_ok) at = ms_ticks - start;
+  }
+  *gap = 0;
+  for (int i = 0; i < slots; i++) if (drought_gap[i] > *gap) *gap = drought_gap[i];
+  air_tracker_poll = NULL; air_sibling_tx = 0;
+  return at;
+}
+static void test_sync_realign(void)
+{
+  static const struct { uint8_t slots, slot8; } grid[] = { { 3, 59 }, { 8, 59 }, { 8, 150 }, { 10, 118 }, { 10, 150 }, { 1, 150 }, { 2, 255 } };
+  for (unsigned g = 0; g < sizeof grid / sizeof *grid; g++) {
+    const uint32_t period = (uint32_t)grid[g].slots * grid[g].slot8 * 8u + 700u;
+    unsigned ok = 0; uint32_t worst = 0, gap, longest = 0;
+    for (unsigned k = 0; k < 50; k++) {
+      const uint32_t at = realign_run(grid[g].slots, grid[g].slot8, period * k / 50u, &gap);
+      ok += at && at <= 2u * SYNC_EVERY * period / 1000u + 5u;
+      if (!at) worst = 3000; else if (at > worst) worst = at;
+      if (gap > longest) longest = gap;
+    }
+    CHECK(ok == 50 && longest <= 4u * period, "%u x %u us: back on the leader's grid by its second JOIN %u of 50 times (worst %u ms, longest gap %u us)",
+          grid[g].slots, grid[g].slot8 * 8u, ok, worst, longest);
+    printf("  realign %2u x %4u us (cycle %5u): %u of 50 by the second JOIN, worst %u ms, longest gap %u us\n",
+           grid[g].slots, grid[g].slot8 * 8u, period, ok, worst, longest);
+  }
+}
+
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
 static void test_recovery_listen_room(void)
 {
@@ -2474,6 +2530,7 @@ int main(int argc, char **argv)
   test_follower_restart_resume(91, 97, 3, 1);
   test_follower_restart_phases();
   test_sync_drought();
+  test_sync_realign();
   test_sibling_turn_recovery();
   test_recovery_listen_room();
   test_coast_rebase(100, 0, 0);
