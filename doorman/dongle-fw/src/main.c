@@ -220,11 +220,72 @@ void tud_event_hook_cb(uint8_t rhport, uint32_t id, bool in_isr) {
                   id == USBD_EVENT_FUNC_CALL ? &usb_defers : 0;
     if (c) __atomic_fetch_add(c, 1, __ATOMIC_RELAXED);
 }
+/* USB mode: all DONGLE_NIF interfaces, compatibility mode's COMPAT_NIF (stored, cmd 0x4E), or the fail-safe's one.
+   The fail-safe comes on by itself when the host can't keep the dongle (failsafe_check). It lasts until a restart. */
+enum { USB_FULL, USB_COMPAT, USB_FAILSAFE };
+static uint8_t usb_mode, failsafe_why;
+int usb_nif(void) { return usb_mode == USB_FAILSAFE ? 1 : usb_mode == USB_COMPAT ? COMPAT_NIF : DONGLE_NIF; }
+/* The host's tries at the dongle: a bus reset after it was configured (the host gave up on it and starts over), or
+   two in a row that never got it configured (an enumeration takes one or two; Windows retrying a device it has
+   no bandwidth for, Code 10, never configures it). FS_TRIES of them within FS_WINDOW_MS make the fail-safe, but
+   only while a host has sent a command within FS_HOST_MS: a repeater on a charger, or a dongle nothing opened,
+   is left alone. All of it is in RAM, so a power cycle starts it over. */
+#define FS_TRIES      3
+#define FS_WINDOW_MS  120000u
+#define FS_HOST_MS    300000u
+#define FS_BACK_MS    10000u
+static uint32_t fs_reconnect_ms;
+static void failsafe_check(void)
+{
+    static uint32_t seen, tries[FS_TRIES];
+    static uint8_t configured, unconf, n, kind;
+    if (fs_reconnect_ms) {                  /* off the bus a moment so the host enumerates it again */
+        if ((int32_t)(ms_ticks - fs_reconnect_ms) >= 0) { fs_reconnect_ms = 0; tud_connect(); }
+        return;
+    }
+    if (tud_mounted()) { configured = 1; unconf = 0; }
+    /* Unplugged (a receiver hub that keeps its own power stays on) or the PC asleep: the bus goes quiet, then the host
+       sets the dongle up again with a few resets. Those aren't a failing port: the count starts over, and resets in
+       the first FS_BACK_MS after it don't count. Replugging a receiver put it in the fail-safe each time. */
+    static uint32_t quiet_since, back_ms;   /* a host retrying a failing setup leaves the bus idle only briefly */
+    const int vbus = (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0;
+    if (tud_suspended() || !vbus) { if (!quiet_since) quiet_since = ms_ticks | 1u; }
+    else if (quiet_since) {
+        if (ms_ticks - quiet_since >= 1000u) { n = 0; configured = 0; unconf = 0; back_ms = ms_ticks | 1u; }
+        quiet_since = 0;
+    }
+    const uint32_t resets = usb_resets;
+    if (resets == seen) return;
+    const uint32_t fresh = resets - seen;
+    seen = resets;
+    if (back_ms && ms_ticks - back_ms < FS_BACK_MS) { configured = 0; unconf = 0; return; }
+    if (usb_mode == USB_FAILSAFE || !cmd_ms || ms_ticks - cmd_ms > FS_HOST_MS) { configured = 0; unconf = 0; return; }
+    for (uint32_t i = 0; i < fresh; i++) {
+        int tried = 0;
+        if (configured) { configured = 0; tried = 1; kind = 1; }
+        else if (++unconf >= 2) { unconf = 0; tried = 1; kind = 2; }
+        if (!tried) continue;
+        for (int k = FS_TRIES - 1; k > 0; k--) tries[k] = tries[k - 1];
+        tries[0] = ms_ticks | 1u;
+        if (n < FS_TRIES) n++;
+    }
+    if (n < FS_TRIES || ms_ticks - tries[FS_TRIES - 1] > FS_WINDOW_MS) return;
+    failsafe_why = kind;     /* 1: dropped after being configured, 2: never configured */
+    usb_mode = USB_FAILSAFE;
+    tud_disconnect();
+    fs_reconnect_ms = (ms_ticks + 300u) | 1u;
+}
+volatile uint16_t stall_marks;
+static uint16_t gap_marks;      /* the parts that ran in the longest gap */
+static uint32_t long_gaps;      /* gaps of 5 ms or more */
 static void usb_task(void) {
     static uint32_t done;
-    if (ms_ticks - done > task_gap_max) task_gap_max = ms_ticks - done;
+    const uint32_t gap = ms_ticks - done;
+    if (gap > task_gap_max) { task_gap_max = gap; gap_marks = stall_marks; }
+    if (gap >= 5 && done) long_gaps++;
     tud_task();
     done = ms_ticks;
+    stall_marks = 0;
 }
 
 /* Command and completion callbacks run in tud_task(), like the main loop's send path.
@@ -252,6 +313,7 @@ static void reply_queue(int scan, uint8_t first) {
 /* Keep a scan's position and command header while its radio work waits for a cycle boundary.
    Run it even when interrupt IN is busy, so the feature-report path can read its result. */
 static void reply_scan(void) {
+    STALL_MARK(SM_SCAN);
     for (unsigned i = 0; i < reply_count; i++) {
         struct hid_reply *entry = &replies[reply_index(i)];
         if (!entry->scan_pending) continue;
@@ -288,6 +350,15 @@ static int bank_signed(uint32_t b)
 static uint32_t running_bank(void) { return (uint32_t)__isr_vector - BANK_IMAGE_OFS; }
 static uint32_t other_bank(void) { return running_bank() == BANK_A ? BANK_B : BANK_A; }
 static void nvmc_ready(void) { while (!NRF_NVMC->READY) {} }
+/* Some Valve radios' stock firmware or bootloader starts the watchdog, and a soft reset doesn't stop it: unfed it
+   resets our firmware every few seconds. */
+static void wdt_feed_running(void)
+{
+#if BANK_LAYOUT_VALVE && !USE_WDT
+    if (!NRF_WDT->RUNSTATUS) return;
+    for (int i = 0; i < 8; i++) if (NRF_WDT->RREN & (1u << i)) NRF_WDT->RR[i] = WDT_RR_RR_Reload;
+#endif
+}
 static void nvmc_erase(uint32_t addr, uint32_t len)
 {
     for (uint32_t a = addr; a < addr + len; a += 0x1000) {
@@ -295,6 +366,7 @@ static void nvmc_erase(uint32_t addr, uint32_t len)
         NRF_NVMC->ERASEPAGE = a; nvmc_ready();          /* ~85 ms each: the CPU waits */
         NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren; nvmc_ready();
         hb_ms = ms_ticks;                               /* not a hang */
+        wdt_feed_running();
     }
 }
 static void nvmc_write(uint32_t addr, const uint8_t *src, uint32_t n)
@@ -309,6 +381,7 @@ static void nvmc_write(uint32_t addr, const uint8_t *src, uint32_t n)
 
 __attribute__((noipa))   /* ohsign_pentest.py calls it */
 static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action) {
+    STALL_MARK(SM_CMD);
     usb_rx++;
     if (len < 2) return 0;
     memset(out, 0, REPLY_SIZE);
@@ -341,6 +414,7 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
         put16(d + 24, tu_asserts); put16(d + 26, tu_assert_line); put16(d + 28, usb_resets); put16(d + 30, usb_suspends);
         put32(d + 32, usb_defers); put16(d + 36, task_gap_max);   /* under HANG_MS, or an erase */
         put32(d + 38, ms_ticks - cmd_ms);
+        put16(d + 42, gap_marks); put32(d + 44, long_gaps);   /* (0x005B) */
         break;
     case CMD_BANK_BEGIN: {
         uint32_t size, crc; memcpy(&size, in + 2, 4); memcpy(&crc, in + 6, 4);
@@ -408,6 +482,11 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
     case CMD_DFU_UF2: case CMD_DFU_SERIAL: case CMD_RESET: case CMD_CRASH_TEST:
         *action = in[0]; d[0] = len > 2 ? in[2] : 0; break;   /* after the reply has gone out */
     case CMD_CLEAR_CRASH: crash->magic = 0; NRF_POWER->GPREGRET2 = 0; break;
+    case CMD_COMPAT:
+        if (len < 3 || (in[2] > 1 && in[2] != 0xFF)) { st = ST_BAD_ARG; break; }
+        if (in[2] != 0xFF && in[2] != link_compat()) { link_set_compat(in[2]); *action = CMD_RESET; }   /* a new descriptor */
+        d[0] = (uint8_t)link_compat(); d[1] = usb_mode; d[2] = (uint8_t)link_slots_live(); d[3] = failsafe_why;
+        break;
     case CMD_RADIO_RSSI_SCAN: if (len < 3) st = ST_BAD_ARG; break;   /* runs between cycles */
     default: if (!link_cmd(in, d, &st)) st = ST_BAD_CMD;
     }
@@ -419,6 +498,7 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
    are taken; the reply goes back with the next SREPs. A commit's restart waits a moment, so that reply gets out. */
 static uint32_t remote_reset_ms;
 static void remote_run(void) {
+    STALL_MARK(SM_REMOTE);
     if (reply_count || pending_action) return;      /* a USB command's reply still going out: next pass */
     uint8_t in[64];
     const int n = link_remote_take(in);
@@ -438,11 +518,12 @@ static void remote_run(void) {
 }
 
 static void do_action(uint8_t a, uint8_t arg) {
+    STALL_MARK(SM_ACTION);
     uint32_t t = ms_ticks; while (ms_ticks - t < 20) tud_task();   /* let the reply leave */
     switch (a) {
-    case CMD_DFU_UF2:    enter_bootloader(GPREGRET_UF2_DFU); break;
-    case CMD_DFU_SERIAL: enter_bootloader(GPREGRET_SERIAL_DFU); break;
-    case CMD_RESET:      NVIC_SystemReset(); break;
+    case CMD_DFU_UF2:    link_flush(); enter_bootloader(GPREGRET_UF2_DFU); break;
+    case CMD_DFU_SERIAL: link_flush(); enter_bootloader(GPREGRET_SERIAL_DFU); break;
+    case CMD_RESET:      link_flush(); NVIC_SystemReset(); break;
     case CMD_CRASH_TEST:
         if (arg == 1) { void (*bad)(void) = (void (*)(void))0xFFFFFFF0; bad(); }  /* HardFault */
         if (arg == 2) { __disable_irq(); for (;;) {} }                            /* hang (needs WDT) */
@@ -477,7 +558,7 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t id, hid_report_type_t t, const u
 static void usb_send_next(uint8_t itf)
 {
     static uint8_t rep[DONGLE_NIF][64];
-    if (!tud_mounted() || !tud_hid_n_ready(itf)) return;
+    if (itf >= usb_nif() || !tud_mounted() || !tud_hid_n_ready(itf)) return;
     if (itf == 0 && reply_count) {
         const struct hid_reply *entry = &replies[reply_head];
         /* A pending scan holds its place while interface 0 streams. */
@@ -497,14 +578,14 @@ static void usb_send_next(uint8_t itf)
 void tud_hid_report_complete_cb(uint8_t itf, uint8_t const *report, uint16_t len)
 {
     (void)report; (void)len;
-    if (itf < DONGLE_NIF) usb_send_next(itf);
+    if (itf < usb_nif()) usb_send_next(itf);
 }
 
 static void usb_service(void)              /* also called while the link waits inside a cycle */
 {
     hb_ms = ms_ticks;
     usb_task();
-    for (uint8_t itf = 0; itf < DONGLE_NIF; itf++) usb_send_next(itf);
+    for (uint8_t itf = 0; itf < usb_nif(); itf++) usb_send_next(itf);
 }
 
 int main(void) {
@@ -551,6 +632,7 @@ int main(void) {
 
     link_init();
     link_set_idle_hook(usb_service);
+    if (link_compat()) usb_mode = USB_COMPAT;
 
     tud_init(0);                            /* tusb_init() is a no-op without CFG_TUSB_RHPORT0_MODE */
     NRF_POWER->INTENSET = POWER_INTENSET_USBDETECTED_Msk | POWER_INTENSET_USBREMOVED_Msk | POWER_INTENSET_USBPWRRDY_Msk;
@@ -562,15 +644,18 @@ int main(void) {
     for (;;) {
 #if USE_WDT
         NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+#else
+        wdt_feed_running();
 #endif
         hb_ms = ms_ticks;
         usb_task();
+        failsafe_check();
         if (ms_ticks > 10000 && NRF_POWER->GPREGRET2 && !safe_mode) NRF_POWER->GPREGRET2 = 0;   /* stable: not a quick crash */
         if (!safe_mode) link_poll();        /* one TDMA cycle; services USB through usb_service() */
         reply_scan();
         usb_service();
         remote_run();
-        if (remote_reset_ms && (int32_t)(ms_ticks - remote_reset_ms) >= 0) NVIC_SystemReset();   /* the stub boots the new bank */
+        if (remote_reset_ms && (int32_t)(ms_ticks - remote_reset_ms) >= 0) { link_flush(); NVIC_SystemReset(); }   /* the stub boots the new bank */
         /* A new assert, or commands stopped coming (an open driver sends several a second): send CMD_STATS unasked
            (seq 0, which no host uses). Interrupt IN still works when OUT is stuck, so the driver logs it. Sent
            straight to an idle IN, never through replies[], so it can't evict a real reply or hold up remote_run();
@@ -591,35 +676,37 @@ int main(void) {
             }
         }
         if (pending_action && !reply_count) { uint8_t a = pending_action; pending_action = 0; do_action(a, pending_arg); }
-        /* Repeater: relaying = solid (green); attached, nothing to relay = slow pulse (orange), or 1 s on and
-           1 s off on a plain LED; weak signal to its main = fast flash (orange); looking for a main = a short
-           blink twice a second (blue). A main keeps its blink, once a second. */
+        /* Repeater: relaying = solid yellow; standby = slow yellow fade (2 s); weak signal = fast red fade (0.5 s);
+           searching = purple fade (1 s). Main: solid blue on USB, solid cyan when powered without USB data. */
         const int sat = link_led();
-        uint32_t period = 1000, on = 900;
-        if (sat == 0) { period = 500; on = 100; }
+        uint32_t period = 1000, on = 1000;
+        if (sat == 0) { period = 1000; on = 500; }
         else if (sat == 1) { period = 2000; on = 1000; }
         else if (sat == 2) { period = 1000; on = 1000; }
-        else if (sat == 3) { period = 150; on = 75; }
-        else { period = tud_mounted() ? 1000 : 200; on = period / 10; }
+        else if (sat == 3) { period = 500; on = 250; }
+        else { period = 1000; on = 1000; }
         const int lit = ms_ticks % period < on; (void)lit;   /* (no LED on some boards) */
 #if BOARD_HAS_LED || BOARD_HAS_WS2812_SPI
         /* The light goes dark once nothing has changed for a minute, so a dongle doesn't light up a room
-           all night. It's on after power-up and while pairing is open. */
+           all night (unless keep-LED-always-on is enabled via cmd 0x4D). On after power-up and while pairing. */
         static uint32_t shown = ~0u, changed_ms;
         const uint32_t state = link_led_state() | (tud_mounted() ? 0x80000000u : 0);
         if (state != shown) { shown = state; changed_ms = ms_ticks; }
-        const int awake = link_pairing() || ms_ticks - changed_ms < 60000u;
+        const int awake = link_led_always() || link_pairing() || ms_ticks - changed_ms < 60000u;
         const uint8_t pl = pulse(ms_ticks, 2000);
+        const uint8_t pl1 = pulse(ms_ticks, 1000);
+        const uint8_t pl05 = pulse(ms_ticks, 500);
 #if HAVE_RGB
         LED_OFF();                                              /* (its plain green LED: the RGB one shows it all) */
         if (!awake) led_set(0, 0, 0);
-        else if (sat == 2) led_set(0, 255, 0);
-        else if (sat == 1) led_set(pl, (uint8_t)(pl * 2 / 5), 0);
-        else if (sat == 3) led_set(lit ? 255 : 0, lit ? 100 : 0, 0);
-        else if (sat == 0) led_set(0, 0, lit ? 255 : 0);
-        else led_set(0, lit ? 255 : 0, 0);                      /* a main: green, its blink */
+        else if (sat == 2) led_set(255, 200, 0);                /* relaying: solid yellow */
+        else if (sat == 1) led_set(pl, (uint8_t)(pl * 4 / 5), 0);   /* standby: slow yellow fade (2 s) */
+        else if (sat == 3) led_set(pl05, 0, 0);                 /* weak signal: fast red fade (0.5 s) */
+        else if (sat == 0) led_set((uint8_t)(pl1 * 180u / 255u), 0, pl1);  /* searching: purple fade (1 s) */
+        else if (tud_mounted()) led_set(0, 120, 255);           /* main (USB): solid blue */
+        else led_set(0, 255, 255);                              /* main (no USB): solid cyan */
 #else
-        led_set(!awake ? 0 : sat == 1 ? pl : lit ? 255 : 0, 0, 0);
+        led_set(!awake ? 0 : sat == 1 ? pl : sat == 0 ? pl1 : sat == 3 ? pl05 : lit ? 255 : 0, 0, 0);
 #endif
 #endif
     }

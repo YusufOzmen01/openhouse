@@ -32,6 +32,9 @@ std::string DoormanUsbLocation(const std::string& serial);
 // The NekoVR receiver hub (WCH 1A86:8091, 4 radios; 1A86:809E or Terminus 1A40:0201, 7) a USB device sits on, by its VID, PID and
 // serial: the hub port (the radio's number), 0 when it isn't behind one. hub: the hub's id, one per receiver.
 int NekoVrHubPort(uint16_t vid, uint16_t pid, const std::string& serial, std::string* hub);
+// The receiver hub is a Tundra Labs SW receiver's (Terminus FE1.1s 1A40:0101, or a Microchip USB2517 0424:2517 on
+// the bigger ones). hub: as NekoVrHubPort gives it.
+bool TundraHub(const std::string& hub);
 // The parsing behind it. parent: the parent device's id (Windows: its instance id "USB\VID_1A86&PID_8091\...",
 // Linux: "1a86:8091"). location: the device's location path ("...#USB(2)#USB(3)") or sysfs dir (".../1-2.3").
 inline int ParseNekoVrHubPort(std::string parent, const std::string& location) {
@@ -39,7 +42,8 @@ inline int ParseNekoVrHubPort(std::string parent, const std::string& location) {
   const bool hub = parent == "1A86:8091" || parent == "1A86:809E" || parent == "1A40:0201" || parent == "1A40:0101" ||
                    parent.rfind("USB\\VID_1A86&PID_8091", 0) == 0 || parent.rfind("USB\\VID_1A86&PID_809E", 0) == 0 ||
                    parent.rfind("USB\\VID_1A40&PID_0201", 0) == 0 ||
-                   parent.rfind("USB\\VID_1A40&PID_0101", 0) == 0;   // Tundra Labs SW dongles (Terminus FE1.1s)
+                   parent.rfind("USB\\VID_1A40&PID_0101", 0) == 0 ||   // Tundra Labs SW dongles (Terminus FE1.1s)
+                   parent == "0424:2517" || parent.rfind("USB\\VID_0424&PID_2517", 0) == 0;   // and their 7-port ones
   if (!hub) return 0;
   size_t at = location.rfind("USB(");   // Windows: the last USB(n)
   if (at != std::string::npos) at += 4;

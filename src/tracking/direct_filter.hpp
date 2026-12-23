@@ -145,11 +145,25 @@ class DirectFilter {
   void ComputeProcessNoise(double dt);         // 0x355990
   void Predict(double dtPos, double dtRot);    // 0x366610 (uses current Q)
   // 0x36cae0. Returns false if rejected (flags |= 0x200).
-  bool Update(const std::vector<Residual>& res, const Mat& R, const Vec& z, bool gate = false);
+  bool Update(const std::vector<Residual>& res, const Mat& R, Eigen::Ref<const Vec> z, bool gate = false);
   bool RejectCorrection(const Vec& dx);  // 0x34f570 (records lastRejectReason)
   // Runtime safety check for reusing IMU calibration after a tracking reset.
   // Does not change the verified EKF update/rejection maths.
   bool CalibrationHealthy() const;
+
+ private:
+  // IMU updates normally have seven rows. Keep their buffers sized independently
+  // of the intervening optical frames, whose row count depends on visibility.
+  struct UpdateScratch {
+    Mat H, PHt, S, Sinv, K;
+    Vec h, y;
+    Eigen::LDLT<Mat> ldlt;
+  };
+  UpdateScratch imuScratch_, opticalScratch_;
+  Mat predictedRows_;
+  Vec correction_;
+  std::vector<Jet> outputs_;
+  std::vector<int> keptRows_;
 };
 
 }  // namespace lh::direct

@@ -2458,6 +2458,7 @@ int main(void)
   key_load();
 #endif
   uint32_t t0 = now_us();
+  uint8_t said_down = 0;
   for (;;) {
 #ifdef DML_MULTI
     { static uint32_t at; const uint32_t t = now_us(); if (at && t - at > loop_max_us) loop_max_us = t - at; at = t; }
@@ -2472,6 +2473,17 @@ int main(void)
     if (!link_enabled && !safe_mode && !link_safe_request && !link_sleep && !(stg_open && !stg_air) && now_us() - t0 > 1000000) {
       radio_setup(); idle_setup(); link_enabled = 1; go_unjoined();
     }
+    /* Link down said once after boot. The main MCU only learns it isn't linked from 0x53, and went on as if linked
+       (LED green, never turning itself off) when turned on with no dongle around. It also fixes one that was linked
+       when the radio restarted alone. Said once it has set up its 'l' mode, so the reply is framed right. */
+    if (!said_down && link_enabled && !link_up) {
+#ifdef DML_IDX
+      const int ready = lead0 || now_us() - t0 > 3000000;
+#else
+      const int ready = lpc_frames > 0 || now_us() - t0 > 3000000;
+#endif
+      if (ready) { uint8_t ev[1] = { 0x53 }; said_down = reply_push(ev, 1) ? 1 : 0; }
+    } else if (link_up) said_down = 1;
     if (link_enabled && ((stg_open && !stg_air) || link_safe_request || link_sleep)) { /* updating / safe / asleep */
       radio_stop(); link_enabled = 0; joined = 0;
       if (link_up) { link_up = 0; uint8_t ev[1] = { 0x53 }; reply_push(ev, 1); }

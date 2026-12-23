@@ -38,6 +38,9 @@ constexpr uint16_t kWired2 = 0x2300, kTracker10 = 0x2022, kWand = 0x2012, kWatch
 constexpr uint16_t kWandBootloader = 0x2011;
 constexpr uint32_t kWandHwid = 0x81010500;
 constexpr const char* kWandBootloaderSerial = "(controller in bootloader)";
+// The nRF52 bootloader of the newer devices (Tracker 3.0, Index controller, Tundra...): an update that didn't finish
+// leaves them there, with their serial but no hardware id. SteamVR's updater flashes them there by serial.
+constexpr uint16_t kNrf52Bootloader = 0x2301;
 
 bool HidPresent(uint16_t vid, uint16_t pid) {
   hid_device_info* list = hid_enumerate(vid, pid);
@@ -686,6 +689,16 @@ std::vector<WiredDevice> FindWiredDevices() {
       }
       continue;
     }
+    if (d->product_id == kNrf52Bootloader) {
+      if (d->interface_number > 0) continue;
+      WiredDevice w;
+      w.serial = Narrow(d->serial_number);
+      w.pid = d->product_id;
+      w.bootloader = true;
+      w.model = RadioModel{0, "In bootloader", RadioFamily::Newer, true};
+      if (!w.serial.empty() && std::none_of(out.begin(), out.end(), [&](const WiredDevice& o) { return o.serial == w.serial; })) out.push_back(w);
+      continue;
+    }
     if (d->product_id != kWired2 && d->product_id != kTracker10 && d->product_id != kWand) continue;
     if (d->interface_number > 0) continue;  // one interface per device
     WiredDevice w;
@@ -734,7 +747,10 @@ bool FlashWired(const fs::path& steamvr, const WiredDevice& device, const fs::pa
   if (!fs::exists(tool, ec)) { *error = lh::i18n::Fmt(TR("SteamVR's firmware updater isn't there (%s)"), Utf8(tool).c_str()); return false; }
   std::vector<std::string> args{Utf8(tool)};
   if (device.model.family == RadioFamily::Newer) {
-    args.insert(args.end(), {"-s", device.serial, "--target=nrf52", Utf8(image)});
+    args.insert(args.end(), {"-s", device.serial, "--target=nrf52"});
+    // left in its bootloader: sent through it (through the missing application, it fails to start)
+    if (device.bootloader) args.push_back("--via-bootloader");
+    args.push_back(Utf8(image));
   } else if (device.model.hwid == kWandHwid) {
     // The wand: "-r" radio, "n" its NEO VRC (28de:2012; "v" is 28de:2010, not a wand). The tool
     // restarts it into its LPC bootloader (28de:2011), which relays the radio update. In one
@@ -942,6 +958,28 @@ bool RebootToBootloader(const DoormanDongleInfo& d) {
   return true;
 }
 
+DongleUsb ReadDongleUsb(const DoormanDongleInfo& d) {
+  DongleUsb u;
+  if (hid_device_info* list = hid_enumerate(kDoormanVid, kDoormanPid)) {
+    for (hid_device_info* i = list; i; i = i->next) u.interfaces += i->serial_number && Narrow(i->serial_number) == d.serial;
+    hid_free_enumeration(list);
+  }
+  DoormanDongle dev(d.path);
+  uint8_t r[62];
+  const uint8_t read = 0xFF;
+  if (!dev.Ok() || !dev.Command(0x01, nullptr, 0, r)) return u;   // (INFO first: a host the dongle counts as there)
+  u.answered = true;
+  if (dev.Command(0x4E, &read, 1, r)) { u.compat = r[1] != 0; u.mode = r[2]; }
+  return u;
+}
+
+bool SetDongleCompat(const DoormanDongleInfo& d, bool on) {
+  DoormanDongle dev(d.path);
+  const uint8_t a = on ? 1 : 0;
+  uint8_t r[62];
+  return dev.Ok() && dev.Command(0x4E, &a, 1, r);
+}
+
 void ReleaseDeviceHandles() {
   std::set<std::string> keep;
   {
@@ -961,6 +999,12 @@ namespace {
 std::string Upper(std::string s) {
   for (auto& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
   return s;
+}
+// A receiver radio's serial: "<chip>-<port>YX" (NekoVR v1, Tundra SW) or "<chip>-DYX" (NekoVR v2, Valve VR Radio).
+bool NekoSerial(const std::string& s) {
+  if (s.size() < 4 || s[s.size() - 4] != '-' || s.compare(s.size() - 2, 2, "YX") != 0) return false;
+  const char c = s[s.size() - 3];
+  return std::isdigit(static_cast<unsigned char>(c)) || c == 'D';
 }
 }  // namespace
 
@@ -997,15 +1041,16 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
   std::vector<NekoVrRadio> out;
   const auto add = [&](uint16_t vid, uint16_t pid, NekoVrRadio r) {
     r.port = lh::dfu::NekoVrHubPort(vid, pid, r.serial, &r.hub);
+    r.tundra = r.port && lh::dfu::TundraHub(r.hub);
     if (r.port) out.push_back(r);
   };
-  // NekoVR's app names itself "<chip>-<port>YX", Valve's Index app (Restore's) "<chip>-RYB". Any other 28DE:2102 (Valve's
-  // own dongles, a headset's "-LYX") isn't a NekoVR radio.
+  // NekoVR's app names itself "<chip>-<port>YX", Valve's Index app (Restore's) "<chip>-RYB". A NekoVR v2 ships Valve VR
+  // Radio, "<chip>-DYX", which a plain Valve dongle has too: that hub needs more radios to count (below). A headset's
+  // "-LYX" isn't a NekoVR radio.
   // A NekoVR radio's Valve bootloader is "<chip>-RYB" too (nekovr.md), so a 28DE:2104 needs it as well.
   // shortcut: assumes no other Valve dongle app or bootloader names itself "-RYB"; upgrade if one is seen behind a WCH hub.
   for (const auto& s : stock) {
-    const bool neko = s.size() >= 4 && s[s.size() - 4] == '-' && std::isdigit(static_cast<unsigned char>(s[s.size() - 3])) &&
-                      s.compare(s.size() - 2, 2, "YX") == 0;
+    const bool neko = NekoSerial(s);
     const bool valve = s.size() >= 4 && s.compare(s.size() - 4, 4, "-RYB") == 0;
     if (!neko && !valve) continue;
     NekoVrRadio r;
@@ -1016,8 +1061,7 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
   for (const auto& serial : bootloaders) {
     // Tundra SW radios keep their app's "<chip>-<n>YX" serial in the bootloader instead of "-RYB".
     const bool ryb = serial.size() >= 4 && serial.compare(serial.size() - 4, 4, "-RYB") == 0;
-    const bool nyx = serial.size() >= 4 && serial[serial.size() - 4] == '-' &&
-                     std::isdigit(static_cast<unsigned char>(serial[serial.size() - 3])) && serial.compare(serial.size() - 2, 2, "YX") == 0;
+    const bool nyx = NekoSerial(serial);
     if (!ryb && !nyx) continue;
     NekoVrRadio r;
     r.serial = serial;
@@ -1028,7 +1072,7 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
     // The receiver hubs are generic (WCH CH334 1A86:8091, ...): another board's dongle isn't a radio. One that didn't answer (no
     // firmware read) is an Index or NekoVR build by its product string. (Board 0 can't say it: that's also the UF2 board's id.)
     const bool busy = d.firmware == 0 && (d.product == "Doorman Valve Index Radio" || d.product == "Doorman NekoVR Radio" ||
-                                          d.product == "Doorman NekoVR Sync Radio");
+                                          d.product == "Doorman NekoVR Sync Radio" || d.product == "Doorman Tundra Radio");
     if (!d.IndexRadio() && !d.NekoRadio() && !busy) continue;
     NekoVrRadio r;
     r.serial = d.serial;
@@ -1050,7 +1094,12 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
   static std::mutex lock;
   static std::map<std::string, std::set<std::string>> receivers;   // hub instance id -> serials seen behind it
   std::map<std::string, std::set<std::string>> perHub;
-  for (const auto& r : out) perHub[r.hub].insert(r.serial);
+  std::map<std::string, bool> onlyDyx;   // every radio says "-DYX": a few Valve dongles on a hub look the same
+  for (const auto& r : out) {
+    perHub[r.hub].insert(r.serial);
+    const bool dyx = r.serial.size() >= 4 && r.serial.compare(r.serial.size() - 4, 4, "-DYX") == 0;
+    onlyDyx.try_emplace(r.hub, true).first->second &= dyx;
+  }
   {
     std::lock_guard<std::mutex> guard(lock);
     std::erase_if(receivers, [&](const auto& known) {
@@ -1059,7 +1108,7 @@ std::vector<NekoVrRadio> FindNekoVrRadios(const std::vector<std::string>& stock,
              std::none_of(it->second.begin(), it->second.end(), [&](const std::string& s) { return known.second.count(s) > 0; });
     });
     for (const auto& [hub, serials] : perHub)
-      if (receivers.count(hub) || serials.size() >= 3) receivers[hub].insert(serials.begin(), serials.end());
+      if (receivers.count(hub) || serials.size() >= (onlyDyx[hub] ? 4u : 3u)) receivers[hub].insert(serials.begin(), serials.end());
     std::erase_if(out, [&](const NekoVrRadio& r) { return !receivers.count(r.hub); });
   }
   std::sort(out.begin(), out.end(), [](const NekoVrRadio& a, const NekoVrRadio& b) { return std::tie(a.hub, a.port) < std::tie(b.hub, b.port); });

@@ -51,7 +51,6 @@ extern char** environ;
 #include <windows.h>
 #endif
 
-#include "common/finger_calibration.hpp"
 #include "device_abi.hpp"
 #include "pairing_mailbox.hpp"
 #include "stock_hmd.hpp"
@@ -80,9 +79,10 @@ void DesktopNotify(const std::string& text) {
 #endif
 }
 
-bool StartUpdaterApp(const std::vector<std::string>& args) {
+// One of the apps installed with the overlay (name without .exe), started detached.
+bool StartApp(const std::string& name, const std::vector<std::string>& args) {
 #ifdef _WIN32
-  const std::filesystem::path exe = lh::platform::FsPath(lh::platform::DataDirectory()) / "openhouse-updater.exe";
+  const std::filesystem::path exe = lh::platform::FsPath(lh::platform::DataDirectory()) / (name + ".exe");
   std::error_code ec;
   if (!std::filesystem::exists(exe, ec)) return false;
   std::wstring cmd = L"\"" + exe.wstring() + L"\"";
@@ -98,7 +98,7 @@ bool StartUpdaterApp(const std::vector<std::string>& args) {
     }
   return false;
 #else
-  const std::string exe = lh::platform::DataDirectory() + "/openhouse-updater";
+  const std::string exe = lh::platform::DataDirectory() + "/" + name;
   if (access(exe.c_str(), X_OK) != 0) return false;
   std::vector<std::string> argv{exe};
   argv.insert(argv.end(), args.begin(), args.end());
@@ -119,11 +119,15 @@ bool StartUpdaterApp(const std::vector<std::string>& args) {
   return ok;
 #endif
 }
+bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("openhouse-updater", args); }
 }  // namespace
 #include "common/doorman_channel_settings.hpp"
 #include "lh/session.hpp"
+#include "common/index_workarounds.hpp"
 #include "hand_skeleton.hpp"
 #include "runtime/mapped_input.hpp"
+#include "runtime/covered_legs.hpp"
+#include "runtime/model_scale.hpp"
 #include <nlohmann/json.hpp>
 #include "raw_alignment.hpp"
 #include "steam_rooms.hpp"
@@ -140,6 +144,7 @@ bool StartUpdaterApp(const std::vector<std::string>& args) {
 #include "host_frame.hpp"
 #include "haptic_routing.hpp"
 #include "lost_hold.hpp"
+#include "vrchat_calibration.hpp"
 #include "repeater_icons.hpp"   // generated (cmake/embed_files.cmake)
 #include "../../doorman/common/doorman_versions.h"
 #include <set>
@@ -269,6 +274,7 @@ Recorder g_recorder;
 lh::openvr::TelemetryServer g_telemetry;
 std::atomic<double> g_lostGrace{0};  // s, settings.json "lostGraceMs" (lost_hold.hpp)
 std::atomic<bool> g_hideLost{true};  // settings.json "hideLostDevices" (lost_hold.hpp)
+std::atomic<bool> g_experimentalFingers{false};  // settings.json "experimentalIndexFingers" (HandSkeleton)
 const lh::LogLevel g_logLevel = lh::MinimumLogLevelFromEnvironment();
 
 // Always on, as SteamVR's vrserver.txt: <data dir>/logs/openhouse.txt, the run before as
@@ -531,6 +537,7 @@ class Device : public ITrackedDeviceServerDriver {
   }
 
   bool Active() const { return active_ && (!externalAlive_ || *externalAlive_); }
+  uint32_t Id() const { return id_; }
   bool IsHmd() const { return info_.role == lh::DeviceRole::Hmd; }
   bool CanPowerOff() const {
     return !info_.repeater && (info_.role == lh::DeviceRole::Controller || info_.role == lh::DeviceRole::Tracker);
@@ -560,33 +567,20 @@ class Device : public ITrackedDeviceServerDriver {
     return error == TrackedProp_Success ? std::string(value) : std::string();
   }
   const DeviceStatic& Info() const { return info_; }
+  // A tracker's path in SteamVR ("/devices/<this>"), which saved tracker roles and TrackingOverrides go
+  // by: as the stock driver names it, HTC's "htc/vive_tracker<serial>", any other maker's its config's
+  // type or else "lighthouse/<serial>".
+  std::string RegisteredType() const {
+    return HtcTracker() ? "htc/vive_tracker" + info_.serial
+                        : !info_.registeredType.empty() ? info_.registeredType : "lighthouse/" + info_.serial;
+  }
   // The thumbstick deadzone the hand skeleton's thumb honours (SteamVR's, ApplyThumbDeadzone):
   // set by the provider, read wherever the skeleton is updated.
+  lh::IndexWorkarounds indexRepairs;
+  bool IsIndexController() const {
+    return info_.role == lh::DeviceRole::Controller && info_.controllerType == lh::ControllerType::Index;
+  }
   void SetStickDeadzone(float radius) { stickDeadzone_.store(radius); }
-  void SetFingerCalibration(const lh::ControllerFingerCalibration& cal) {
-    std::lock_guard lock(fingerCalMutex_);
-    if (fingerBase_ == cal) return;
-    const bool retain = cal.adaptive && !cal.locked && fingerBase_.adaptive &&
-        cal.resting == fingerBase_.resting && cal.spill == fingerBase_.spill &&
-        cal.fingers == fingerBase_.fingers;
-    auto next = cal;
-    fingerLearning_ = {};
-    if (retain) {
-      next.floorShift = fingerCal_.floorShift;
-      next.spillShift = fingerCal_.spillShift;
-    }
-    fingerBase_ = cal;
-    fingerCal_ = next;
-  }
-  lh::ControllerFingerCalibration ObserveFingers(const lh::ControllerInput& input) {
-    std::lock_guard lock(fingerCalMutex_);
-    fingerLearning_.Observe(fingerCal_, input);
-    return fingerCal_;
-  }
-  lh::ControllerFingerCalibration FingerCalibration() const {
-    std::lock_guard lock(fingerCalMutex_);
-    return fingerCal_;
-  }
   bool MatchesHaptic(const VREvent_t& event) const {
     return active_ && lh::openvr::MatchesHaptic(event, id_, container_, haptic_);
   }
@@ -1020,12 +1014,7 @@ class Device : public ITrackedDeviceServerDriver {
         if (htc && EqualsNoCase(renderModel, "{htc}vr_tracker_vive_1_0") && info_.model.rfind("VIVE Tracker 3.0", 0) == 0)
           renderModel = "{htc}vr_tracker_vive_3_0";
         const std::string profile = htc || info_.inputProfile.empty() ? "{htc}/input/vive_tracker_profile.json" : info_.inputProfile;
-        // The device's path in SteamVR ("/devices/<this>"), which saved tracker roles and
-        // TrackingOverrides go by: as the stock driver names it, HTC's "htc/vive_tracker<serial>",
-        // any other maker's its config's type or else "lighthouse/<serial>".
-        const std::string registered = htc ? "htc/vive_tracker" + info_.serial
-                                           : !info_.registeredType.empty() ? info_.registeredType
-                                                                           : "lighthouse/" + info_.serial;
+        const std::string registered = RegisteredType();
         props->SetStringProperty(c, Prop_ManufacturerName_String, info_.manufacturer.empty() ? "HTC" : info_.manufacturer.c_str());
         props->SetStringProperty(c, Prop_ModelNumber_String, info_.model.empty() ? "VIVE Tracker" : info_.model.c_str());
         props->SetStringProperty(c, Prop_ResourceRoot_String, root.c_str());
@@ -1273,19 +1262,15 @@ class Device : public ITrackedDeviceServerDriver {
       in.fingerMiddle = in.fingerRing = in.fingerPinky = in.gripClick ? 1.f : 0.f;
       in.gripForce = in.gripClick ? 0.3f : 0.f;
     }
-    const lh::ControllerFingerCalibration cal = FingerCalibration();
-    const bool isIndex = info_.role == lh::DeviceRole::Controller && info_.controllerType == lh::ControllerType::Index;
-    const float deadzone = (isIndex && cal.enabled && cal.stickDeadzone >= 0.0f) ? cal.stickDeadzone : stickDeadzone_.load();
-    const std::array<float, 4> fistBias =
-        (isIndex && cal.enabled)
-            ? std::array<float, 4>{cal.fingers[0].fistBias, cal.fingers[1].fistBias, cal.fingers[2].fistBias, cal.fingers[3].fistBias}
-            : lh::kDefaultFistBias;
-    const float smoothing = (isIndex && cal.enabled) ? cal.smoothing : 250.0f;
+    // The experimental tracking path can refresh input between controller reports.
+    if (IsIndexController()) indexRepairs.RepairTouches(in);
     for (auto [skeleton, handle] : {std::pair{&skeleton_, skeletonHandle_}, std::pair{&skeletonOther_, skeletonOtherHandle_}}) {
       if (!handle) continue;
       if (const auto q = HeadOrientation()) skeleton->SetOrientation(*q);
-      skeleton->SetStickDeadzone(deadzone);
-      skeleton->SetFingerTuning(fistBias, smoothing);
+      skeleton->SetStickDeadzone(IsIndexController() && indexRepairs.stickDeadzone >= 0
+                                     ? indexRepairs.stickDeadzone : stickDeadzone_.load());
+      // A wand has no finger sensors: always the stock hand.
+      skeleton->SetExperimental(g_experimentalFingers && info_.controllerType == lh::ControllerType::Index);
       skeleton->Update(in, dt);
       for (bool withController : {true, false}) {
         const auto bones = skeleton->Current(withController);
@@ -1303,10 +1288,8 @@ class Device : public ITrackedDeviceServerDriver {
     lh::ControllerInput named = raw;
     if (info_.controllerType == lh::ControllerType::Mapped)
       lh::runtime::MappedToControllerInput(mapped_, raw.mapped, &named);
-    const bool useCal = info_.role == lh::DeviceRole::Controller && info_.controllerType == lh::ControllerType::Index;
-    const auto cal = useCal ? ObserveFingers(named) : FingerCalibration();
-    const lh::ControllerInput calibrated = useCal ? cal.Apply(named) : named;
-    const lh::ControllerInput& s = calibrated;
+    if (IsIndexController()) indexRepairs.Apply(named);
+    const lh::ControllerInput& s = named;
     if (active_ && info_.role == lh::DeviceRole::Controller &&
         (s.systemClick || s.aClick || s.bClick || s.triggerClick || s.thumbstickClick || s.trackpadClick ||
          s.gripClick || s.menuClick || s.trigger > 0.5)) {
@@ -1321,11 +1304,10 @@ class Device : public ITrackedDeviceServerDriver {
     const double offset = std::clamp(s.hostTime - now, -0.1, 0.0);
     // Squeeze: the Index reports finger proximity (middle/ring/pinky) and grip force.
     const double curl = (s.fingerMiddle + s.fingerRing + s.fingerPinky) / 3.0;
-    const double gripThreshold = (useCal && cal.enabled) ? double(cal.gripTouchThreshold) : 0.7;
     const double grip = std::max(curl, s.gripForce);
     const double values[InputCount] = {
         double(s.systemClick), double(s.systemTouch), double(s.aClick), double(s.aTouch), double(s.bClick),
-        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > gripThreshold),
+        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > 0.7),
         grip, s.gripForce, double(s.thumbstickClick), double(s.thumbstickTouch), s.thumbstickX, s.thumbstickY,
         double(s.trackpadTouch), s.trackpadX, s.trackpadY, s.trackpadForce, s.fingerIndex, s.fingerMiddle,
         s.fingerRing, s.fingerPinky, double(s.trackpadClick), double(s.gripClick), double(s.menuClick)};
@@ -1427,9 +1409,6 @@ class Device : public ITrackedDeviceServerDriver {
   lh::openvr::HandSkeleton skeletonOther_;
   VRInputComponentHandle_t skeletonOtherHandle_ = 0;
   std::atomic<float> stickDeadzone_{0};
-  mutable std::mutex fingerCalMutex_;
-  lh::ControllerFingerCalibration fingerCal_, fingerBase_;
-  lh::FingerLearning fingerLearning_;
 };
 
 class Provider : public IServerTrackedDeviceProvider {
@@ -1521,6 +1500,7 @@ class Provider : public IServerTrackedDeviceProvider {
     if (options.replayPath.empty()) {
       options.radioImageDir = lh::platform::DataDirectory() + "/package/firmwares/radio";
       options.autoRadioUpdate = !std::getenv("LH_NO_AUTO_RADIO_UPDATE");
+      options.saveSteamConfig = true;   // SteamVR's device config cache, as the stock driver keeps it
     }
     // Keep the host's chaperone frame separate from our optimizable room frame.
     std::string reference;
@@ -1658,6 +1638,7 @@ class Provider : public IServerTrackedDeviceProvider {
     };
     PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
     step("power-off");
+    StopHeadpose();
     stop_ = true;
     if (thread_.joinable()) thread_.join();
     step("main thread");
@@ -1930,6 +1911,7 @@ class Provider : public IServerTrackedDeviceProvider {
         rawFromWorld = BlendFrame(rawFromWorld, universe, now);
         roomPublisher_.Publish(snapshot_, rawFromWorld, now, session_->RoomResets());
         if (const std::string line = roomPublisher_.TakeLog(); !line.empty()) Log(line);
+        rawFromWorld_ = rawFromWorld;
         for (auto& [serial, d] : devices_) {
           d->SetRawTransform(rawFromWorld);
           d->SetUniverse(universe);
@@ -1944,6 +1926,7 @@ class Provider : public IServerTrackedDeviceProvider {
           if (found != devices_.end()) found->second->UpdateBase(b);
         }
         SyncRepeaters();
+        WarnUsbFailsafe();
         std::map<std::string, std::string> dongles;  // device -> its receiver
         std::set<std::string> old;                   // devices whose radio or Doorman Dongle has an update
         std::string autoUpdating;   // a radio too old to track with, being updated on its own: its receiver
@@ -2002,26 +1985,28 @@ class Provider : public IServerTrackedDeviceProvider {
           if (!d->IsRepeater()) d->SetUpdateWarning(old.count(serial) > 0);   // (a repeater sets its own)
         }
       }
+      if (now - lastIndexRead_ >= .05) {
+        lastIndexRead_ = now;
+        g_telemetry.indexDiagnostics = session_->FingerDiagnostics();
+      }
       if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
         lastTuning_ = now;
         ApplyTuning(false);
       }
+      FollowBodySetup(now);
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
         lastTelemetry_ = now;
-        auto liveCal = fingerCalibrations_;
-        for (auto& [serial, cal] : liveCal)
-          if (auto it = devices_.find(serial); cal.adaptive && it != devices_.end())
-            cal = it->second->FingerCalibration();
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
                                  {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
                                   session_->RoomResets()},
-                                 session_->DoormanDongles(), liveCal, FingerDiags());
+                                 session_->DoormanDongles());
       }
       for (const auto& u : updates) {
         auto found = devices_.find(u.serial);
         if (found != devices_.end()) found->second->Update(u, SteadyNowFor(now));
       }
       AssignWandHands(updates);
+      UpdateHostHead(updates, now);
       HandleCommands();
       if (now - lastSettings_ >= 0.25) {
         lastSettings_ = now;
@@ -2105,9 +2090,8 @@ class Provider : public IServerTrackedDeviceProvider {
   void Add(DeviceStatic info, ETrackedDeviceClass cls) {
     if (info.hostSerial.empty()) info.hostSerial = info.serial;
     auto device = std::make_unique<Device>(info);
+    if (auto it = indexProfiles_.find(info.serial); it != indexProfiles_.end()) device->indexRepairs = it->second;
     device->SetStickDeadzone(thumbDeadzone_);
-    if (const auto calIt = fingerCalibrations_.find(info.serial); calIt != fingerCalibrations_.end())
-      device->SetFingerCalibration(calIt->second);
     Device* raw = device.get();
     devices_[info.serial] = std::move(device);
     const std::string shown = info.hostSerial == info.serial ? info.serial : info.serial + " as " + info.hostSerial;
@@ -2334,12 +2318,16 @@ class Provider : public IServerTrackedDeviceProvider {
   static std::optional<SettingType> OverlaySetting(const std::string& key) {
     static const std::map<std::string, SettingType> keys = {
         {"positionSmoothingMs", SettingType::Number}, {"rotationSmoothingMs", SettingType::Number},
-        {"predictWithAcceleration", SettingType::Bool},
+        {"predictWithAcceleration", SettingType::Bool}, {"holdCoveredTrackers", SettingType::Bool},
+        {"holdCoveredControllers", SettingType::Bool}, {"holdCoveredSeconds", SettingType::Number},
+        {"moveCoveredBody", SettingType::Bool}, {"moveCoveredArms", SettingType::Bool},
+        {"bodyHeightCm", SettingType::Number}, {"bodyHeightMeasuredCm", SettingType::Number},
         {"hideLostDevices", SettingType::Bool}, {"lostGraceMs", SettingType::Number},
         {"mixedLight", SettingType::Bool}, {"mixedLightControllers", SettingType::Bool},
         {"mixedLightTrackers", SettingType::Bool}, {"mixedLightScout", SettingType::Bool},
         {"mixedLightPreferLh2", SettingType::Bool}, {"mixedLightRotorReference", SettingType::Bool},
-        {"ignoreUpdates", SettingType::Bool},
+        {"ignoreUpdates", SettingType::Bool}, {"experimentalIndexFingers", SettingType::Bool},
+        {"vrchatCalibration", SettingType::Bool},
         // These take effect when the runtime restarts.
         {"useSteamVRRooms", SettingType::Bool}, {"showRepeatersInSteamVR", SettingType::Bool}};
     const auto it = keys.find(key);
@@ -2598,6 +2586,11 @@ class Provider : public IServerTrackedDeviceProvider {
     for (const auto& c : g_telemetry.TakeCommands()) {
       const nlohmann::json j = nlohmann::json::parse(c.json, nullptr, false);
       if (!j.is_object() || j.value("type", "") != "command") continue;
+      // openhouse-headpose's stream: no reply, no log line
+      if (j.value("cmd", "") == "hostPose") {
+        TakeHostPoses(j, hostClock_);
+        continue;
+      }
       nlohmann::json reply = {{"type", "reply"}, {"ok", false}};
       if (j.contains("id")) reply["id"] = j.at("id");
       try {
@@ -2626,6 +2619,11 @@ class Provider : public IServerTrackedDeviceProvider {
       if (!type || value == j.end()) { *error = "unknown setting " + key; return false; }
       if (*type == SettingType::Bool && !value->is_boolean()) { *error = key + " takes true or false"; return false; }
       if (*type == SettingType::Number && !value->is_number()) { *error = key + " takes a number"; return false; }
+      if (key == "bodyHeightMeasuredCm") {
+        measuredHeightCm_ = value->get<double>();
+        ApplyTuning(false);
+        return true;
+      }
       if (!UpdateSettings([&](nlohmann::json& s) { SetSetting(s, key, *value); return true; })) {
         *error = "couldn't save " + SettingsPath();
         return false;
@@ -2658,6 +2656,28 @@ class Provider : public IServerTrackedDeviceProvider {
       return true;
     }
     if (cmd == "calibrate") return Calibrate(j, error);
+    if (cmd == "detectRoles") {
+      const auto guessed = session_->GuessBodyRoles();
+      if (guessed.empty()) { *error = "stand up straight with your headset on, then try again"; return false; }
+      UpdateSettings(TrackerRolesPath(), [&](nlohmann::json& file) {
+        // the guess replaces the roles of every tracker it placed, and those roles leave other trackers
+        for (const auto& [serial, role] : guessed)
+          for (auto it = file.begin(); it != file.end();)
+            if (it.key() != serial && it->is_string() && *it == lh::runtime::BodyRoleName(role)) it = file.erase(it);
+            else ++it;
+        for (const auto& [serial, role] : guessed) file[serial] = lh::runtime::BodyRoleName(role);
+        return true;
+      });
+      std::string text = "roles detected:";
+      for (const auto& [serial, role] : guessed) text += " " + serial + "=" + lh::runtime::BodyRoleName(role);
+      Log(text);
+      ApplyTuning(false);
+      return true;
+    }
+    if (cmd == "calibrateBody") {
+      session_->CalibrateBody("button");
+      return true;
+    }
     if (cmd == "level") {
       // SteamVR's frame turned to our room's level now (openhouse-level): our own frame always is.
       if (!InSteamFrame()) { *error = "the view is in openhouse's own frame, which is always level"; return false; }
@@ -2703,6 +2723,28 @@ class Provider : public IServerTrackedDeviceProvider {
     }
     if (cmd == "imu") {
       session_->SetDeviceImuDisabled(serial, !j.value("enabled", true));
+      return true;
+    }
+    if (cmd == "holdCovered") {
+      session_->SetDeviceHoldCovered(serial, j.value("enabled", true));
+      return true;
+    }
+    if (cmd == "setBodyRole") {
+      const std::string role = text("role");
+      if (!std::any_of(snapshot_.devices.begin(), snapshot_.devices.end(), [&](const lh::DeviceState& d) {
+            return d.info.serial == serial && d.info.role == lh::DeviceRole::Tracker;
+          })) { *error = "unknown tracker " + serial; return false; }
+      if (!role.empty() && lh::runtime::BodyRoleFromName(role) == lh::BodyRole::None) { *error = "unknown body role " + role; return false; }
+      if (!UpdateSettings(TrackerRolesPath(), [&](nlohmann::json& roles) {
+            if (role.empty()) return roles.erase(serial) > 0;
+            if (const auto it = roles.find(serial); it != roles.end() && *it == role) return false;
+            roles[serial] = role;
+            return true;
+          })) {
+        *error = "couldn't save " + TrackerRolesPath();
+        return false;
+      }
+      ApplyTuning(false);
       return true;
     }
     if (cmd == "pair") {
@@ -2756,45 +2798,32 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "updateRadio") {
       return session_->StartRadioUpdate(text("receiver")) || (*error = "no receiver " + text("receiver"), false);
     }
-    if (cmd == "setFingerCalibration") {
-      if (serial.rfind("LHR-", 0) != 0) { *error = "invalid controller serial"; return false; }
-      const bool reset = j.value("reset", false);
-      lh::ControllerFingerCalibration cal = lh::ControllerFingerCalibration::Default();
-      if (!reset) {
-        const auto c = j.find("calibration");
-        if (c == j.end() || !c->is_object()) { *error = "missing calibration object"; return false; }
-        cal = lh::ControllerFingerCalibration::FromJson(*c);
-        if (cal.adaptive && cal.locked) {
-          if (auto it = devices_.find(serial); it != devices_.end()) {
-            const auto live = it->second->FingerCalibration();
-            if (live.adaptive && !live.locked) {
-              cal.floorShift = live.floorShift;
-              cal.spillShift = live.spillShift;
-            }
-          }
-        }
+    if (cmd == "fingerDiag" || cmd == "setIndexWorkarounds") {
+      const auto it = devices_.find(serial);
+      if (serial.empty() || it == devices_.end() || !it->second->IsIndexController() || replay_) {
+        *error = "select a live Index controller";
+        return false;
       }
-      const bool ok = UpdateSettings([&](nlohmann::json& settings) {
-        if (reset || cal.IsDefault()) {
-          if (settings.contains("fingerCalibration") && settings["fingerCalibration"].is_object()) {
-            settings["fingerCalibration"].erase(serial);
-            if (settings["fingerCalibration"].empty()) settings.erase("fingerCalibration");
-          }
-          return true;
-        }
-        if (!settings.contains("fingerCalibration") || !settings["fingerCalibration"].is_object())
-          settings["fingerCalibration"] = nlohmann::json::object();
-        settings["fingerCalibration"][serial] = cal.ToJson();
+      if (cmd == "fingerDiag") return session_->SetFingerDiagnosticMode(serial, text("mode"), error);
+      if (!j.contains("profile") || !j["profile"].is_object()) {
+        *error = "missing Index workarounds";
+        return false;
+      }
+      const auto profile = lh::IndexWorkarounds::FromJson(j["profile"]);
+      if (!UpdateSettings([&](nlohmann::json& settings) {
+        auto& all = settings["indexWorkarounds"];
+        if (!all.is_object()) all = nlohmann::json::object();
+        if (profile == lh::IndexWorkarounds{}) {
+          all.erase(serial);
+          if (settings.contains("fingerCalibration") && settings["fingerCalibration"].contains(serial))
+            all[serial] = nlohmann::json::object();
+          if (all.empty()) settings.erase("indexWorkarounds");
+        } else all[serial] = profile.ToJson();
         return true;
-      });
-      if (!ok) { *error = "couldn't save " + SettingsPath(); return false; }
+      })) { *error = "couldn't save " + SettingsPath(); return false; }
       ApplyTuning(false);
       PublishSettings();
       return true;
-    }
-    if (cmd == "fingerDiag") {
-      if (serial.rfind("LHR-", 0) != 0) { *error = "invalid controller serial"; return false; }
-      return RunFingerDiagCommand(serial, j, error);
     }
     *error = "unknown command " + cmd;
     return false;
@@ -2871,6 +2900,78 @@ class Provider : public IServerTrackedDeviceProvider {
     return out;
   }
   double lastTuning_ = -1e300;
+  // settings.json "vrchatCalibration": roles and the body calibration from VRChat's own calibration, read from its log
+  // (manual roles otherwise); unset, on when VRChat's logs are there.
+  std::optional<bool> vrchatCalibration_;
+  double vrchatHeight_ = 0;  // m, from VRChat's real height setting
+  // for the overlay: VRChat's last calibration (unix time, roles it gave) and the body calibration in force
+  double vrchatCalibratedAt_ = 0;
+  double measuredHeightCm_ = 0;  // the overlay's measured height: this session only
+  // roles from VRChat: this session's calibration only, never saved (they change from session to session); manual
+  // roles are the saved ones
+  bool FromVrchat() const { return vrchatCalibration_.value_or(vrchatLog_.Found()); }
+  bool hostHeadset_ = false;
+  nlohmann::json vrchatRoles_ = nlohmann::json::object();
+  nlohmann::json bodyCalibration_;
+  double bodyCalibratedAt_ = 0;
+  static double UnixNow() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+  lh::openvr::VrchatLogWatcher vrchatLog_;
+  double lastVrchatLog_ = -1e300;
+  int bodyCalibrationSaved_ = 0;
+  // body calibration: this session only
+  void FollowBodySetup(double now) {
+    // a new calibration: kept for this session only (the body and how the trackers sit change between sessions)
+    if (const int v = session_->BodyCalibrationVersion(); v != bodyCalibrationSaved_) {
+      bodyCalibrationSaved_ = v;
+      bodyCalibratedAt_ = UnixNow();
+      bodyCalibration_ = nullptr;
+    }
+    if (bodyCalibration_.is_null()) {
+      bodyCalibration_ = nlohmann::json::object();
+      const auto j = nlohmann::json::parse(session_->BodyCalibration(), nullptr, false);
+      if (j.is_object() && j.contains("legs")) {
+        bodyCalibration_["reason"] = j.value("reason", std::string());
+        bodyCalibration_["at"] = bodyCalibratedAt_;
+        for (const auto& [serial, l] : j["legs"].items())
+          bodyCalibration_["legs"][serial] = l.value("thigh", 0.0) + l.value("shin", 0.0);
+      }
+      ApplyTuning(false);
+    }
+    // the runtime's own headset (a streamed one) counts as found while its poses come in
+    if (const bool host = now - appPosesAt_ < 2 || now - lastHostHead_ < 2; host != hostHeadset_) {
+      hostHeadset_ = host;
+      ApplyTuning(false);
+    }
+    if (now - lastVrchatLog_ < 0.5) return;
+    lastVrchatLog_ = now;
+    // unset: looked for until found (Poll finds the logs)
+    if (!FromVrchat()) return;
+    const auto event = vrchatLog_.Poll(now);
+    // its real height setting: eye height over 0.936 (eyes sit about 6% under the top of the head)
+    if (event.eyeHeight > 0 && std::abs(event.eyeHeight / 0.936 - vrchatHeight_) > 0.005) {
+      vrchatHeight_ = event.eyeHeight / 0.936;
+      ApplyTuning(false);
+    }
+    if (event.calibrating) Log("VRChat calibration: started, waiting for the pose");
+    if (event.confirmed) {
+      Log("VRChat calibration: confirmed, measuring the body");
+      session_->CalibrateBody("VRChat");
+    }
+    if (event.slots.empty()) return;
+    std::map<std::string, lh::BodyRole> roles;
+    for (const auto& [serial, slot] : event.slots) {
+      if (const auto role = lh::openvr::VrchatSlotRole(slot)) roles[serial] = *role;
+      else Log("VRChat calibration: " + serial + " on slot " + std::to_string(slot) + ", not known yet: its role stays as set");
+    }
+    if (roles.empty()) return;
+    std::string text = "VRChat calibration: roles";
+    vrchatCalibratedAt_ = UnixNow();
+    vrchatRoles_ = nlohmann::json::object();
+    for (const auto& [serial, role] : roles) vrchatRoles_[serial] = lh::runtime::BodyRoleName(role);
+    for (const auto& [serial, role] : roles) text += std::string(" ") + serial + "=" + lh::runtime::BodyRoleName(role);
+    Log(text);
+    ApplyTuning(false);
+  }
   bool updaterStarted_ = false;
   std::unique_ptr<lh::openvr::BaseStationService> baseStations_;
   BaseSettings baseSettings_;
@@ -2884,6 +2985,7 @@ class Provider : public IServerTrackedDeviceProvider {
   bool wakingShown_ = false;   // links saved to the room map this session   // openhouse-updater started for an automatic radio update
   std::set<std::string> updaterFor_;   // the receivers it was started for (once each)
   bool steamvrHost_ = false;
+  std::set<std::string> failsafeWarned_;   // dongles in the USB fail-safe already warned about (WarnUsbFailsafe)
   bool repeaterIcons_ = false;    // the repeaters' icons are next to SteamVR's: repeaters are listed
 
   // The repeaters' status icons, written next to the stock lighthouse ones (SteamVR finds an icon only
@@ -2922,6 +3024,22 @@ class Provider : public IServerTrackedDeviceProvider {
   // One device per repeater seen (its short serial: "OHDG-1A2B3C4D"), in SteamVR's device list for its state only.
   // Only repeaters connected to a main. Working: relaying answers for its main; standby: connected with nothing to relay;
   // update: older firmware than this driver's; off: no longer heard (devices aren't removed, only off).
+  // A dongle in its USB fail-safe (the USB controller or hub it's on couldn't keep it): once per time it goes in,
+  // the dongle manager opens with its warning (move it, or turn on compatibility mode), and the overlay shows one in
+  // VR from the telemetry.
+  void WarnUsbFailsafe() {
+    std::set<std::string> now, compat;
+    for (const auto& d : session_->DoormanDongles())
+      if (d.usbMode == 2) { now.insert(d.serial); if (d.compat) compat.insert(d.serial); }
+    for (const auto& serial : now) {
+      if (failsafeWarned_.count(serial)) continue;
+      Log(lh::LogLevel::Warn, serial + ": USB fail-safe, the dongle manager shows how to fix it");
+      if (!StartApp("doorman-dongle-manager", {"--failsafe", serial}))
+        DesktopNotify(compat.count(serial) ? serial + " lost its USB connection. Move it to another USB port."
+                                           : serial + " lost its USB connection. Move it to another USB port, or turn on Compatibility Mode in Doorman Dongle Manager.");
+    }
+    failsafeWarned_ = std::move(now);
+  }
   void SyncRepeaters() {
     if (!steamvrHost_ || !repeaterIcons_) return;
     bool gradient = snapshot_.bases.empty();
@@ -2971,16 +3089,18 @@ class Provider : public IServerTrackedDeviceProvider {
   // reads (mixedLight, hideLostDevices, disabledDevices...). openhouse-overlay changes them
   // with "set"; a hand edit is picked up within a second (ApplyTuning runs every second).
   static std::string SettingsPath() { return lh::platform::ConfigDirectory() + "/settings.json"; }
-  static nlohmann::json ReadSettings() {
-    std::ifstream in(lh::platform::FsPath(SettingsPath()));
+  // Body roles set in the overlay, {"LHR-…": "left foot"}: by serial, so a role goes with its tracker.
+  static std::string TrackerRolesPath() { return lh::platform::ConfigDirectory() + "/tracker_roles.json"; }
+  static nlohmann::json ReadSettings(const std::string& file = SettingsPath()) {
+    std::ifstream in(lh::platform::FsPath(file));
     if (!in) return nlohmann::json::object();
     nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
     return j.is_object() ? j : nlohmann::json::object();
   }
   // Preserve unrelated settings and skip the write if the callback reports no change.
-  bool UpdateSettings(const std::function<bool(nlohmann::json&)>& change) {
+  bool UpdateSettings(const std::function<bool(nlohmann::json&)>& change) { return UpdateSettings(SettingsPath(), change); }
+  bool UpdateSettings(const std::string& settingsPath, const std::function<bool(nlohmann::json&)>& change) {
     try {
-      const std::string settingsPath = SettingsPath();
       const auto path = lh::platform::FsPath(settingsPath);
       nlohmann::json j = nlohmann::json::object();
       {
@@ -3090,13 +3210,46 @@ class Provider : public IServerTrackedDeviceProvider {
     const double rotation = std::clamp(number("rotationSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
     const bool acceleration = flag(f, "predictWithAcceleration", true);
     session_->SetOutputTuning(position, rotation, acceleration);
+    const bool holdCovered = flag(f, "holdCoveredTrackers", false), holdControllers = flag(f, "holdCoveredControllers", false);
+    // held for as long as they're connected: a covered tracker moves with the body, so there's no time it goes wrong
+    const double holdSeconds = 1e9;
+    const bool moveBody = flag(f, "moveCoveredBody", flag(f, "moveCoveredLegs", false)), moveArms = flag(f, "moveCoveredArms", false);
+    session_->SetHoldCovered(holdCovered, holdControllers, holdSeconds, moveBody, moveArms);
+    moveCovered_ = moveBody || moveArms;
     g_lostGrace = std::clamp(number("lostGraceMs", 0), 0.0, 500.0) / 1000.0;
     g_hideLost = flag(f, "hideLostDevices", true);
+    g_experimentalFingers = flag(f, "experimentalIndexFingers", false);
+    vrchatCalibration_ = f.contains("vrchatCalibration") && f["vrchatCalibration"].is_boolean()
+                             ? std::optional<bool>(f["vrchatCalibration"].get<bool>()) : std::nullopt;
     applied_ = {{"positionSmoothingMs", position * 1000}, {"rotationSmoothingMs", rotation * 1000},
-                {"predictWithAcceleration", acceleration}, {"hideLostDevices", g_hideLost.load()},
+                {"predictWithAcceleration", acceleration}, {"holdCoveredTrackers", holdCovered},
+                {"holdCoveredControllers", holdControllers}, {"holdCoveredSeconds", holdSeconds},
+                {"moveCoveredBody", moveBody}, {"moveCoveredArms", moveArms}, {"hideLostDevices", g_hideLost.load()},
                 {"lostGraceMs", g_lostGrace * 1000}, {"useSteamVRRooms", flag(f, "useSteamVRRooms", true)},
                 {"showRepeatersInSteamVR", flag(f, "showRepeatersInSteamVR", true)},
-                {"ignoreUpdates", flag(f, "ignoreUpdates", false)}};
+                {"ignoreUpdates", flag(f, "ignoreUpdates", false)},
+                {"experimentalIndexFingers", g_experimentalFingers.load()},
+                {"vrchatCalibration", vrchatCalibration_.value_or(vrchatLog_.Found())}};
+    // Every pass, the feature on or not: a role's owner follows the real connection order, and the overlay sees it.
+    ApplyBodyRoles();
+    // The body height: the overlay's slider, the overlay's measured standing height, then 1.75 m. Each is
+    // range-checked, so a bad hand edit (1.75, in metres) falls through to the next.
+    const auto ok = [](double v) { return v >= 1.2 && v <= 2.2; };
+    // with VRChat's calibration on, its real height setting comes first
+    double h = FromVrchat() ? vrchatHeight_ : 0;
+    const char* src = "VRChat";
+    if (!ok(h)) h = number("bodyHeightCm", 0) / 100, src = "slider";
+    if (!ok(h)) h = measuredHeightCm_ / 100, src = "measured";
+    if (!ok(h)) h = 1.75, src = "default";
+    session_->SetBodyHeight(h);
+    if (h != heightLogged_) heightLogged_ = h, Log("body height " + std::to_string(h).substr(0, 5) + " m (" + src + ")");
+    applied_["bodyHeightCm"] = h * 100;
+    applied_["bodyHeightSource"] = src;
+    applied_["hostHeadset"] = hostHeadset_;
+    applied_["vrchat"] = {{"found", vrchatLog_.Found()}, {"calibratedAt", vrchatCalibratedAt_}, {"roles", vrchatRoles_},
+                          {"eyeHeight", vrchatHeight_ * 0.936}};
+    applied_["bodyCalibration"] = bodyCalibration_.is_null() ? nlohmann::json::object() : bodyCalibration_;
+    applied_["bodyHeightMeasuredCm"] = measuredHeightCm_;
     if (const auto names = f.find("trackerNames"); names != f.end() && names->is_object())
       applied_["trackerNames"] = *names;
     // A Doorman Dongle keeps its devices' names (firmware 0x0025+): those go with the dongle, so
@@ -3132,16 +3285,15 @@ class Provider : public IServerTrackedDeviceProvider {
     applied_["mixedLightScout"] = mixed.scout;
     applied_["mixedLightPreferLh2"] = mixed.preferLh2;
     applied_["mixedLightRotorReference"] = mixed.rotorReference;
-    ApplyThumbDeadzone();
-    // Personalized per-controller Index finger calibration (settings.json "fingerCalibration").
-    fingerCalibrations_ = lh::ControllerFingerCalibration::ParseAll(f);
-    nlohmann::json calJson = nlohmann::json::object();
-    for (const auto& [serial, cal] : fingerCalibrations_) calJson[serial] = cal.ToJson();
-    applied_["fingerCalibration"] = std::move(calJson);
-    for (auto& [serial, d] : devices_) {
-      const auto it = fingerCalibrations_.find(serial);
-      d->SetFingerCalibration(it == fingerCalibrations_.end() ? lh::ControllerFingerCalibration::Default() : it->second);
+    indexProfiles_ = lh::IndexWorkarounds::ParseAll(f);
+    auto& profiles = applied_["indexWorkarounds"] = nlohmann::json::object();
+    for (const auto& [id, profile] : indexProfiles_) profiles[id] = profile.ToJson();
+    for (auto& [id, device] : devices_) {
+      const auto it = indexProfiles_.find(id);
+      device->indexRepairs = it == indexProfiles_.end() ? lh::IndexWorkarounds{} : it->second;
     }
+    g_telemetry.indexProfiles = indexProfiles_;
+    ApplyThumbDeadzone();
     // Doorman Dongle channel blacklist / whitelist (settings.json "doormanChannels"): picked up within a second.
     const lh::DoormanChannelPolicy channelPolicy = lh::doorman_channels::ParsePolicy(f);
     if (channelPolicy != session_->DoormanChannelPolicyCurrent()) session_->SetDoormanChannelPolicy(channelPolicy);
@@ -3179,27 +3331,199 @@ class Provider : public IServerTrackedDeviceProvider {
   // SteamVR's deadzone (applied later, to the stick's actions only) hides the drift everywhere
   // else. The skeleton honours SteamVR's thumbstick deadzone, followed live (once a second, with
   // the other tuning); HandSkeleton keeps a small minimum where there is none (Monado, unset).
-  float thumbDeadzone_ = 0;
-  std::map<std::string, lh::ControllerFingerCalibration> fingerCalibrations_;
-  std::map<std::string, lh::FingerDiagState> FingerDiags() const {
-    return session_ ? session_->FingerDiagnostics() : std::map<std::string, lh::FingerDiagState>{};
-  }
-  bool RunFingerDiagCommand(const std::string& serial, const nlohmann::json& j, std::string* error) {
-    if (!session_) { if (error) *error = "no session"; return false; }
-    const std::string action = j.value("action", "");
-    const std::string mode = j.value("mode", "off");
-    // Allow a lease to be released even after the controller disappears.
-    if (!action.empty() || mode != "off") {
-      const auto it = devices_.find(serial);
-      if (replay_ || it == devices_.end() || it->second->Info().role != lh::DeviceRole::Controller ||
-          it->second->Info().controllerType != lh::ControllerType::Index) {
-        if (error) *error = "finger diagnostics require a live Index controller";
-        return false;
+  // Move covered body and arms: each tracker's body role, from tracker_roles.json (the overlay), and a wand's auto
+  // hand (the session takes other controllers' hands from their role). Two connected trackers with one role:
+  // ResolveBodyRoles. A change is logged once.
+  std::map<std::string, std::string> bodyRoleLogged_;
+  std::map<lh::BodyRole, std::string> bodyRoleOwners_;  // ResolveBodyRoles
+  double heightLogged_ = 0;     // the body height last logged, so the first pass always logs
+  void ApplyBodyRoles() {
+    const nlohmann::json file = FromVrchat() ? vrchatRoles_ : ReadSettings(TrackerRolesPath());
+    applied_["trackerRoles"] = file;
+    // Present: connected, enabled, and not only from a preinit file (a preinit tracker in a drawer is "connected").
+    std::set<std::string> present;
+    for (const auto& d : snapshot_.devices)
+      if (d.pose.state != lh::TrackingState::Disconnected) present.insert(d.info.serial);
+    std::map<std::string, lh::BodyRole> hands;
+    std::map<std::string, lh::BodyRole> candidates;
+    std::set<std::string> listed;
+    for (const auto& [serial, d] : devices_) {
+      if (d->Info().role != lh::DeviceRole::Tracker && !d->AutoHandWand()) continue;
+      if (d->AutoHandWand()) {  // a hand is no one's pivot: a duplicate is harmless, so not resolved
+        if (d->AutoHand()) hands[serial] = d->AutoHand() == TrackedControllerRole_LeftHand ? lh::BodyRole::LeftHand : lh::BodyRole::RightHand;
+        continue;
       }
+      listed.insert(serial);
+      lh::BodyRole role = lh::BodyRole::None;
+      if (const auto it = file.find(serial); it != file.end() && it->is_string()) role = lh::runtime::BodyRoleFromName(it->get<std::string>());
+      if (present.count(serial)) candidates[serial] = role;
     }
-    if (!action.empty()) return session_->RunFingerConsoleAction(serial, action, error);
-    return session_->SetFingerDiagnosticMode(serial, mode, error);
+    const auto resolved = lh::runtime::ResolveBodyRoles(candidates, bodyRoleOwners_);
+    std::map<std::string, lh::BodyRole> roles = resolved.roles;
+    roles.insert(hands.begin(), hands.end());
+    nlohmann::json unused = nlohmann::json::object();
+    for (const auto& serial : listed) {
+      if (!present.count(serial)) continue;  // logged again when it's back
+      std::string text;
+      if (const auto u = resolved.unusedBy.find(serial); u != resolved.unusedBy.end()) {
+        const char* name = lh::runtime::BodyRoleName(candidates[serial]);
+        unused[serial] = {{"role", name}, {"unusedBy", u->second}};
+        text = std::string("body role ") + name + " unused: " + u->second + " has it";
+      } else {
+        const auto it = roles.find(serial);
+        text = std::string("body role ") + lh::runtime::BodyRoleName(it == roles.end() ? lh::BodyRole::None : it->second);
+      }
+      std::string& logged = bodyRoleLogged_[serial];
+      if (logged != text && !(logged.empty() && text == "body role none")) Log(serial + ": " + text);  // no role is news only once it had one
+      logged = text;
+    }
+    applied_["bodyRoles"] = unused;
+    session_->SetBodyRoles(roles);
   }
+  // Move covered body and arms with a headset that isn't ours (a streamed headset,
+  // aligned by a calibration tool): its pose for the session's chest and arm pivots. SteamVR gives drivers its raw
+  // pose; Monado and WiVRn don't, so there openhouse-headpose reads it (and ours) as an OpenXR app. The raw poses are ours (rawFromWorld_ * worldFromHead) offset
+  // once more by such a tool (sc, fixed between recalibrations): sc is learnt from a still device of ours, whose raw
+  // pose SteamVR extrapolates ~5 ms (a turn or a kick would put cm into it), and kept while all of them move.
+  bool moveCovered_ = false;                                          // ApplyTuningOnce
+  Eigen::Isometry3d rawFromWorld_ = Eigen::Isometry3d::Identity();    // what every device was last given
+  std::optional<Eigen::Isometry3d> spaceOffset_;                      // sc
+  HmdMatrix34_t lastRawHmd_{};
+  double rawHmdMoved_ = -1e300, lastHostHead_ = -1e300, hostClock_ = 0;
+  bool hostHeadSent_ = false;
+  // openhouse-headpose (Monado, WiVRn): its latest poses in the runtime's space (the "hostPose" command), and the
+  // helper itself, started while either covered setting is on and again if it goes.
+  std::optional<Eigen::Isometry3d> appHead_;
+  std::map<std::string, Eigen::Isometry3d> appDevices_;
+  double appPosesAt_ = -1e300, headposeStarted_ = -1e300;
+  std::shared_ptr<std::atomic<bool>> headposeRunning_ = std::make_shared<std::atomic<bool>>(false);
+  std::atomic<int> headposePid_{0};
+  // the helper goes with the driver, so the runtime can start again cleanly
+  void StopHeadpose() {
+#ifndef _WIN32
+    if (const int pid = headposePid_.exchange(0); pid > 0 && *headposeRunning_) kill(pid, SIGKILL);
+#endif
+  }
+  void StartHeadpose(double now) {
+#ifndef _WIN32
+    if (*headposeRunning_ || now - headposeStarted_ < 10) return;
+    headposeStarted_ = now;
+    const std::string exe = lh::platform::DataDirectory() + "/openhouse-headpose";
+    if (access(exe.c_str(), X_OK) != 0) return;
+    std::vector<char*> argv{const_cast<char*>(exe.c_str()), nullptr};
+    posix_spawn_file_actions_t files;
+    posix_spawn_file_actions_init(&files);
+    posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+    pid_t pid = 0;
+    const bool ok = posix_spawn(&pid, argv[0], &files, nullptr, argv.data(), environ) == 0;
+    posix_spawn_file_actions_destroy(&files);
+    if (!ok) return;
+    Log(lh::LogLevel::Info, "started openhouse-headpose for the headset's pose");
+    *headposeRunning_ = true;
+    headposePid_ = pid;
+    std::thread([pid, running = headposeRunning_] {
+      int status = 0;
+      waitpid(pid, &status, 0);
+      *running = false;
+    }).detach();
+#else
+    (void)now;
+#endif
+  }
+  static std::optional<Eigen::Isometry3d> PoseFromArray(const nlohmann::json& a) {
+    if (!a.is_array() || a.size() != 7) return std::nullopt;
+    for (const auto& v : a)
+      if (!v.is_number()) return std::nullopt;
+    const Eigen::Quaterniond q(a[3].get<double>(), a[4].get<double>(), a[5].get<double>(), a[6].get<double>());
+    if (q.norm() < 0.5) return std::nullopt;
+    return Eigen::Isometry3d(Eigen::Translation3d(a[0].get<double>(), a[1].get<double>(), a[2].get<double>()) * q.normalized());
+  }
+  void TakeHostPoses(const nlohmann::json& j, double now) {
+    appHead_ = j.contains("head") ? PoseFromArray(j.at("head")) : std::nullopt;
+    appDevices_.clear();
+    if (const auto it = j.find("devices"); it != j.end() && it->is_object())
+      for (const auto& [serial, pose] : it->items())
+        if (const auto p = PoseFromArray(pose)) appDevices_[serial] = *p;
+    appPosesAt_ = now;
+  }
+  void UpdateHostHead(const std::vector<lh::DeviceUpdate>& updates, double now) {
+    static const bool steamvr = steamvrHostNow();
+    if (!moveCovered_) {
+      if (hostHeadSent_) session_->SetHostHead(std::nullopt), hostHeadSent_ = false;
+      return;
+    }
+    hostClock_ = now;
+    if (!steamvr) StartHeadpose(now);
+    if (now - lastHostHead_ < 1.0 / 90) return;
+    lastHostHead_ = now;
+    const auto iso = [](const HmdMatrix34_t& m) {
+      Eigen::Isometry3d t = Eigen::Isometry3d::Identity();
+      for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c) t.matrix()(r, c) = m.m[r][c];
+      return t;
+    };
+    // The runtime's poses of our devices and of its headset: SteamVR's raw ones, else openhouse-headpose's.
+    TrackedDevicePose_t raw[k_unMaxTrackedDeviceCount]{};
+    const auto ok = [](const TrackedDevicePose_t& p) { return p.bPoseIsValid && p.eTrackingResult == TrackingResult_Running_OK; };
+    std::optional<Eigen::Isometry3d> hmd;
+    const bool fresh = now - appPosesAt_ < 0.5;
+    if (steamvr) {
+      VRServerDriverHost()->GetRawTrackedDevicePoses(0, raw, k_unMaxTrackedDeviceCount);
+      // Index 0 is the host's headset only if it is one: in a trackers-only setup it can be a tracker (ours, SlimeVR's).
+      ETrackedPropertyError error = TrackedProp_Success;
+      const int32_t cls = VRProperties()->GetInt32Property(VRProperties()->TrackedDeviceToPropertyContainer(k_unTrackedDeviceIndex_Hmd),
+                                                           Prop_DeviceClass_Int32, &error);
+      const TrackedDevicePose_t& h = raw[k_unTrackedDeviceIndex_Hmd];
+      if (error == TrackedProp_Success && cls == TrackedDeviceClass_HMD && ok(h)) {
+        // SteamVR's null headset (trackers only) never moves: a worn one always has some noise.
+        if (std::memcmp(&h.mDeviceToAbsoluteTracking, &lastRawHmd_, sizeof lastRawHmd_) != 0) {
+          lastRawHmd_ = h.mDeviceToAbsoluteTracking;
+          rawHmdMoved_ = now;
+        }
+        if (now - rawHmdMoved_ < 1.0) hmd = iso(h.mDeviceToAbsoluteTracking);
+      }
+    } else if (fresh) {
+      hmd = appHead_;
+    }
+    const auto rawDevice = [&](const std::string& serial, uint32_t id) -> std::optional<Eigen::Isometry3d> {
+      if (steamvr) return id < k_unMaxTrackedDeviceCount && ok(raw[id]) ? std::optional(iso(raw[id].mDeviceToAbsoluteTracking)) : std::nullopt;
+      const auto it = appDevices_.find(serial);
+      return fresh && it != appDevices_.end() ? std::optional(it->second) : std::nullopt;
+    };
+    for (const auto& u : updates) {
+      const auto d = devices_.find(u.serial);
+      if (d == devices_.end() || !d->second->Active()) continue;
+      const auto& w = u.pose.angularVelocity;
+      const auto& v = u.pose.velocity;
+      if (!u.pose.valid || u.pose.result != lh::TrackingResult::RunningOk ||
+          Eigen::Vector3d(w[0], w[1], w[2]).norm() > 30 * lh::kRadiansPerDegree || Eigen::Vector3d(v[0], v[1], v[2]).norm() > 0.1)
+        continue;
+      const auto r = rawDevice(u.serial, d->second->Id());
+      if (!r) continue;
+      spaceOffset_ = lh::runtime::SpaceOffset(*r, rawFromWorld_, lh::runtime::IsometryFromPose(u.pose.worldFromHead));
+      break;
+    }
+    if (hmd && spaceOffset_) {
+      const Eigen::Isometry3d head = lh::runtime::HostHead(*spaceOffset_, rawFromWorld_, *hmd);
+      const Eigen::Quaterniond q(head.rotation());
+      session_->SetHostHead(lh::Pose{{head.translation().x(), head.translation().y(), head.translation().z()}, {q.w(), q.x(), q.y(), q.z()}});
+      hostHeadSent_ = true;
+      // recorded, so a replay has the head too (lhtool --host-head)
+      if (g_recorder.On()) {
+        char text[200];
+        std::snprintf(text, sizeof text, "{\"t\":%.6f,\"hostHead\":[%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f]}", now,
+                      head.translation().x(), head.translation().y(), head.translation().z(), q.w(), q.x(), q.y(), q.z());
+        g_recorder.Line(text);
+      }
+    } else if (hostHeadSent_) {
+      session_->SetHostHead(std::nullopt);
+      hostHeadSent_ = false;
+    }
+  }
+  lh::IndexWorkarounds::Profiles indexProfiles_;
+  double lastIndexRead_ = -1e300;
+  float thumbDeadzone_ = 0;
   void ApplyThumbDeadzone() {
     float dz = 0;
     if (steamvrHostNow() && VRSettings()) {

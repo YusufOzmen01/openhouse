@@ -104,10 +104,6 @@ inline bool ParseControllerAdc(std::string_view text, FingerDiagState* state) {
     }
   }
   if (any) state->haveControllerAdc = true;
-  for (std::string_view msg : {"Calibration saved", "calibrations erased", "Scheduling calibration update",
-                               "Stored calibration erased"}) {
-    if (text.find(msg) != std::string_view::npos) state->lastAction = std::string(msg);
-  }
   return any;
 }
 

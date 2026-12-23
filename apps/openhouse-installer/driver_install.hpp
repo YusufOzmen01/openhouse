@@ -39,6 +39,8 @@ enum class MonadoCheck {
 };
 struct InstallOptions {
   MonadoCheck monadoCheck = MonadoCheck::None;
+  bool shortcuts = true;   // the apps in the menu; the hidden update check is kept either way
+  bool desktop = true;     // Windows: the apps on the desktop too
 };
 // Both throw std::runtime_error with a message for the user; `log` gets each step.
 void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const std::function<void(const std::string&)>& log);

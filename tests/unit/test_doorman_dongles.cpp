@@ -172,14 +172,15 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
   }
   auto r = h->input.front();
   h->input.pop_front();
-  // A queued live reply (0x29) answers the last request for its first page: it carries that request's seq.
+  // A queued live (0x29) or slots (0x25) reply answers the last request for its first page: it carries that
+  // request's seq, taken here because the pass that reads it may have just asked again.
   // (A fake firmware's reply already carries its request's.)
   const auto asked = [&](uint8_t seq) {
-    return std::any_of(h->written.begin(), h->written.end(), [&](const auto& w) { return w.size() > 3 && w[1] == 0x29 && w[2] == seq; });
+    return std::any_of(h->written.begin(), h->written.end(), [&](const auto& w) { return w.size() > 3 && w[1] == r[0] && w[2] == seq; });
   };
-  if (r.size() > 1 && r[0] == 0x29 && !(fake::onWrite && asked(r[1])))
+  if (r.size() > 1 && (r[0] == 0x29 || r[0] == 0x25) && !(fake::onWrite && asked(r[1])))
     for (auto w = h->written.rbegin(); w != h->written.rend(); ++w)
-      if (w->size() > 3 && (*w)[1] == 0x29 && (*w)[3] == 0) { r[1] = (*w)[2]; break; }
+      if (w->size() > 3 && (*w)[1] == r[0] && (*w)[3] == 0) { r[1] = (*w)[2]; break; }
   const size_t count = std::min(n, r.size());
   std::memcpy(data, r.data(), count);
   return int(count);
@@ -268,6 +269,8 @@ struct Sink : lh::InputSinkBase {
   lh::usb::UsbTransport* transport = nullptr;
   std::vector<std::string> attached, detached, logs;
   int imuSamples = 0, warns = 0;
+  double holdSeconds = 0;   // SetHoldCovered's time, 0 with the hold off
+  double CoveredHoldSeconds() const override { return holdSeconds; }
   void OnImu(const lh::DeviceId&, const lh::ImuSample&) override { ++imuSamples; }
   void OnDeviceAttached(const lh::DeviceId& id, const std::string&) override { attached.push_back(id); }
   // SessionImpl forwards detach notifications to the transport.
@@ -531,6 +534,20 @@ TEST(DoormanFind, AListingWithoutTheVersionTakesTheInterfacesListed) {
   ASSERT_EQ(found.size(), 2u);
   EXPECT_EQ(found[0].paths, (std::array<std::string, 5>{"U0", "U1", "U2", "U3", "U4"}));
   EXPECT_EQ(found[1].paths, (std::array<std::string, 5>{"V0", "V1", "V2", "V3", ""}));
+}
+
+TEST(DoormanFind, FromFirmware005AItTakesTheInterfacesListed) {
+  // Compatibility mode lists two interfaces, the USB fail-safe one; three or four are still being listed.
+  std::vector<lh::usb::HidEntry> list;
+  for (int i = 0; i < 2; ++i) list.push_back(Listed("C" + std::to_string(i), L"COMPAT", i, 0x005A));
+  list.push_back(Listed("S0", L"SAFE", 0, 0x005A));
+  for (int i = 0; i < 4; ++i) list.push_back(Listed("L" + std::to_string(i), L"LISTING", i, 0x005A));
+  const auto found = lh::usb::FindDoormanDongles(list, nullptr);
+  ASSERT_EQ(found.size(), 2u);
+  EXPECT_EQ(found[0].serial, "OHDG-COMPAT");
+  EXPECT_EQ(found[0].paths, (std::array<std::string, 5>{"C0", "C1", "", "", ""}));
+  EXPECT_EQ(found[1].serial, "OHDG-SAFE");
+  EXPECT_EQ(found[1].paths, (std::array<std::string, 5>{"S0", "", "", "", ""}));
 }
 
 TEST_F(Doorman, TwoDonglesEnumeratedInterleavedEachReadItsOwnSlots) {
@@ -2661,4 +2678,150 @@ TEST_F(Doorman, WandAnalogTriggerFromQFrames) {
   EXPECT_EQ(sink.inputs[1].second.buttons & 0x01, 0x00);
   EXPECT_EQ(sink.inputs[2].second.trigger, 0xff);
   EXPECT_EQ(sink.inputs[2].second.buttons & 0x01, 0x01);
+}
+
+// With the hold on (300 s here), a device that had light on this link and then lost it is covered
+// not stuck: no rejoin until the hold and 30 s are over, then one every 330 s, and the dongle
+// is never restarted.
+TEST_F(Doorman, ADeviceCoveredAfterHavingLightWaitsOutTheHoldAndNeverRestartsTheDongle) {
+  sink.holdSeconds = 300;
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 0, kA1, 0b11);
+  Connect("A", 1, kA2, 0b11);
+  const auto light = [](int slot) {
+    std::vector<uint8_t> f(9, 0x10);
+    f[0] = 'q';
+    return Stream(slot, f);
+  };
+  const auto imu = [](int slot, uint32_t ticks) {
+    std::vector<uint8_t> f(18, 0);
+    f[0] = 'p';
+    std::memcpy(f.data() + 13, &ticks, 4);
+    return Stream(slot, f);
+  };
+  const double t0 = t;
+  uint32_t ticks = 1;
+  const auto run = [&](double until) {
+    for (; t < until; t += 0.1) {
+      ticks += 4800000;
+      Queue("A0", imu(0, ticks));
+      Queue("A1", imu(1, ticks));
+      Queue("A1", light(1));
+      if (t < t0 + 5) Queue("A0", light(0));   // lit for 5 s, then under the towel
+      Access::Pump(*transport, t);
+    }
+  };
+  run(t0 + 5 + 329);
+  EXPECT_EQ(Sent("A0", 0x33), 0u) << "rejoined a covered device during its hold";
+  run(t0 + 5 + 331);
+  EXPECT_EQ(Sent("A0", 0x33), 1u);
+  EXPECT_EQ(sink.CountContaining("(" + Serial(kA1) + "): no light for 330 s since it had some"), 1u);
+  run(t0 + 5 + 700);
+  EXPECT_EQ(Sent("A0", 0x12), 0u) << "restarted the dongle for a covered device";
+  EXPECT_EQ(Sent("A0", 0x33), 2u) << "one rejoin per 330 s";
+  const auto pairedTo = [&](uint8_t id) {   // the slots reply (0x25) to the last request: slot 0's pair id
+    std::vector<uint8_t> r(63);
+    r[0] = 0x25; r[3] = 1; r[5] = id;
+    Queue("A0", r);
+    Step();
+  };
+  pairedTo(1);
+  // Off and on again after its dark rejoin: maybe the same covered device relinking slowly, so it waits.
+  Queue("A0", Live(0b10));
+  Step();
+  Connect("A", 0, kA1, 0b11);
+  run(t + 61);
+  EXPECT_EQ(Sent("A0", 0x33), 2u) << "a slot that dropped out lost its cover";
+  EXPECT_EQ(Sent("A0", 0x12), 0u);
+  // Paired to another device: a new link, dark from its start, is a stuck radio.
+  pairedTo(2);
+  EXPECT_TRUE(WaitFor([&] { return sink.CountContaining("slot 0: paired to another device") == 1; }));   // through the decoding thread
+  Connect("A", 0, kB1, 0b11);
+  run(t + 16);
+  EXPECT_EQ(Sent("A0", 0x33), 3u);
+  EXPECT_EQ(sink.CountContaining("(" + Serial(kB1) + "): IMU but no light for 15 s"), 1u);
+}
+
+// A dongle that dropped off USB and reopened has new links: a device lit before the drop that
+// comes back with IMU but no light is a stuck radio, not covered, and rejoins at 15 s, not after the hold.
+TEST_F(Doorman, ADeviceLitBeforeTheDongleReopenedIsNotCoveredAfterIt) {
+  sink.holdSeconds = 300;
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 0, kB1, 0b11);
+  Connect("A", 1, kA2, 0b11);
+  const auto light = [](int slot) {
+    std::vector<uint8_t> f(9, 0x10);
+    f[0] = 'q';
+    return Stream(slot, f);
+  };
+  const auto imu = [](int slot, uint32_t ticks) {
+    std::vector<uint8_t> f(18, 0);
+    f[0] = 'p';
+    std::memcpy(f.data() + 13, &ticks, 4);
+    return Stream(slot, f);
+  };
+  uint32_t ticks = 1;
+  const auto run = [&](double until, bool lit0) {
+    for (; t < until; t += 0.1) {
+      ticks += 4800000;
+      Queue("A0", imu(0, ticks));
+      Queue("A1", imu(1, ticks));
+      Queue("A1", light(1));
+      if (lit0) Queue("A0", light(0));
+      Access::Pump(*transport, t);
+    }
+  };
+  run(t + 5, true);
+  fake::Unplug("A");
+  Step();
+  ASSERT_EQ(sink.Count("Doorman Dongle OHDG-TESTA closed"), 1u);
+  Plug("A", L"TESTA");
+  for (int i = 0; i < 8 && sink.Count("Doorman Dongle OHDG-TESTA opened") < 2; ++i) Step();
+  ASSERT_EQ(sink.Count("Doorman Dongle OHDG-TESTA opened"), 2u);
+  Connect("A", 0, kB1, 0b11);
+  Connect("A", 1, kA2, 0b11);
+  run(t + 16, false);
+  EXPECT_EQ(Sent("A0", 0x33), 1u) << "waited out the hold for a device lit only before the reopen";
+  EXPECT_EQ(sink.CountContaining("(" + Serial(kB1) + "): IMU but no light for 15 s"), 1u);
+}
+
+// With the hold off, a lit-then-dark device is still covered or facing away, not stuck: it rejoins once
+// 30 s are over and never restarts the dongle (that dropped every other device on it).
+TEST_F(Doorman, ADeviceDarkAfterHavingLightWithTheHoldOffRejoinsButNeverRestartsTheDongle) {
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 0, kB2, 0b11);
+  Connect("A", 1, kA2, 0b11);
+  const auto light = [](int slot) {
+    std::vector<uint8_t> f(9, 0x10);
+    f[0] = 'q';
+    return Stream(slot, f);
+  };
+  const auto imu = [](int slot, uint32_t ticks) {
+    std::vector<uint8_t> f(18, 0);
+    f[0] = 'p';
+    std::memcpy(f.data() + 13, &ticks, 4);
+    return Stream(slot, f);
+  };
+  const double t0 = t;
+  uint32_t ticks = 1;
+  const auto run = [&](double until) {
+    for (; t < until; t += 0.1) {
+      ticks += 4800000;
+      Queue("A0", imu(0, ticks));
+      Queue("A1", imu(1, ticks));
+      Queue("A1", light(1));
+      if (t < t0 + 5) Queue("A0", light(0));   // lit for 5 s, then dark
+      Access::Pump(*transport, t);
+    }
+  };
+  run(t0 + 5 + 28);
+  EXPECT_EQ(Sent("A0", 0x33), 0u) << "rejoined before 30 s";
+  run(t0 + 5 + 32);
+  EXPECT_EQ(Sent("A0", 0x33), 1u);
+  EXPECT_EQ(sink.CountContaining("(" + Serial(kB2) + "): no light for"), 1u);
+  run(t0 + 5 + 120);
+  EXPECT_EQ(Sent("A0", 0x12), 0u) << "restarted the dongle for a covered device";
 }

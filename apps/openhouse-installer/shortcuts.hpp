@@ -18,9 +18,13 @@ struct Shortcut {
   std::vector<std::string> xrPluginArgs;  // Linux: non-empty makes it an Envision plugin run with these arguments
   bool xrPlugin = false;  // Linux: an Envision plugin even without arguments (it runs exe as it is)
   bool hidden = false;    // Linux: not in the menu (NoDisplay); Envision still lists it
+  // Windows: also on the desktop, named this (one of kDesktopNames in shortcuts.cpp, so uninstall finds it).
+  std::string desktop;
+  bool menu = true;       // in the Start menu or app menu (off: only on the desktop)
 };
 
-// Writes them and removes ones a previous install made that aren't in the list. Returns what failed ("" if none).
+// Writes them and removes ones a previous install made that aren't in the list (Windows: its desktop ones too).
+// Returns what failed ("" if none).
 std::string InstallShortcuts(const std::vector<Shortcut>& shortcuts);
 void RemoveShortcuts();
 fs::path ShortcutFile(const std::string& id);  // Linux: where the entry with that id is written

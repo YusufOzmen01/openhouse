@@ -2,6 +2,8 @@
 // window. It talks to the running driver over its telemetry (lh/telemetry.hpp): the state
 // and log it streams, and commands for settings and actions.
 #pragma once
+#include <set>
+#include "common/index_workarounds.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -12,8 +14,9 @@
 #include <utility>
 #include <vector>
 
+#include <imgui.h>
+
 #include "base_channels.hpp"
-#include "common/finger_calibration.hpp"
 #include "log_view.hpp"
 #include "telemetry_client.hpp"
 #include "views.hpp"
@@ -24,7 +27,6 @@ namespace openhouse::overlay {
 class Ui {
  public:
   explicit Ui(int port);
-  ~Ui();
   // k: the pixel font at 13 * k px (sharp at whole multiples), sizes to match.
   static void SetUpImGui(float k);
   void SetLogo(uint64_t texture) { logo_ = texture; }  // an ImTextureID (GL texture)
@@ -43,15 +45,34 @@ class Ui {
   std::vector<std::string> TakeAlerts() { return std::exchange(alerts_, {}); }
   void CheckBaseWaking(const viewer::State& s);
   bool baseWaking_ = false;
+  std::set<std::string> failsafeTold_;   // dongles in the USB fail-safe already announced
+  void CheckUsbFailsafe(const viewer::State& s);
   void SaveSettings() const;
 
  private:
-  enum class Page { Overview, Devices, Fingers, Bases, Dongles, Map, Settings, Debug, About };
+  enum class Page { IndexDiagnostics, Overview, Devices, Estimation, Bases, Dongles, Map, Settings, Debug, About };
   void Sidebar(float height);
   void Overview();
   void Devices();
-  void Fingers();
-  void PollFingerDiag(double now);
+  // Tracker estimation: covered trackers kept and moved with the body (holdCovered*, moveCovered*, body roles)
+  void Estimation();
+  void EstimationIntro();
+  void EstimationSetup();
+  void UpdateMotion(const viewer::State& s);
+  bool EstimationOn(const viewer::State& s) const;
+  void SetEstimation(bool on);
+  void RoleCombo(const viewer::State& s, const viewer::Device& d, float width);
+  bool TrackerRow(const viewer::State& s, const viewer::Device& d, float width);
+  void BodyFigure(const viewer::State& s, ImVec2 size);
+  void Readiness(const viewer::State& s);
+  struct Motion { std::array<double, 4> q{1, 0, 0, 0}; double t = -1, level = 0; };
+  std::map<std::string, Motion> motion_;   // serial -> how much it moves now, 0 to 1
+  std::string hoveredTracker_;
+  bool estimationIntro_ = false, setupOpen_ = false;
+  int setupStep_ = 0;
+  int setupMode_ = -1;        // the setup's first step: 0 from VRChat, 1 by hand
+  double setupWaitFrom_ = 0;  // unix time a step started waiting for VRChat or the body calibration
+  float setupHeight_ = 175;
   void Bases();
   void BaseChannelControls(const viewer::Base& base);
   void PollBaseChannels();
@@ -79,6 +100,20 @@ class Ui {
   double interferenceTold_ = -1e9, interferenceT_ = -1;
   std::vector<std::string> alerts_;
   void Map();
+  void IndexDiagnostics();
+  void PollFingerDiag(double now);
+  std::string selectedFingerDevice_;
+  bool fingerAdvanced_ = false;
+  bool fingerDiagEnabled_ = false;
+  double fingerMapLastChange_ = 0;
+  uint64_t fingerMapFrames_ = 0;
+  bool fingerMapReceived_ = false;
+  std::string fingerDiagMode_ = "norm";
+  bool fingerFlipGrip_ = false;
+  std::string fingerDiagLeasedSerial_, fingerDiagLeasedMode_ = "off";
+  double fingerDiagNextLease_ = 0;
+  std::string repairSerial_;
+  lh::IndexWorkarounds repairDraft_;
   void SettingsPage();
   void Debug();
   void About();
@@ -117,26 +152,6 @@ class Ui {
   UpdateCheck update_;
   Page page_ = Page::Overview;
   std::string selectedDevice_, selectedBase_, renameSerial_;
-  std::string selectedFingerDevice_;
-  bool fingerAdvanced_ = false;
-  bool fingerDiagEnabled_ = false;
-  double fingerMapLastChange_ = 0;
-  uint64_t fingerMapFrames_ = 0;
-  bool fingerMapReceived_ = false;
-  std::string fingerDiagMode_ = "norm";
-  bool fingerFlipGrip_ = false;
-  std::string fingerDiagLeasedSerial_, fingerDiagLeasedMode_ = "off";
-  double fingerDiagNextLease_ = 0;
-  std::map<std::string, lh::ControllerFingerCalibration> fingerDrafts_;
-  std::string fingerEditingSerial_;
-  int fingerWizardStep_ = 0;  // 1..3 range calibration, 4..8 finger separation
-  std::array<std::array<double, 4>, 4> fingerSingle_{};
-  std::string separationMessage_;
-  std::string fingerWizardSerial_;
-  double fingerWizardUntil_ = 0;
-  std::array<double, 4> fingerWizardPeak_{}, fingerOpen_{}, fingerRelaxed_{};
-  int fingerSamples_ = 0;
-  std::string pendingHwCalAction_, pendingHwCalLabel_;
   std::array<char, 256> trackerName_{};
   std::function<bool(const char*, uint64_t)> nameKeyboard_;
   uint64_t renameConnection_ = 0, renameEdit_ = 0;

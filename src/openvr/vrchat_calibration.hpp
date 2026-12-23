@@ -1,0 +1,175 @@
+#pragma once
+
+// VRChat's full-body calibration, read from its log (output_log_*.txt) while its IK debug logging is on. Opening
+// calibration already logs "Calibrating trackers..." and a first guess of which tracker is which body part
+// ("Avatar calibration for tracker: LHR-... as 13 (primary)"); confirming the pose logs them again, then
+// "Restore tracking...": that's the moment the player stands calibrated, and the parts in force.
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <regex>
+#include <string>
+#include <vector>
+
+#include "lh/session.hpp"
+
+namespace lh::openvr {
+
+// VRChat's tracker slots, as its log numbers them (read off calibrations: 11 the left foot, 12 the right, 13 the hips).
+inline std::optional<lh::BodyRole> VrchatSlotRole(int slot) {
+  switch (slot) {
+    case 11: return lh::BodyRole::LeftFoot;
+    case 12: return lh::BodyRole::RightFoot;
+    case 13: return lh::BodyRole::Waist;
+    default: return std::nullopt;
+  }
+}
+
+struct VrchatCalibration {
+  bool calibrating = false;                // calibration opened (the player isn't in the pose yet)
+  bool confirmed = false;                  // the player just confirmed the calibration pose
+  std::map<std::string, int> slots;        // serial -> VRChat's slot, from this calibration
+  double eyeHeight = 0;                    // the player's real eye height as set in VRChat (m), when it said
+};
+
+// One log line into the calibration under way; true when it was one of ours.
+inline bool ParseVrchatLine(const std::string& line, VrchatCalibration& out) {
+  if (line.find("[IK Debug Log]") == std::string::npos) return false;
+  if (line.find("[IK Debug Log] Calibrating trackers...") != std::string::npos) {
+    out.calibrating = true;
+    return true;
+  }
+  if (line.find("[IK Debug Log] Restore tracking...") != std::string::npos) {
+    out.confirmed = true;
+    return true;
+  }
+  if (const auto at = line.find("eye height:"); at != std::string::npos && line.find("Changed player height") != std::string::npos) {
+    out.eyeHeight = std::atof(line.c_str() + at + 11);
+    return out.eyeHeight > 0;
+  }
+  static const std::regex slot(R"(Avatar calibration for tracker: (\S+) as (\d+) \(primary\))");
+  std::smatch m;
+  if (std::regex_search(line, m, slot)) {
+    out.slots[m[1]] = std::atoi(m[2].str().c_str());
+    return true;
+  }
+  return false;
+}
+
+// Where VRChat keeps its logs: the Windows profile, or Proton's prefix in each Steam library.
+inline std::vector<std::filesystem::path> VrchatLogDirectories() {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> out;
+  std::error_code ec;
+#ifdef _WIN32
+  if (const char* home = std::getenv("USERPROFILE")) out.push_back(fs::path(home) / "AppData" / "LocalLow" / "VRChat" / "VRChat");
+#else
+  const char* home = std::getenv("HOME");
+  if (!home) return out;
+  std::vector<fs::path> steams = {fs::path(home) / ".local/share/Steam", fs::path(home) / ".steam/steam",
+                                  fs::path(home) / ".var/app/com.valvesoftware.Steam/.local/share/Steam"};
+  std::vector<fs::path> libraries;
+  for (const auto& steam : steams) {
+    libraries.push_back(steam);
+    // other libraries: "path" lines in libraryfolders.vdf
+    std::ifstream vdf(steam / "steamapps" / "libraryfolders.vdf");
+    static const std::regex pathLine("\"path\"\\s+\"([^\"]+)\"");
+    for (std::string line; std::getline(vdf, line);) {
+      std::smatch m;
+      if (std::regex_search(line, m, pathLine)) libraries.emplace_back(m[1].str());
+    }
+  }
+  for (const auto& lib : libraries) {
+    const fs::path dir = lib / "steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
+    if (fs::is_directory(dir, ec) && std::find(out.begin(), out.end(), fs::weakly_canonical(dir, ec)) == out.end())
+      out.push_back(fs::weakly_canonical(dir, ec));
+  }
+#endif
+  out.erase(std::remove_if(out.begin(), out.end(), [&](const fs::path& p) { return !fs::is_directory(p, ec); }), out.end());
+  return out;
+}
+
+// Follows the newest log from where it was when first seen (what's already in it is an old session's).
+class VrchatLogWatcher {
+ public:
+  // New lines since the last call, parsed: calibrating when calibration opens; confirmed, with the slots last given,
+  // when the player confirms the pose (they stand in it now).
+  VrchatCalibration Poll(double now) {
+    VrchatCalibration out;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (now - lastScan_ > 10 || dirs_.empty()) {
+      lastScan_ = now;
+      dirs_ = VrchatLogDirectories();
+    }
+    fs::path newest;
+    fs::file_time_type newestTime{};
+    for (const auto& dir : dirs_)
+      for (const auto& e : fs::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("output_log_", 0) != 0 || e.path().extension() != ".txt") continue;
+        const auto t = e.last_write_time(ec);
+        if (newest.empty() || t > newestTime) newest = e.path(), newestTime = t;
+      }
+    if (newest.empty()) return out;
+    const auto size = fs::file_size(newest, ec);
+    if (ec) return out;
+    if (newest != file_) {
+      // a log that appears while running is VRChat starting: read it from the top
+      offset_ = file_.empty() ? size : 0;
+      file_ = newest;
+      partial_.clear();
+      // started mid-session: the height it set earlier, from the last 4 MB
+      if (offset_ > 0) {
+        std::ifstream in(file_, std::ios::binary);
+        const uintmax_t from = size > (4u << 20) ? size - (4u << 20) : 0;
+        in.seekg(std::streamoff(from));
+        for (std::string line; std::getline(in, line);) {
+          VrchatCalibration l;
+          if (ParseVrchatLine(line, l) && l.eyeHeight > 0) out.eyeHeight = l.eyeHeight;
+        }
+      }
+    }
+    if (size < offset_) offset_ = 0;
+    if (size > offset_) {
+      std::ifstream in(file_, std::ios::binary);
+      in.seekg(std::streamoff(offset_));
+      std::string chunk(size - offset_, '\0');
+      in.read(chunk.data(), std::streamsize(chunk.size()));
+      chunk.resize(size_t(in.gcount()));
+      offset_ += chunk.size();
+      partial_ += chunk;
+      size_t start = 0;
+      for (size_t nl; (nl = partial_.find('\n', start)) != std::string::npos; start = nl + 1) {
+        VrchatCalibration line;
+        if (!ParseVrchatLine(partial_.substr(start, nl - start), line)) continue;
+        if (line.calibrating) pending_.emplace(), out.calibrating = true;
+        if (line.confirmed && pending_) {
+          out.confirmed = true;
+          out.slots = std::move(pending_->slots);
+          pending_.reset();
+        }
+        if (line.eyeHeight > 0) out.eyeHeight = line.eyeHeight;
+        if (pending_) for (const auto& [serial, slot] : line.slots) pending_->slots[serial] = slot;
+        lastLine_ = now;
+      }
+      partial_.erase(0, start);
+    }
+    return out;
+  }
+  bool Found() const { return !dirs_.empty(); }
+
+ private:
+  std::vector<std::filesystem::path> dirs_;
+  std::filesystem::path file_;
+  uintmax_t offset_ = 0;
+  std::string partial_;
+  std::optional<VrchatCalibration> pending_;
+  double lastScan_ = -1e9, lastLine_ = 0;
+};
+
+}  // namespace lh::openvr

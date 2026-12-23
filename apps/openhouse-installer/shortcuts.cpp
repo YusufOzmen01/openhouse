@@ -25,7 +25,25 @@ fs::path Folder() {
   return out;
 }
 
-bool Write(const fs::path& folder, const Shortcut& s) {
+// What an install may put on the desktop: only these are ever removed from it.
+const char* const kDesktopNames[] = {"openhouse", "Doorman Dongle Manager", "openhouse installer"};
+
+fs::path DesktopFolder() {
+  PWSTR p = nullptr;
+  fs::path out;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &p))) out = fs::path(p);
+  CoTaskMemFree(p);
+  return out;
+}
+
+void RemoveDesktop() {
+  const fs::path desktop = DesktopFolder();
+  if (desktop.empty()) return;
+  std::error_code ec;
+  for (const char* name : kDesktopNames) fs::remove(desktop / (Path(name).wstring() + L".lnk"), ec);
+}
+
+bool Write(const fs::path& folder, const Shortcut& s, const std::string& name) {
   IShellLinkW* link = nullptr;
   if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&link))))
     return false;
@@ -37,7 +55,7 @@ bool Write(const fs::path& folder, const Shortcut& s) {
   bool ok = SUCCEEDED(link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file)));
   if (ok) {
     // Named by what the menu shows.
-    ok = SUCCEEDED(file->Save((folder / (Path(s.name).wstring() + L".lnk")).wstring().c_str(), TRUE));
+    ok = SUCCEEDED(file->Save((folder / (Path(name).wstring() + L".lnk")).wstring().c_str(), TRUE));
     file->Release();
   }
   link->Release();
@@ -110,10 +128,18 @@ std::string InstallShortcuts(const std::vector<Shortcut>& shortcuts) {
   const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 #endif
   std::string failed;
+#ifdef _WIN32
+  RemoveDesktop();
+  const fs::path desktop = DesktopFolder();
+  for (const auto& s : shortcuts) {
+    if (s.menu && !Write(folder, s, s.name)) failed += (failed.empty() ? "" : ", ") + s.name;
+    if (!s.desktop.empty() && !desktop.empty() && !Write(desktop, s, s.desktop))
+      failed += (failed.empty() ? "" : ", ") + s.desktop + " (desktop)";
+  }
+  if (SUCCEEDED(co)) CoUninitialize();
+#else
   for (const auto& s : shortcuts)
     if (!Write(folder, s)) failed += (failed.empty() ? "" : ", ") + s.name;
-#ifdef _WIN32
-  if (SUCCEEDED(co)) CoUninitialize();
 #endif
   return failed;
 }
@@ -139,6 +165,9 @@ fs::path OldShortcutFile(const std::string& id) {
 void RemoveShortcuts() {
   const fs::path folder = Folder();
   if (!folder.empty()) RemoveAll(folder);
+#ifdef _WIN32
+  RemoveDesktop();
+#endif
 }
 
 #ifdef _WIN32

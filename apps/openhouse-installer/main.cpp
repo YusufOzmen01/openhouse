@@ -10,6 +10,7 @@
 #include <backends/imgui_impl_opengl2.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -18,7 +19,9 @@
 
 #include "common/crash_log.hpp"
 #include "common/desktop_identity.hpp"
+#include "single_instance.hpp"
 #include "common/ui_fonts.hpp"
+#include "common/ui_sharp_text.hpp"
 #include "common/ui_scale.hpp"
 #include "logo_rgba.h"
 #include "system.hpp"
@@ -43,6 +46,8 @@ GLuint UploadRgba(const uint8_t* rgba, int w, int h) {
 }
 
 int Run(const std::string& mode) {
+  SingleInstance single;
+  if (!std::getenv("OPENHOUSE_INSTALLER_SNAPSHOT") && !single.Claim(mode.empty())) return 0;
   if (!glfwInit()) {
 #ifdef _WIN32
     MessageBoxW(nullptr, L"openhouse-installer couldn't open its window.", L"openhouse", MB_ICONERROR);
@@ -54,7 +59,7 @@ int Run(const std::string& mode) {
   constexpr int kBaseW = 1000, kBaseH = 720;
   const char* snapshot = std::getenv("OPENHOUSE_INSTALLER_SNAPSHOT");
   lh::ui::ScaleChoice scaleChoice = lh::ui::LoadScaleChoice();
-  float activeScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, nullptr, snapshot != nullptr);
+  float activeScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, "OPENHOUSE_INSTALLER_SCALE", snapshot != nullptr);
   lh::ui::DesktopIdentity("openhouse-installer", "openhouse.png", "openhouse installer");   // Wayland: the icon comes from the menu entry of that name
   GLFWwindow* window = lh::ui::CreateFixedAspectWindow(kBaseW, kBaseH, activeScale, "openhouse installer");
   if (!window) { glfwTerminate(); return 1; }
@@ -65,9 +70,30 @@ int Run(const std::string& mode) {
   });
   glfwMakeContextCurrent(window);
   glfwSwapInterval(1);
-  GLFWimage icon{openhouse::overlay::kLogoSize, openhouse::overlay::kLogoSize, const_cast<unsigned char*>(openhouse::overlay::kLogoRgba)};
+  std::vector<unsigned char> iconPixels(openhouse::overlay::kLogoRgba,
+                                        openhouse::overlay::kLogoRgba + size_t(openhouse::overlay::kLogoSize) * openhouse::overlay::kLogoSize * 4);
+  {
+    const int n = openhouse::overlay::kLogoSize;
+    const float cx = n * 0.74f, cy = n * 0.74f, r = n * 0.22f;
+    for (int y = 0; y < n; ++y) {
+      for (int x = 0; x < n; ++x) {
+        const float dx = float(x) - cx, dy = float(y) - cy;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 <= r * r) {
+          unsigned char* p = iconPixels.data() + (size_t(y) * n + x) * 4;
+          const bool arrow = (std::abs(dx) <= r * 0.16f && dy >= -r * 0.45f && dy <= r * 0.22f) ||
+                             (dy >= r * 0.05f && dy <= r * 0.48f && std::abs(dx) <= (r * 0.48f - dy) * 1.1f);
+          if (arrow) { p[0] = 245; p[1] = 250; p[2] = 245; p[3] = 255; }
+          else if (d2 >= (r - 1.5f) * (r - 1.5f)) { p[0] = 20; p[1] = 80; p[2] = 35; p[3] = 255; }
+          else { p[0] = 56; p[1] = 178; p[2] = 86; p[3] = 255; }
+        }
+      }
+    }
+  }
+  GLFWimage icon{openhouse::overlay::kLogoSize, openhouse::overlay::kLogoSize, iconPixels.data()};
   glfwSetWindowIcon(window, 1, &icon);
   ImGui::CreateContext();
+  lh::ui::SharpTextSetUp();
   lh::ui::AppFonts fonts;
   Ui::SetUpImGui(activeScale);
   ImGui_ImplGlfw_InitForOpenGL(window, true);
@@ -93,6 +119,12 @@ int Run(const std::string& mode) {
     int frame = 0;
     while (!glfwWindowShouldClose(window) && !ui.QuitRequested()) {
       glfwWaitEventsTimeout(1.0 / 30);  // keeps redrawing for progress bars and device lists
+      if (single.TakeShowRequest()) {   // started again: this window, to the front
+        glfwRestoreWindow(window);
+        glfwShowWindow(window);
+        glfwFocusWindow(window);
+        glfwRequestWindowAttention(window);   // Wayland doesn't let a program take the focus: it flashes instead
+      }
       if (scaleDirty && !snapshot) {
         scaleDirty = false;
         const float nextScale = lh::ui::ResolveScale(scaleChoice, kBaseW, kBaseH, nullptr, false, window);
@@ -122,6 +154,7 @@ int Run(const std::string& mode) {
       glClearColor(0.067f, 0.075f, 0.098f, 1);
       glClear(GL_COLOR_BUFFER_BIT);
       ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+      lh::ui::SharpText();
       static const int kSnapFrame = std::getenv("OPENHOUSE_INSTALLER_SNAPSHOT_FRAMES") ? std::atoi(std::getenv("OPENHOUSE_INSTALLER_SNAPSHOT_FRAMES")) : 60;
       if (snapshot && ++frame == kSnapFrame) {
         std::vector<unsigned char> rgb(size_t(w) * h * 3);

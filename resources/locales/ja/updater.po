@@ -19,231 +19,231 @@ msgid "%s is missing next to the app"
 msgstr "アプリと同じフォルダーに %s が見つかりません"
 
 #: apps/openhouse-updater/ui.cpp:407
-#: apps/openhouse-updater/ui.cpp:465
+#: apps/openhouse-updater/ui.cpp:467
 msgid "The dongle's firmware is missing next to the app"
 msgstr "アプリと同じ場所にドングルのファームウェアがありません"
 
-#: apps/openhouse-updater/ui.cpp:554
+#: apps/openhouse-updater/ui.cpp:557
 msgid "the update didn't install; try again"
 msgstr "更新をインストールできませんでした。もう一度お試しください"
 
-#: apps/openhouse-updater/ui.cpp:574
+#: apps/openhouse-updater/ui.cpp:577
 msgid "it didn't come back: unplug it and plug it back in"
 msgstr "再接続されませんでした：一度抜いてから差し直してください"
 
-#: apps/openhouse-updater/ui.cpp:623
 #: apps/openhouse-updater/ui.cpp:626
+#: apps/openhouse-updater/ui.cpp:629
 msgid "Doorman Firmware Updater"
 msgstr "Doorman ファームウェアアップデーター"
 
-#: apps/openhouse-updater/ui.cpp:628
+#: apps/openhouse-updater/ui.cpp:631
 msgid "openhouse is running"
 msgstr "openhouse は起動中です"
 
-#: apps/openhouse-updater/ui.cpp:628
+#: apps/openhouse-updater/ui.cpp:631
 msgid "openhouse isn't running"
 msgstr "openhouse は起動していません"
 
-#: apps/openhouse-updater/ui.cpp:645
+#: apps/openhouse-updater/ui.cpp:648
 msgid "< Dongles"
 msgstr "< ドングル"
 
-#: apps/openhouse-updater/ui.cpp:655
+#: apps/openhouse-updater/ui.cpp:658
 msgid "Turn all your devices on first"
 msgstr "まずすべてのデバイスの電源を入れてください"
 
-#: apps/openhouse-updater/ui.cpp:656
+#: apps/openhouse-updater/ui.cpp:659
 msgid "Are you sure you want to update?"
 msgstr "更新してもよろしいですか？"
 
-#: apps/openhouse-updater/ui.cpp:698
+#: apps/openhouse-updater/ui.cpp:701
 #, c-format
 msgid "%d radio to update"
 msgid_plural "%d radios to update"
 msgstr[0] "更新する無線機 %d 台"
 msgstr[1] "更新する無線機 %d 台"
 
-#: apps/openhouse-updater/ui.cpp:698
+#: apps/openhouse-updater/ui.cpp:701
 msgid "Firmware up to date"
 msgstr "ファームウェアは最新です"
 
-#: apps/openhouse-updater/ui.cpp:700
+#: apps/openhouse-updater/ui.cpp:703
 #, c-format
 msgid "Firmware %s, update available"
 msgstr "ファームウェア %s、更新あり"
 
-#: apps/openhouse-updater/ui.cpp:700
+#: apps/openhouse-updater/ui.cpp:703
 #, c-format
 msgid "Firmware %s, up to date"
 msgstr "ファームウェア %s、最新です"
 
-#: apps/openhouse-updater/ui.cpp:702
+#: apps/openhouse-updater/ui.cpp:705
 #, c-format
 msgid "%d device to update"
 msgid_plural "%d devices to update"
 msgstr[0] "更新するデバイス：%d 台"
 msgstr[1] "更新するデバイス：%d 台"
 
-#: apps/openhouse-updater/ui.cpp:731
+#: apps/openhouse-updater/ui.cpp:734
 msgid "Dongle firmware: getting the dongle from openhouse..."
 msgstr "ドングルファームウェア：openhouse からドングルを取得中…"
 
-#: apps/openhouse-updater/ui.cpp:733
+#: apps/openhouse-updater/ui.cpp:736
 msgid "Dongle firmware: updating"
 msgstr "ドングルファームウェア：更新中"
 
-#: apps/openhouse-updater/ui.cpp:736
+#: apps/openhouse-updater/ui.cpp:739
 msgid "Dongle firmware: restarting..."
 msgstr "ドングルファームウェア：再起動中…"
 
-#: apps/openhouse-updater/ui.cpp:738
+#: apps/openhouse-updater/ui.cpp:741
 #, c-format
 msgid "Dongle update failed: %s"
 msgstr "ドングルの更新に失敗しました：%s"
 
-#: apps/openhouse-updater/ui.cpp:740
+#: apps/openhouse-updater/ui.cpp:743
 #, c-format
 msgid "Dongle firmware %s (no firmware files next to the app)"
 msgstr "ドングルファームウェア %s（アプリと同じ場所にファームウェアファイルがありません）"
 
-#: apps/openhouse-updater/ui.cpp:742
+#: apps/openhouse-updater/ui.cpp:745
 #, c-format
 msgid "Dongle firmware %s, update to %s"
 msgstr "ドングルファームウェア %s、%s へ更新"
 
-#: apps/openhouse-updater/ui.cpp:744
-#: apps/openhouse-updater/ui.cpp:837
+#: apps/openhouse-updater/ui.cpp:747
+#: apps/openhouse-updater/ui.cpp:840
 msgid "Update it from openhouse-installer"
 msgstr "openhouse-installer から更新してください"
 
-#: apps/openhouse-updater/ui.cpp:744
+#: apps/openhouse-updater/ui.cpp:747
 msgid "Too old to update here: use openhouse-installer"
 msgstr "バージョンが古いためここでは更新できません：openhouse-installer を使用してください"
 
-#: apps/openhouse-updater/ui.cpp:746
+#: apps/openhouse-updater/ui.cpp:749
 #, c-format
 msgid "Dongle firmware %s, up to date"
 msgstr "ドングルファームウェア %s、最新です"
 
-#: apps/openhouse-updater/ui.cpp:749
-#: apps/openhouse-updater/ui.cpp:809
-#: apps/openhouse-updater/ui.cpp:1058
+#: apps/openhouse-updater/ui.cpp:752
+#: apps/openhouse-updater/ui.cpp:812
+#: apps/openhouse-updater/ui.cpp:1061
 msgid "Starting the update..."
 msgstr "更新を開始しています…"
 
-#: apps/openhouse-updater/ui.cpp:776
-#: apps/openhouse-updater/ui.cpp:866
+#: apps/openhouse-updater/ui.cpp:779
+#: apps/openhouse-updater/ui.cpp:869
 msgid "Everything that's on is up to date"
 msgstr "電源が入っているデバイスはすべて最新です"
 
-#: apps/openhouse-updater/ui.cpp:776
-#: apps/openhouse-updater/ui.cpp:866
+#: apps/openhouse-updater/ui.cpp:779
+#: apps/openhouse-updater/ui.cpp:869
 msgid "Everything is up to date"
 msgstr "すべて最新です"
 
-#: apps/openhouse-updater/ui.cpp:779
-#: apps/openhouse-updater/ui.cpp:869
+#: apps/openhouse-updater/ui.cpp:782
+#: apps/openhouse-updater/ui.cpp:872
 msgid "Turn on the devices that are off to check them too"
 msgstr "電源が切れているデバイスも確認するには、電源を入れてください"
 
-#: apps/openhouse-updater/ui.cpp:784
-#: apps/openhouse-updater/ui.cpp:874
+#: apps/openhouse-updater/ui.cpp:787
+#: apps/openhouse-updater/ui.cpp:877
 #, c-format
 msgid "%d paired device is off"
 msgid_plural "%d paired devices are off"
 msgstr[0] "ペアリング済みのデバイス %d 台の電源が切れています"
 msgstr[1] "ペアリング済みのデバイス %d 台の電源が切れています"
 
-#: apps/openhouse-updater/ui.cpp:789
-#: apps/openhouse-updater/ui.cpp:883
+#: apps/openhouse-updater/ui.cpp:792
+#: apps/openhouse-updater/ui.cpp:886
 msgid "The devices first, then the dongle"
 msgstr "先にデバイス、次にドングル"
 
-#: apps/openhouse-updater/ui.cpp:789
-#: apps/openhouse-updater/ui.cpp:883
+#: apps/openhouse-updater/ui.cpp:792
+#: apps/openhouse-updater/ui.cpp:886
 msgid "The dongle restarts: devices drop for a few seconds"
 msgstr "ドングルが再起動します：デバイスは数秒間切断されます"
 
-#: apps/openhouse-updater/ui.cpp:790
-#: apps/openhouse-updater/ui.cpp:884
+#: apps/openhouse-updater/ui.cpp:793
+#: apps/openhouse-updater/ui.cpp:887
 msgid "Each device restarts when it's done"
 msgstr "各デバイスは完了すると再起動します"
 
-#: apps/openhouse-updater/ui.cpp:824
+#: apps/openhouse-updater/ui.cpp:827
 msgid "Getting it from openhouse..."
 msgstr "openhouse から取得中..."
 
-#: apps/openhouse-updater/ui.cpp:825
+#: apps/openhouse-updater/ui.cpp:828
 #, c-format
 msgid "Updating %d%%"
 msgstr "更新中 %d%%"
 
-#: apps/openhouse-updater/ui.cpp:826
-#: apps/openhouse-updater/ui.cpp:898
+#: apps/openhouse-updater/ui.cpp:829
+#: apps/openhouse-updater/ui.cpp:901
 msgid "Restarting"
 msgstr "再起動中"
 
-#: apps/openhouse-updater/ui.cpp:829
+#: apps/openhouse-updater/ui.cpp:832
 #, c-format
 msgid "Update to %s"
 msgstr "%s に更新"
 
-#: apps/openhouse-updater/ui.cpp:833
+#: apps/openhouse-updater/ui.cpp:836
 #, c-format
 msgid "firmware %s"
 msgstr "ファームウェア %s"
 
-#: apps/openhouse-updater/ui.cpp:895
+#: apps/openhouse-updater/ui.cpp:898
 msgid "Waiting for the device to be turned on, please turn it on!"
 msgstr "デバイスの電源が入るのを待っています。電源を入れてください！"
 
-#: apps/openhouse-updater/ui.cpp:897
+#: apps/openhouse-updater/ui.cpp:900
 msgid "Checking the firmware"
 msgstr "ファームウェアを確認中"
 
-#: apps/openhouse-updater/ui.cpp:899
+#: apps/openhouse-updater/ui.cpp:902
 msgid "Turn on the device to verify the update"
 msgstr "更新を確認するため、デバイスの電源を入れてください"
 
-#: apps/openhouse-updater/ui.cpp:902
+#: apps/openhouse-updater/ui.cpp:905
 msgid "Off, turn it on to check"
 msgstr "電源オフ、確認するには電源を入れてください"
 
-#: apps/openhouse-updater/ui.cpp:903
+#: apps/openhouse-updater/ui.cpp:906
 msgid "Off, turn it on to update"
 msgstr "電源オフ、更新するには電源を入れてください"
 
-#: apps/openhouse-updater/ui.cpp:905
+#: apps/openhouse-updater/ui.cpp:908
 msgid "Update is required to use it with this version of openhouse. Update it"
 msgstr "このバージョンの openhouse で使用するには更新が必要です。更新してください"
 
-#: apps/openhouse-updater/ui.cpp:908
+#: apps/openhouse-updater/ui.cpp:911
 #, c-format
 msgid "radio %d, slot %d"
 msgstr "無線機 %d、スロット %d"
 
-#: apps/openhouse-updater/ui.cpp:909
+#: apps/openhouse-updater/ui.cpp:912
 #, c-format
 msgid "slot %d"
 msgstr "スロット %d"
 
-#: apps/openhouse-updater/ui.cpp:1059
+#: apps/openhouse-updater/ui.cpp:1062
 msgid "Updated, restarting"
 msgstr "更新完了、再起動中"
 
-#: apps/openhouse-updater/ui.cpp:1062
+#: apps/openhouse-updater/ui.cpp:1065
 msgid "Update available: update it on its own page"
 msgstr "更新あり：個別ページで更新してください"
 
-#: apps/openhouse-updater/ui.cpp:1063
+#: apps/openhouse-updater/ui.cpp:1066
 msgid "Update available: plug it in here to update it"
 msgstr "更新あり：ここに差し込んで更新してください"
 
-#: apps/openhouse-updater/ui.cpp:1069
+#: apps/openhouse-updater/ui.cpp:1072
 #, c-format
 msgid "Repeater %s"
 msgstr "リピーター %s"
 
-#: apps/openhouse-updater/ui.cpp:1072
+#: apps/openhouse-updater/ui.cpp:1075
 msgid "Retry"
 msgstr "再試行"

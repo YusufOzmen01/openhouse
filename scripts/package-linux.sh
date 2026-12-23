@@ -33,7 +33,7 @@ for package in glfw systemd; do
 done
 find "$out/lh-licenses" -xtype l -delete  # a link whose target wasn't there
 # Every app stands alone (liblh's code is built in); none keeps the build directory as its RUNPATH.
-for app in lhtool lhcapture lhviz lhsession openhouse-viewer openhouse-overlay doorman-dongle-manager openhouse-updater openhouse-basestations; do
+for app in lhtool lhcapture lhviz lhsession openhouse-viewer openhouse-overlay doorman-dongle-manager openhouse-updater openhouse-basestations openhouse-headpose; do
   cp "$build/$app" "$out/apps/"
   strip "$out/apps/$app"
   patchelf --remove-rpath "$out/apps/$app"

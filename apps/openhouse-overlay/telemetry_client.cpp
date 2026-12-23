@@ -60,7 +60,8 @@ uint64_t TelemetryClient::SendCommand(const std::string& text) {
   if (!j.is_object()) return 0;
   const uint64_t id = nextCommand_++;
   j["type"] = "command";
-  j["id"] = id;
+  // Zero is reserved for background touch-map lease renewals.
+  j["id"] = j.value("cmd", "") == "fingerDiag" ? 0ull : id;
   const std::string line = j.dump() + "\n";
   // Loopback and short: it goes at once (a full send buffer drops it, as a lost reply would).
   if (net::SendSome(socket_, line.data(), line.size()) != long(line.size())) return 0;
@@ -121,25 +122,10 @@ void TelemetryClient::Handle(const std::string& line) {
       Device x;
       x.serial = d.value("serial", "");
       x.role = d.value("role", "");
-      x.controllerType = d.value("controllerType", "");
       x.name = lh::telemetry::TrackerDisplayName(j, x.serial);   // trackers from the overlay, any device from its dongle
-      x.model = d.value("model", "");
-      x.hand = d.value("hand", "");
-      x.state = d.value("state", "");
-      x.primary = d.value("primary", "");
-      x.connected = d.value("connected", false);
-      x.enabled = d.value("enabled", true);
-      x.imuDisabled = d.value("imuDisabled", false);
-      x.charging = d.value("charging", false);
-      x.valid = d.value("valid", false);
-      if (const auto b = d.find("battery"); b != d.end() && b->is_number()) x.battery = b->get<int>();
-      x.p = Array<3>(d.value("p", json()), x.p);
-      x.v = Array<3>(d.value("v", json()), x.v);
-      x.q = Array<4>(d.value("q", json()), x.q);
-      for (const auto& b : d.value("bases", json::array())) x.bases.push_back(b.get<std::string>());
-      for (const auto& c : d.value("coverage", json::array()))
-        x.coverage.push_back({c.value("base", ""), c.value("frames", 0), c.value("sensors", 0.0)});
-      if (const auto in = d.find("input"); in != d.end() && in->is_object()) {
+      const auto sensors = d.value("indexSensors", json::object());
+      x.indexController = sensors.value("index", false);
+      if (const auto in = sensors.find("input"); in != sensors.end() && in->is_object()) {
         x.input.present = true;
         x.input.rawFingers = Array<4>(in->value("rawFingers", json()), x.input.rawFingers);
         x.input.fingers = Array<4>(in->value("fingers", json()), x.input.fingers);
@@ -155,7 +141,7 @@ void TelemetryClient::Handle(const std::string& line) {
         x.input.touches = in->value("touches", 0);
         x.input.clicks = in->value("clicks", 0);
       }
-      if (const auto fd = d.find("fingerDiag"); fd != d.end() && fd->is_object()) {
+      if (const auto fd = sensors.find("fingerDiag"); fd != sensors.end() && fd->is_object()) {
         x.fingerDiag.present = true;
         x.fingerDiag.mode = fd->value("mode", "off");
         x.fingerDiag.active = fd->value("active", false);
@@ -173,8 +159,26 @@ void TelemetryClient::Handle(const std::string& line) {
           x.fingerDiag.stickRawX = (*sr)[0].get<int>();
           x.fingerDiag.stickRawY = (*sr)[1].get<int>();
         }
-        x.fingerDiag.lastAction = fd->value("lastAction", "");
+
       }
+      x.model = d.value("model", "");
+      x.hand = d.value("hand", "");
+      x.state = d.value("state", "");
+      x.primary = d.value("primary", "");
+      x.connected = d.value("connected", false);
+      x.enabled = d.value("enabled", true);
+      x.imuDisabled = d.value("imuDisabled", false);
+      x.holdCovered = d.value("holdCovered", true);
+      x.holdLeft = d.value("holdLeft", 0.0);
+      x.charging = d.value("charging", false);
+      x.valid = d.value("valid", false);
+      if (const auto b = d.find("battery"); b != d.end() && b->is_number()) x.battery = b->get<int>();
+      x.p = Array<3>(d.value("p", json()), x.p);
+      x.v = Array<3>(d.value("v", json()), x.v);
+      x.q = Array<4>(d.value("q", json()), x.q);
+      for (const auto& b : d.value("bases", json::array())) x.bases.push_back(b.get<std::string>());
+      for (const auto& c : d.value("coverage", json::array()))
+        x.coverage.push_back({c.value("base", ""), c.value("frames", 0), c.value("sensors", 0.0)});
       s.devices.push_back(std::move(x));
     }
     for (const auto& r : j.value("receivers", json::array())) {
@@ -208,6 +212,7 @@ void TelemetryClient::Handle(const std::string& line) {
         r.hearsMainRssi = p.value("hearsMainRssi", 0); r.heardRssi = p.value("heardRssi", 0);
         x.repeaters.push_back(std::move(r));
       }
+      x.compat = d.value("compat", false); x.usbMode = d.value("usbMode", -1);
       x.relaying = d.value("relaying", false); x.uselessFor = d.value("uselessFor", 0); x.state = d.value("state", -1);
       x.repeaterId = d.value("repeaterId", 0); x.main = d.value("main", ""); x.mainBase = d.value("mainBase", "");
       x.following = d.value("following", false); x.mainRssi = d.value("mainRssi", 0);
@@ -222,6 +227,7 @@ void TelemetryClient::Handle(const std::string& line) {
     r.id = j.value("id", 0ull);
     r.ok = j.value("ok", false);
     r.error = j.value("error", "");
+    if (!r.id && r.ok) return;
     replies_.push_back(std::move(r));
     if (replies_.size() > 256) replies_.erase(replies_.begin());
   }

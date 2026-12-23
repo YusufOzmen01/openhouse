@@ -27,6 +27,7 @@ constexpr uint8_t kInfo = 0x01, kBootloader = 0x10, kReset = 0x12, kClearCrash =
                   kGetName = 0x35, kListEntry = 0x46, kForgetEntry = 0x48, kNameEntry = 0x49, kHome = 0x36, kRepeaters = 0x3C, kSatStatus = 0x3D, kRelayStats = 0x3E, kRole = 0x3F;
 constexpr size_t kNameMax = 59;  // what the dongle keeps (link.c DML_NAME_MAX): 43 from 0x003B (its pairing list)
 size_t NameMax(int firmware) { return firmware >= 0x003B ? 43 : kNameMax; }
+constexpr uint8_t kCompat = 0x4E;   // compatibility mode, USB fail-safe (fw 0x005A+)
 constexpr uint8_t kKeep = 0xFF;   // 0x2D, 0x3F: read, change nothing
 /* A 0x22 scan request is dropped occasionally, with no reply at all: retry each half
    of a sweep, with a gap so the retry does not land in the same busy radio cycle. */
@@ -295,8 +296,9 @@ void Dongle::Poll(double now) {
         auto& s = state_.slots[i];
         s.used = e[0] & 1;
         const bool wasActive = s.active;
-        s.active = (e[0] & 2) != 0;
-        s.key = (e[0] >> 2) & 7;
+        // An unpaired slot: nothing there. Firmware before 0x005C kept it active with its old device's key.
+        s.active = s.used && (e[0] & 2) != 0;
+        s.key = s.used ? (e[0] >> 2) & 7 : 0;
         // Turned on again: it's asked who it is again. Its tries may have run out while it was on before
         // (the driver running, a weak link), and the slot stayed unnamed until the dongle was replugged.
         if (s.active && !wasActive && s.id.serial.empty()) { identTried_[i] = 0; configTried_[i] = 0; configNext_[i] = 0; }
@@ -352,6 +354,16 @@ void Dongle::Poll(double now) {
       state_.crashCount = Rd32(d + 28);
       state_.crashType = Rd32(d + 32);
       state_.crashPc = Rd32(d + 36);
+    }
+    if (state_.firmware >= 0x005A) {
+      const uint8_t keep = kKeep;
+      if (Command(kCompat, &keep, 1, &r)) {
+        std::lock_guard lock(mutex_);
+        state_.compat = r.data[0] != 0;
+        state_.usbMode = r.data[1];
+        state_.slotsLive = r.data[2];
+        state_.failsafeWhy = r.data[3];
+      }
     }
     for (int first = 0; first < kSlots; first += 6) {   // 6 slots per reply
       const uint8_t arg = uint8_t(first);
@@ -762,6 +774,7 @@ void Dongle::PollRepeater(double now) {
     state_.netBase = Rd32(r.data.data() + 6);
     state_.satMask = r.data[10];
     state_.repeaterEnabled = r.data[12] != 0;
+    state_.ledAlwaysOn = state_.firmware >= 0x0059 && r.data[13] != 0;
   }
   RepCounters c;
   c.t = now;
@@ -929,6 +942,24 @@ void Dongle::SetRepeaterMode(bool on, Done done) {
       nextRepeater_ = 0;   // its role again at once
     }
     if (done) done(true, on ? "Repeater mode on" : "Repeater mode off");
+  });
+}
+
+void Dongle::SetLedAlwaysOn(bool on, Done done) {
+  if (fake_) {
+    { std::lock_guard lock(mutex_); state_.ledAlwaysOn = on; }
+    if (done) done(true, on ? "LED always on" : "LED auto-dim after 60 s");
+    return;
+  }
+  Queue([=, this] {
+    const uint8_t a = on ? 1 : 0;
+    Reply r;
+    if (!Command(0x4D, &a, 1, &r)) { if (done) done(false, "the dongle refused it (update its firmware)"); return; }
+    {
+      std::lock_guard lock(mutex_);
+      state_.ledAlwaysOn = r.data[0] != 0;
+    }
+    if (done) done(true, on ? "LED always on" : "LED auto-dim after 60 s");
   });
 }
 
@@ -1102,6 +1133,38 @@ void Dongle::PowerOff(int slot, Done done) {
     const uint8_t a[2 + 7] = {uint8_t(slot), 7, 'P', 0x9f, 4, 'o', 'f', 'f', '!'};
     const bool ok = Command(kDown, a, sizeof a, nullptr);
     if (done) done(ok, ok ? lh::i18n::Fmt(TR("Power off sent to slot %d"), slot) : TR("the dongle didn't answer"));
+  });
+}
+
+void Dongle::PowerOffAll(Done done) {
+  std::vector<int> on;
+  {
+    std::lock_guard lock(mutex_);
+    for (int i = 0; i < kSlots; ++i) if (state_.slots[i].active) on.push_back(i);
+  }
+  if (on.empty()) { if (done) done(true, TR("Nothing is on")); return; }
+  Queue([=, this] {
+    int sent = 0;
+    for (int slot : on) {
+      const uint8_t a[2 + 7] = {uint8_t(slot), 7, 'P', 0x9f, 4, 'o', 'f', 'f', '!'};
+      sent += Command(kDown, a, sizeof a, nullptr);
+    }
+    if (done) done(sent > 0, sent ? lh::i18n::Fmt(TR("Turning off %d devices"), sent) : TR("the dongle didn't answer"));
+  });
+}
+
+void Dongle::SetCompat(bool on, Done done) {
+  if (fake_) {
+    { std::lock_guard lock(mutex_); state_.compat = on; state_.usbMode = on ? 1 : 0; state_.slotsLive = on ? 4 : 10; }
+    if (done) done(true, on ? TR("Compatibility Mode on") : TR("Compatibility Mode off"));
+    return;
+  }
+  Queue([=, this] {
+    const uint8_t a = on ? 1 : 0;
+    Reply r;
+    if (!Command(kCompat, &a, 1, &r)) { if (done) done(false, TR("the dongle refused it (update its firmware)")); return; }
+    { std::lock_guard lock(mutex_); state_.compat = r.data[0] != 0; }
+    if (done) done(true, on ? TR("Compatibility Mode on, the dongle restarts") : TR("Compatibility Mode off, the dongle restarts"));
   });
 }
 
@@ -1585,6 +1648,13 @@ DongleManager::DongleManager() {
       st.pairMax = 16;
       st.syncMode = plain ? 0 : k == 1 ? 1 : 2;
       st.syncRank = k - 1;
+      // OPENHOUSE_DONGLE_FAKE_USB=compat|failsafe (testing): compatibility mode on, or the first radio in the USB fail-safe
+      if (const char* usb = std::getenv("OPENHOUSE_DONGLE_FAKE_USB")) {
+        st.firmware = 0x005A;
+        st.usbMode = 0; st.slotsLive = 10;
+        if (std::string(usb) == "compat") { st.compat = true; st.usbMode = 1; st.slotsLive = 4; }
+        if (std::string(usb) == "failsafe" && k == 1) { st.usbMode = 2; st.failsafeWhy = 1; }
+      }
       for (int i = 0; i < (plain ? 6 : (k * 3) % 5); ++i) {
         auto& sl = st.slots[i];
         sl.used = true;

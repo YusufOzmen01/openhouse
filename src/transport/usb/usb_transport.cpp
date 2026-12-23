@@ -586,8 +586,18 @@ void UsbTransport::CompleteSetup(Open& o, bool supportsVersioning) {
                            &o.info.configJson, &error)) {
         Log(LogLevel::Info, "%s: read device config (%lu bytes) in %.0f ms\n", o.info.serial.c_str(), (unsigned long)o.info.configJson.size(),
                 (HostNow() - t0) * 1000);
-        std::lock_guard lock(configMutex_);
-        sessionConfigs_[o.info.serial] = o.info.configJson;
+        {
+          std::lock_guard lock(configMutex_);
+          sessionConfigs_[o.info.serial] = o.info.configJson;
+        }
+        // SteamVR's cache follows the device, as the stock driver keeps it: the fallbacks above, the
+        // Doorman attach and the watchdog read it.
+        if (opts_.saveSteamConfig) {
+          bool warn = false;
+          const std::string note = DescribeCachedConfig(
+              o.info.serial, KeepSteamConfig(opts_.steamLighthouseConfigDir, o.info.serial, o.info.configJson), &warn);
+          if (!note.empty()) Log(warn ? LogLevel::Warn : LogLevel::Info, "%s\n", note.c_str());
+        }
       } else {
         Log(LogLevel::Warn, "%s: device config unavailable (%s); using SteamVR's cached copy\n", o.info.serial.c_str(), error.c_str());
       }
@@ -674,7 +684,7 @@ std::vector<UsbTransport::Receiver> UsbTransport::Receivers() const {
       r.linked = st.active; r.kBytesPerSec = st.kBytesPerSec; r.framesPerSec = st.framesPerSec;
       r.lossPercent = st.lossPercent; r.dropsPerSec = st.dropsPerSec;
       r.rssiDongle = st.rssiDongle; r.rssiDevice = st.rssiDevice; r.devicesOnDongle = st.devicesOnDongle;
-      r.paired = st.used;
+      r.paired = st.used; r.off = st.off;
       r.name = st.name; r.keepsName = st.haveName;
       r.firmware = st.dongleFirmware; r.radio = st.radio; r.firmwareOld = st.dongleOld; r.radioOld = st.radioOld;
       r.viaRepeaterPerSec = st.viaRepeaterPerSec; r.viaRepeaterPercent = st.viaRepeaterPercent;
@@ -762,6 +772,7 @@ void UsbTransport::PumpDoorman(double now) {
             f.serial, sink_, &decoder_, &capture_, &nextEp_, opts_.steamLighthouseConfigDir,
             [this](LogLevel level, const std::string& text) { Log(level, "%s\n", text.c_str()); }, &doormanCarriers_);
         dongle->SetAutoRadioUpdate(opts_.autoRadioUpdate);
+        dongle->SetSaveSteamConfig(opts_.saveSteamConfig);
         const auto bySerial = [](const auto& a, const auto& b) { return a->Serial() < b->Serial(); };
         dongles.insert(std::upper_bound(dongles.begin(), dongles.end(), dongle, bySerial), dongle);
         std::lock_guard lock(doormanMutex_);
@@ -1517,28 +1528,6 @@ bool UsbTransport::SetFingerDiagnosticMode(const std::string& serial, const std:
   return true;
 }
 
-bool UsbTransport::RunFingerConsoleAction(const std::string& serial, const std::string& action, std::string* error) {
-  std::string cmd, label;
-  if (action == "fingers_save_cal") { cmd = "fingers save_cal"; label = "Saved finger calibration"; }
-  else if (action == "fingers_clear_cal") { cmd = "fingers clear_cal"; label = "Cleared finger calibration"; }
-  else if (action == "trackpad_save_cal") { cmd = "trackpad save_cal"; label = "Saved trackpad calibration"; }
-  else if (action == "trackpad_clear_cal") { cmd = "trackpad clear_cal"; label = "Cleared trackpad calibration"; }
-  else if (action == "controller_adc") { cmd = "controller"; label = ""; }
-  else {
-    if (error) *error = "unsupported console action " + action;
-    return false;
-  }
-  std::lock_guard lock(diagMutex_);
-  if (stop_ || diagStop_) {
-    if (error) *error = "transport stopped";
-    return false;
-  }
-  if (diagActions_.size() < 16) diagActions_.push_back({serial, cmd, label});
-  EnsureDiagThreadLocked();
-  diagCv_.notify_all();
-  return true;
-}
-
 std::map<std::string, FingerDiagState> UsbTransport::FingerDiagnostics() const {
   std::lock_guard lock(diagMutex_);
   return fingerDiags_;
@@ -1686,12 +1675,12 @@ void UsbTransport::DiagMain() {
   for (;;) {
     std::string wantSerial, wantMode;
     double leaseUntil = 0.0;
-    std::vector<PendingConsoleAction> actions;
+
     bool stopping = false;
     {
       std::unique_lock lock(diagMutex_);
       const double now = HostNow();
-      if (!diagStop_ && !stop_ && diagActions_.empty() && activeMode == "off" &&
+      if (!diagStop_ && !stop_ && activeMode == "off" &&
           (diagWantedMode_ == "off" || now >= diagLeaseUntil_)) {
         diagCv_.wait_for(lock, std::chrono::milliseconds(500));
       }
@@ -1699,7 +1688,7 @@ void UsbTransport::DiagMain() {
       wantSerial = diagWantedSerial_;
       wantMode = diagWantedMode_;
       leaseUntil = diagLeaseUntil_;
-      actions.swap(diagActions_);
+
     }
 
     if (stopping) {
@@ -1712,29 +1701,6 @@ void UsbTransport::DiagMain() {
     if (wantMode != "off" && now >= leaseUntil) {
       std::lock_guard lock(diagMutex_);
       if (now >= diagLeaseUntil_) wantMode = diagWantedMode_ = "off";
-    }
-
-    for (const auto& act : actions) {
-      const bool pauseStream = activeMode != "off" && activeSerial == act.serial;
-      if (pauseStream) {
-        sendLine(activeSerial, "fingers debug_" + activeMode);
-        platform::SleepFor(std::chrono::milliseconds(40));
-        std::string flush;
-        drainChunks(act.serial, 20, &flush);
-      }
-      const bool ok = sendLine(act.serial, act.cmd);
-      platform::SleepFor(std::chrono::milliseconds(120));
-      std::string reply;
-      drainChunks(act.serial, 24, &reply);
-      {
-        std::lock_guard lock(diagMutex_);
-        auto& st = fingerDiags_[act.serial];
-        finger_console::ParseControllerAdc(reply, &st);
-        if (!act.label.empty()) st.lastAction = ok ? act.label : ("Failed: " + act.label);
-      }
-      if (pauseStream) {
-        sendLine(activeSerial, "fingers debug_" + activeMode);
-      }
     }
 
     if (activeMode != "off" && (wantMode != activeMode || wantSerial != activeSerial)) {

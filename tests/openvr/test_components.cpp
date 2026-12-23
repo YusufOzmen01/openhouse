@@ -6,6 +6,7 @@
 #include "openvr/hand_skeleton.hpp"
 #include "openvr/raw_alignment.hpp"
 #include "openvr/steam_rooms.hpp"
+#include "openvr/vrchat_calibration.hpp"
 #include "runtime/room_map.hpp"
 #include <fstream>
 #include <set>
@@ -1335,6 +1336,35 @@ TEST(HandSkeletonTest, StickRightMovesThumbRight) {
     EXPECT_GT(tipX(1, controller) - tipX(-1, controller), 0.005f) << (controller ? "with" : "without") << " controller";
 }
 
+// The experimental hand: open neighbours fan apart (the index one way, the pinky the other), a fist
+// doesn't, a pointing index stays beside its curled neighbour; the stock hand doesn't splay at all.
+TEST(HandSkeletonTest, ExperimentalFingersSplay) {
+  const char* file = std::getenv("LH_HAND_POSES");
+  if (!file) GTEST_SKIP() << "set LH_HAND_POSES to Valve's installed vr_glove_right_poses.glb";
+  lh::openvr::HandSkeleton hand;
+  std::string error;
+  ASSERT_TRUE(hand.Load(file, false, &error)) << error;
+  hand.SetExperimental(true);
+  auto settle = [&](double i, double m, double r, double p) {
+    lh::ControllerInput in;
+    in.fingerIndex = i; in.fingerMiddle = m; in.fingerRing = r; in.fingerPinky = p;
+    for (int k = 0; k < 400; ++k) hand.Update(in, 0.011);
+  };
+  settle(0, 0, 0, 0);
+  EXPECT_LT(hand.Splay(0), -0.05f);
+  EXPECT_GT(hand.Splay(3), 0.1f);
+  settle(1, 1, 1, 1);
+  for (int f = 0; f < 4; ++f) EXPECT_NEAR(hand.Splay(f), 0, 0.01) << f;
+  settle(0, 1, 1, 1);
+  EXPECT_GT(hand.Splay(0), -0.03f);  // pointing: straight
+  // every bone stays a unit rotation, with and without the controller
+  for (bool controller : {true, false})
+    for (const auto& b : hand.Current(controller)) {
+      const auto& q = b.orientation;
+      EXPECT_NEAR(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z, 1, 1e-3);
+    }
+}
+
 // settings.json "lostGraceMs": a lost controller or tracker stays valid on SteamVR that long (a wand
 // that reacquires in 46 ms no longer blinks out), then is hidden; with 0 (the default) at once.
 // Elsewhere, with "hideLostDevices" off, and the headset, it is always held.
@@ -1384,4 +1414,70 @@ TEST(StockHmd, FindsTheHeadsetAmongUsbDevices) {
   EXPECT_EQ(which, "28de:2000 Index HMD");
   EXPECT_EQ(maybe, std::vector<std::string>{"LHR-00000002"});
   EXPECT_EQ(HeadsetIn(devices, nullptr, nullptr), Presence::Yes);
+}
+
+// VRChat's IK debug log, as it writes it: the moment the pose is confirmed, the slots, the real height.
+TEST(VrchatCalibration, ReadsTheLog) {
+  using namespace lh::openvr;
+  VrchatCalibration c;
+  EXPECT_FALSE(ParseVrchatLine("2026.12.18 19:03:11 Debug      -  [Behaviour] OnPlayerJoined", c));
+  EXPECT_TRUE(ParseVrchatLine("2026.12.18 19:03:11 Debug      -  [VRCTrackingManager] [IK Debug Log] Calibrating trackers...", c));
+  EXPECT_TRUE(c.calibrating);
+  EXPECT_TRUE(ParseVrchatLine("2026.12.18 19:03:11 Debug      -  [VRCTrackingSteam] [IK Debug Log] [Steam] Avatar calibration for tracker: "
+                              "LHR-1D16CE29 as 13 (primary)", c));
+  EXPECT_TRUE(ParseVrchatLine("2026.12.18 19:03:11 Debug      -  [VRCTrackingSteam] [IK Debug Log] [Steam] Avatar calibration for tracker: "
+                              "LHR-1417B19F as 11 (primary)", c));
+  EXPECT_EQ(c.slots.at("LHR-1D16CE29"), 13);
+  EXPECT_EQ(VrchatSlotRole(13), lh::BodyRole::Waist);
+  EXPECT_EQ(VrchatSlotRole(11), lh::BodyRole::LeftFoot);
+  EXPECT_EQ(VrchatSlotRole(12), lh::BodyRole::RightFoot);
+  EXPECT_FALSE(VrchatSlotRole(20));
+  EXPECT_TRUE(ParseVrchatLine("2026.12.18 19:03:11 Debug      -  [VRCTrackingManager] [IK Debug Log] Changed player height... "
+                              "tracking scale:0.7169475 eye height:1.645867", c));
+  EXPECT_NEAR(c.eyeHeight, 1.645867, 1e-6);
+}
+
+// The watcher: an old log is read from its end; a calibration's slots come out once they stop.
+TEST(VrchatCalibration, FollowsTheNewestLog) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "lh_vrchat_log_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+#ifdef _WIN32
+  _putenv_s("USERPROFILE", (dir / "home").string().c_str());
+  const fs::path logs = dir / "home" / "AppData" / "LocalLow" / "VRChat" / "VRChat";
+#else
+  setenv("HOME", (dir / "home").c_str(), 1);
+  const fs::path logs = dir / "home" / ".local/share/Steam/steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
+#endif
+  fs::create_directories(logs);
+  {
+    std::ofstream old(logs / "output_log_2026-12-18_18-54-07.txt");
+    old << "x [IK Debug Log] Changed player height... tracking scale:1 eye height:1.70\n";
+    old << "x [IK Debug Log] Calibrating trackers...\n";  // an old one: not this session's
+  }
+  lh::openvr::VrchatLogWatcher w;
+  auto e = w.Poll(0);
+  EXPECT_TRUE(w.Found());
+  EXPECT_FALSE(e.calibrating);
+  EXPECT_NEAR(e.eyeHeight, 1.70, 1e-9);
+  {
+    std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
+    more << "x [IK Debug Log] Calibrating trackers...\n";
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 12 (primary)\n";
+  }
+  e = w.Poll(1);
+  EXPECT_TRUE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_TRUE(e.slots.empty());
+  {
+    // confirmed: the parts again, then tracking restored
+    std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 11 (primary)\n";
+    more << "x [IK Debug Log] Restore tracking...\n";
+  }
+  e = w.Poll(2);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots.at("LHR-0AC3E7C8"), 11);
+  fs::remove_all(dir);
 }

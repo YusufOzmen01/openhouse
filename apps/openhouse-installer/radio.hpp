@@ -72,6 +72,7 @@ struct WiredDevice {
   uint16_t pid = 0;
   RadioModel model;
   uint32_t radioVersion = 0;  // not readable over USB: 0
+  bool bootloader = false;    // left in its nRF52 bootloader (28de:2301): no hardware id, so the user picks the type
 };
 std::vector<WiredDevice> FindWiredDevices();
 fs::path WatchmanUpdateTool(const fs::path& steamvr);
@@ -113,13 +114,19 @@ struct DoormanDongleInfo {
   bool IndexRadio() const { const auto* b = Board(); return b && b->indexRadio; }
   bool NekoRadio() const { const auto* b = Board(); return b && b->nekoRadio; }
   bool NekoSync() const { const auto* b = Board(); return b && b->nekoSync; }   // the synced receiver's build
+  bool Tundra() const { const auto* b = Board(); return b && b->tundra; }       // a Tundra receiver's build
   // Either single-image (valve-serial) radio build: flashed and restored the same way (through Valve's bootloader).
   bool SingleImageRadio() const { return IndexRadio() || NekoRadio(); }
   // One from before their bank build: it needs the bank build's install whatever its version says.
   bool ValveSingleImage() const { return SingleImageRadio() && !Banked(); }
 };
 std::vector<DoormanDongleInfo> FindDoormanDongles();
-bool RebootToBootloader(const DoormanDongleInfo& d);  // its UF2 drive appears (Nordic DFU boards: its serial port)
+bool RebootToBootloader(const DoormanDongleInfo& d);
+// Compatibility mode and the USB fail-safe (0x4E, firmware 0x005A+). mode: 0 all interfaces, 1 compatibility mode,
+// 2 the fail-safe (its USB controller couldn't keep it); interfaces: how many the system lists for it now.
+struct DongleUsb { bool answered = false, compat = false; int mode = -1, interfaces = 0; };
+DongleUsb ReadDongleUsb(const DoormanDongleInfo& d);
+bool SetDongleCompat(const DoormanDongleInfo& d, bool on);   // it restarts  // its UF2 drive appears (Nordic DFU boards: its serial port)
 // One slot of a Doorman Dongle: paired or not, its device on or not, and the device (radio version,
 // model) when it's on and answers.
 struct DongleSlot {
@@ -163,6 +170,7 @@ struct NekoVrRadio {
   // it): it counts toward its receiver, but can't be flashed until it answers.
   enum class State { NekoVr, Valve, Bootloader, Doorman, Busy } state = State::NekoVr;
   std::string hub;          // the receiver's hub: radios group by it
+  bool tundra = false;     // the hub is a Tundra receiver's (lh::dfu::TundraHub): its own page and build
   int port = 0;             // its hub port: the radio's number
   std::string serial;       // its USB serial: Valve's (28DE:2102 or 2104, flashed by it) or the Doorman dongle's
   DoormanDongleInfo dongle; // Doorman: its firmware, and how it restarts into the bootloader

@@ -25,6 +25,8 @@
 
 namespace lh {
 
+enum class BodyRole { None, Waist, LeftKnee, RightKnee, LeftFoot, RightFoot, Chest, LeftElbow, RightElbow, LeftHand, RightHand };
+
 struct Pose {
   std::array<double, 3> position{};                 // meters
   std::array<double, 4> orientation{1, 0, 0, 0};    // w, x, y, z
@@ -78,6 +80,7 @@ struct DevicePose {
   // output stage's prediction and smoothing) and its host time.
   std::array<double, 3> filterPosition{};
   double filterTime = 0;
+  double holdLeft = 0;          // s left of a covered hold (SetHoldCovered), 0 when not held
 };
 
 // Decoded controller and tracker inputs. A tracker power button reports systemClick.
@@ -113,7 +116,6 @@ struct FingerDiagState {
   int fsrTopAdc = 0;
   int fsrGripAdc = 0;
   int stickRawX = 0, stickRawY = 0;
-  std::string lastAction;     // last save_cal / clear_cal confirmation or error
 };
 
 // Which controller a Controller is (from its config); decides its inputs and profile.
@@ -135,6 +137,7 @@ struct DeviceInfo {
   bool connected = false;
   bool enabled = true;          // disabled devices are listed but ignored entirely
   bool imuDisabled = false;     // optical-only tracking (settings.json disableImuDevices)
+  bool holdCovered = true;      // kept when covered, with its group's hold on (settings.json holdCoveredExcept)
   std::optional<int> batteryPercent;
   bool charging = false;
   std::string configJson;       // full device JSON (empty for bases)
@@ -301,11 +304,26 @@ struct SessionOptions {
   // over-the-air updates (empty: none), and whether a radio too old to track with is updated on its own.
   std::string radioImageDir;
   bool autoRadioUpdate = false;
+  // Live USB: keep SteamVR's device config cache (steamConfigDir) for devices whose config was read, as the
+  // stock driver does: saved when missing, updated (old copy kept) when it differs.
+  bool saveSteamConfig = false;
   // 1.0 and 2.0 base stations together, from the start (SetMixedLight changes it). In a replay
   // it sorts the recorded LH1 pulses; the light modes are the recording's.
   MixedLightOptions mixedLight;
   // Replay: capture times (s, as replayFrom) at which that switch flips, as it did live.
   std::vector<double> replayMixedSwitch;
+  // Replay: one device's light dropped between two capture times (s, as replayFrom), as if covered.
+  struct HiddenLight {
+    std::string serial;
+    double from = 0, to = 0;
+  };
+  std::vector<HiddenLight> replayHideLight;
+  // A partial cover: the hidden devices keep the light of these sensors (a blanket leaving part of one out).
+  std::vector<int> replayHideKeepSensors;
+  // Replay: the body calibration asked at these capture times (s), as when it happened live (VRChat's, the button).
+  std::vector<double> replayCalibrateBody;
+  // Replay: a headset that isn't ours (SetHostHead), by host time (s), as the driver recorded it.
+  std::vector<std::pair<double, Pose>> replayHostHead;
 };
 
 class Session {
@@ -334,6 +352,38 @@ class Session {
   // (glide time constants, s; 0 = at once) and whether poses carry the acceleration for
   // the host to predict with. Defaults 0.06 s, 0.06 s, true.
   virtual void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) = 0;
+  // settings.json "holdCoveredTrackers"/"holdCoveredControllers": a tracker (or controller) that loses all light
+  // keeps a valid pose, held in place and turned by its gyro, for up to holdSeconds (the driver: no limit), and is
+  // reported as tracking (Running_OK) while it coasts and holds, since games freeze a tracker reported out
+  // of range. Off by default.
+  // With body, a covered chest, waist, knee or foot tracker (SetBodyRoles) also swings around the joint above it (the
+  // chest around the neck); with arms, a covered elbow tracker, hand tracker or controller does, sized by SetBodyHeight.
+  // One device left out of SetHoldCovered (lost when covered); saved in settings.json (holdCoveredExcept).
+  virtual void SetDeviceHoldCovered(const std::string& serial, bool hold) { (void)serial, (void)hold; }
+  virtual void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) {
+    (void)trackers; (void)controllers; (void)seconds; (void)body; (void)arms;
+  }
+  // Serial -> body role (tracker_roles.json), for SetHoldCovered's
+  // body and arms. A controller with none set is its left or right hand.
+  virtual void SetBodyRoles(const std::map<std::string, BodyRole>& roles) { (void)roles; }
+  // The host's headset when it isn't one of ours (a streamed headset under SteamVR), in the session frame (worldFromHead), or
+  // nullopt: the head for SetHoldCovered's chest and arm pivots when no lighthouse headset is live.
+  virtual void SetHostHead(const std::optional<Pose>& worldFromHead) { (void)worldFromHead; }
+  // The body height (the overlay's slider or measured standing), which scales the neck, shoulder and
+  // forearm lengths; <= 0 = 1.75 m.
+  virtual void SetBodyHeight(double metres) { (void)metres; }
+  // Measures the legs (hip joints, shin directions, bone lengths) for SetHoldCovered's body from the waist and feet
+  // standing straight and lit: now, or within 5 s once they hold still. reason goes in the log ("button", "VRChat").
+  // The session also does it by itself whenever they stand still for 2 s.
+  virtual void CalibrateBody(const std::string& reason) { (void)reason; }
+  // The last calibration as JSON ("" none), to keep across restarts; its version counts up with each new one.
+  virtual std::string BodyCalibration() const { return {}; }
+  virtual int BodyCalibrationVersion() const { return 0; }
+  virtual void LoadBodyCalibration(const std::string& json) { (void)json; }
+  // Body roles guessed from where the lit trackers are against the headset (ours or SetHostHead's), standing: the
+  // lowest pair the feet, then knees, waist, chest and elbows by height, left and right by the head's facing. Empty
+  // without a headset or trackers.
+  virtual std::map<std::string, BodyRole> GuessBodyRoles() const { return {}; }
   // Applied at once: devices that stop reading both kinds of base station go back to the
   // usual choice of light mode, and those that start go to LH2 mode to time the 2.0 stations.
   virtual void SetMixedLight(const MixedLightOptions& options) = 0;
@@ -352,6 +402,7 @@ class Session {
     std::string kind;            // "watchman" (Valve/HTC dongle) or "openhouse" (one slot of ours)
     int slot = -1;               // openhouse slot, -1 for a Watchman dongle
     bool paired = true;          // openhouse: a device is paired to the slot (empty slots are listed too)
+    bool off = false;            // openhouse: compatibility mode keeps the slot off (its pairing stays)
     bool linked = false;         // a device is talking through it now
     double kBytesPerSec = 0;     // payload from the device
     double framesPerSec = 0;     // reports (Watchman) or radio frames (openhouse)
@@ -441,11 +492,6 @@ class Session {
   virtual bool SetFingerDiagnosticMode(const std::string& serial, const std::string& mode, std::string* error = nullptr) {
     (void)serial; (void)mode;
     if (error) *error = "finger diagnostics unavailable";
-    return false;
-  }
-  virtual bool RunFingerConsoleAction(const std::string& serial, const std::string& action, std::string* error = nullptr) {
-    (void)serial; (void)action;
-    if (error) *error = "finger console unavailable";
     return false;
   }
   virtual std::map<std::string, FingerDiagState> FingerDiagnostics() const { return {}; }

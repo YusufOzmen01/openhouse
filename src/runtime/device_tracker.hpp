@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime/covered_imu.hpp"
 #include "lh/session.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
@@ -47,6 +48,7 @@ struct TrackerOutput {
   uint64_t updates = 0;
   Eigen::Vector3d filterPosition = Eigen::Vector3d::Zero();  // world, at filterTime (no prediction)
   double filterTime = 0;
+  double holdLeft = 0;  // s left of a covered hold (SetHoldDark), 0 when not held
 };
 
 class DeviceTracker {
@@ -69,6 +71,38 @@ class DeviceTracker {
   void SetHoldStill(bool on) {
     allowHold_ = on;
     if (!on) heldPose_.reset();
+  }
+  // Whether a covered device (the filter reset after 2 s without light, or on refused light) keeps a valid output, held in
+  // place and turned by the gyro with the carried calibration, for up to maxSeconds (opt-in, trackers).
+  // With slide, moved by the accelerometer just after a long rest (HoldDarkStep; slideCoveredDevices).
+  void SetHoldDark(bool on, double maxSeconds, bool slide = false) {
+    holdDark_ = on;
+    holdDarkFor_ = maxSeconds;
+    slide_ = slide;
+    if (!on) EndHoldDark("turned off");
+  }
+  // The covered hold's start pose and current held pose, or nothing when not held.
+  std::optional<std::pair<Eigen::Isometry3d, Eigen::Isometry3d>> CoveredHold() const {
+    if (!darkPose_) return std::nullopt;
+    return std::make_pair(darkStart_, *darkPose_);
+  }
+  // The last pose the light gave, while held: a hold starts a while after the light goes, the turn since is the gyro's.
+  std::optional<Eigen::Isometry3d> CoveredLastLit() const { return darkPose_ ? lastLit_ : std::nullopt; }
+  // Where the accelerometer has it (CoveredImu, from the last lit pose and speed), while held.
+  std::optional<Eigen::Vector3d> CoveredImuPosition() const {
+    if (!darkPose_ || !coveredImu_) return std::nullopt;
+    return coveredImu_->Pose().translation();
+  }
+  // Moves the held pose (the session's covered-leg estimate); the output and the light-back glide read it.
+  // A step over 5 cm, more than real motion makes in one update (a late pickup, a pivot changing), glides.
+  void MoveHeld(const Eigen::Vector3d& p) {
+    if (!darkPose_) return;
+    if ((p - darkPose_->translation()).norm() > 0.05) darkOffset_ -= p - darkPose_->translation();
+    slideFrom_.reset();  // one writer of the held position: no slide, nor the accelerometer, while the session moves it
+    heldMovedBySession_ = true;
+    restLength_ = 0;
+    darkPose_->translation() = p;
+    output_.worldFromImu.translation() = p + darkOffset_;  // the output holds darkPose_ while covered
   }
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
@@ -131,12 +165,17 @@ class DeviceTracker {
   void SyncRoom();
   void CheckHealth();
   TrackerOutput RawOutput() const;
-  void TrackStillness(const ImuSample&);
+  void TrackStillness(const ImuSample&, double dt);
   void UpdateOutput();
   void CollectKeyframe(const OpticalFrame& frame);
   void DropForeignSweeps(OpticalFrame* frame);
   double Now() const;
   void Log(std::string text) { logs_.push_back(id_ + ": " + text); }
+  void StartHoldDark(const char* kind);
+  void EndHoldDark(const std::string& why);
+  void HoldDarkStep(const ImuSample& sample, double dt, const Eigen::Vector3d& gyro);
+  void EndSlide(double now, bool rest);
+  Eigen::Vector3d ClampSlide(Eigen::Vector3d p) const;
 
   std::string id_;
   TrackedObjectModel model_;
@@ -266,9 +305,33 @@ class DeviceTracker {
   double lastOpticalTaken_ = -1e300, lastOpticalSeen_ = -1e300;
   bool holdStill_ = true, still_ = false, haveAccelMean_ = false;
   bool allowHold_ = true;  // SetHoldStill
-  Eigen::Vector3d accelMean_ = Eigen::Vector3d::Zero();
+  Eigen::Vector3d accelMean_ = Eigen::Vector3d::Zero(), accelSlow_ = Eigen::Vector3d::Zero();  // 20 ms and 0.5 s means
   std::optional<double> quietSince_;
   std::optional<Eigen::Isometry3d> heldPose_;
+  bool holdDark_ = false;     // SetHoldDark
+  double holdDarkFor_ = 10;   // s
+  std::optional<Eigen::Isometry3d> darkPose_;  // the covered device's held pose (SetHoldDark)
+  const char* darkKind_ = "covered";          // StartHoldDark's kind, for the log
+  Eigen::Isometry3d darkStart_ = Eigen::Isometry3d::Identity();  // the pose when the hold began
+  double darkSince_ = 0, darkTurn_ = 0, darkRested_ = 0;  // Now() at its start, turn (rad), time at rest (s)
+  Eigen::Vector3d darkBias0_ = Eigen::Vector3d::Zero(), darkBias_ = Eigen::Vector3d::Zero();  // carried gyro bias, and as learnt at rest
+  std::optional<Eigen::Vector3d> darkRate_;  // the held gyro's mean rate less darkBias_ (0.5 s)
+  // The accelerometer's estimate (CoveredImu): started when the light goes, from the last lit pose and speed; it
+  // places a held device (the session may move it instead).
+  std::unique_ptr<CoveredImu> coveredImu_;
+  std::optional<Eigen::Isometry3d> lastLit_;
+  Eigen::Vector3d lastLitVelocity_ = Eigen::Vector3d::Zero();
+  bool heldMovedBySession_ = false;
+  Eigen::Vector3d darkOffset_ = Eigen::Vector3d::Zero();  // what the output still lags darkPose_ by (MoveHeld)
+  double darkOffsetAt_ = 0;                                // Now() when it last decayed
+  bool slide_ = false;                // SetHoldDark
+  std::optional<double> restFrom_;    // Now() the current rest of the hold began
+  double restEnded_ = 0, restLength_ = 0;  // the last rest's end and length (s)
+  std::optional<double> slideFrom_;   // Now() the slide began
+  Eigen::Vector3d slideV_ = Eigen::Vector3d::Zero(), slideStart_ = Eigen::Vector3d::Zero();  // its velocity, and where it began
+  int darkRestarts_[4] = {};  // rest restarted by: gyro, accelerometer, saturated, turning
+  double darkAccelSq_ = 0;    // the accelerometer's squared deviation from accelSlow_, summed over
+  long darkSamples_ = 0;      // this many samples
 };
 
 }  // namespace lh::runtime

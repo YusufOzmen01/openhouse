@@ -32,8 +32,18 @@ class Ui {
   void Poll(double now);
   void Draw(float width, float height);
   void SaveSettings();
+  // Started for a dongle in its USB fail-safe (--failsafe): that dongle, or its receiver, picked.
+  void Focus(const std::string& serial) { focus_ = serial; }
 
  private:
+  std::string focus_;
+  // Compatibility mode (Firmware page) for these radios (one dongle, or a receiver's), and the USB fail-safe pop-up.
+  void UsbSection(const std::vector<std::shared_ptr<Dongle>>& dongles, const std::vector<DongleState>& states, bool receiver);
+  void FailsafePopup();
+  bool compatAsk_ = false;                 // open the "turn it on?" confirm on the Firmware page
+  std::set<std::string> failsafeAcked_;    // dongles or receivers (selection keys) whose fail-safe pop-up was answered
+  std::string failsafeKey_, failsafeName_; // the one the pop-up is about
+  bool failsafeCompat_ = false;              // it's in compatibility mode already: only moving it helps
   enum class Page { Overview, Slots, Paired, Radio, Channels, Timing, Repeater, Firmware, Testing, About };
   void Sidebar(float height);
   void StatusBar();

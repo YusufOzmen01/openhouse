@@ -5,6 +5,7 @@
 #include <cmath>
 #include <string>
 #include <vector>
+#include <Eigen/Core>
 #include "lh/session.hpp"
 
 namespace lh::openvr {
@@ -32,12 +33,6 @@ class HandSkeleton {
     stickDeadzone_ = std::isfinite(radius) ? std::clamp(radius, kMinStickDeadzone, 0.95f) : kMinStickDeadzone;
   }
   float StickDeadzone() const { return stickDeadzone_; }
-  // Personalized WithoutController Schlick bias per finger (index..pinky) and spring rate (1/s).
-  void SetFingerTuning(const std::array<float, 4>& fistBias, float smoothing) {
-    for (size_t i = 0; i < 4; ++i)
-      fistBias_[i] = std::isfinite(fistBias[i]) ? std::clamp(fistBias[i], 0.05f, 0.95f) : fistBias_[i];
-    fingerOmega_ = std::isfinite(smoothing) ? std::clamp(smoothing, 20.0f, 600.0f) : 250.0f;
-  }
   // The thumb is on the stick: touched, clicked, or deflected past `deadzone` (radially, as
   // SteamVR applies its deadzone to the stick's actions). With no deadzone, any deflection.
   static bool ThumbOnStick(const ControllerInput& input, float deadzone);
@@ -49,6 +44,20 @@ class HandSkeleton {
   // Stateless: the hand once settled on this input.
   Bones Evaluate(const ControllerInput& input, bool withController) const;
   const Bones& GripLimit() const { return grip_; }
+  // Experimental Index fingers (settings "experimentalIndexFingers"). The same sensors, read
+  // better: curls filtered against sensor noise without lag on fast moves, each joint closing
+  // at its own pace (the knuckle first, the fingertip last), a relaxed open hand where the
+  // pinky rests a little more curled than the index, the grip squeeze pressing the fingertips
+  // in, and splay estimated from which fingers are open: open neighbours fan apart, a finger
+  // next to a curled one stays beside it. Off: the stock hand.
+  void SetExperimental(bool on) { experimental_ = on; }
+  bool Experimental() const { return experimental_; }
+  // How far the fingers fan out, 1 by default (0 none, up to 2).
+  void SetSplayScale(float scale) { splayScale_ = std::isfinite(scale) ? std::clamp(scale, 0.f, 2.f) : 1.f; }
+  float SplayScale() const { return splayScale_; }
+  // The current splay of index..pinky (rad, toward the pinky side) and each finger's filtered curl.
+  float Splay(int finger) const { return state_.exSplay[std::clamp(finger, 0, 3)]; }
+  float FilteredCurl(int finger) const { return state_.exCurl[std::clamp(finger, 0, 3)]; }
 
  private:
   struct State {
@@ -65,6 +74,12 @@ class HandSkeleton {
     float fade = 1;
     float padX = 0, padY = 0, stickX = 0, stickY = 0;
     Bones thumbFrom{};
+    // Experimental fingers (UpdateExperimental)
+    bool exInit = false;
+    float exCurl[4] = {}, exSpeed[4] = {};       // filtered curl and its filtered rate (1/s)
+    float exJoint[4][3] = {}, exJointV[4][3] = {};  // closure of the knuckle, middle and end joint
+    float exSplay[4] = {}, exSplayV[4] = {};
+    float exSqueeze = 0, exSqueezeV = 0;
   };
   int ThumbState(const ControllerInput& input) const;
   Bones ThumbPose(const State& s, bool blended) const;
@@ -75,10 +90,16 @@ class HandSkeleton {
   State state_;
   bool indexFromTrigger_ = false;
   float stickDeadzone_ = kMinStickDeadzone;
-  std::array<float, 4> fistBias_{0.5f, 0.25f, 0.3f, 0.3f};
-  float fingerOmega_ = 250.0f;
   std::array<double, 4> orientation_{1, 0, 0, 0};
   bool haveOrientation_ = false;
   Bones Rest(const State& s) const;
+  void BuildRig();
+  void UpdateExperimental(const float fingers[4], float force, float dt);
+  void ExperimentalFingers(Bones& out, bool withController) const;
+  bool experimental_ = false;
+  float splayScale_ = 1;
+  bool rigOk_ = false;
+  // Each finger's splay axis, in its metacarpal's frame (positive turns it toward the pinky side).
+  std::array<Eigen::Vector3f, 4> splayAxis_{};
 };
 }

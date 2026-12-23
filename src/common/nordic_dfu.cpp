@@ -506,6 +506,19 @@ int NekoVrHubPort(uint16_t vid, uint16_t pid, const std::string& serial, std::st
 #endif
 }
 
+bool TundraHub(const std::string& hub) {
+#ifdef _WIN32
+  std::string id = hub;
+  for (auto& c : id) c = char(std::toupper(static_cast<unsigned char>(c)));
+  return id.rfind("USB\\VID_1A40&PID_0101", 0) == 0 || id.rfind("USB\\VID_0424&PID_2517", 0) == 0;
+#else
+  std::string v, p;
+  std::ifstream(std::filesystem::path(hub) / "idVendor") >> v;
+  std::ifstream(std::filesystem::path(hub) / "idProduct") >> p;
+  return (v == "1a40" && p == "0101") || (v == "0424" && p == "2517");
+#endif
+}
+
 std::vector<BootloaderPort> FindSerialPortsWithIdentity(uint16_t vid, uint16_t pid) {
   std::vector<BootloaderPort> out;
 #ifdef _WIN32

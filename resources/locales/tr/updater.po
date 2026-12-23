@@ -18,231 +18,231 @@ msgid "%s is missing next to the app"
 msgstr "%s uygulamanın yanında yok"
 
 #: apps/openhouse-updater/ui.cpp:407
-#: apps/openhouse-updater/ui.cpp:465
+#: apps/openhouse-updater/ui.cpp:467
 msgid "The dongle's firmware is missing next to the app"
 msgstr "Dongle'ın firmware'i uygulamanın yanında yok"
 
-#: apps/openhouse-updater/ui.cpp:554
+#: apps/openhouse-updater/ui.cpp:557
 msgid "the update didn't install; try again"
 msgstr "güncelleme yüklenmedi, bir daha dene"
 
-#: apps/openhouse-updater/ui.cpp:574
+#: apps/openhouse-updater/ui.cpp:577
 msgid "it didn't come back: unplug it and plug it back in"
 msgstr "geri gelmedi, çıkarıp tekrar tak"
 
-#: apps/openhouse-updater/ui.cpp:623
 #: apps/openhouse-updater/ui.cpp:626
+#: apps/openhouse-updater/ui.cpp:629
 msgid "Doorman Firmware Updater"
 msgstr "Doorman Güncelleyici"
 
-#: apps/openhouse-updater/ui.cpp:628
+#: apps/openhouse-updater/ui.cpp:631
 msgid "openhouse is running"
 msgstr "openhouse çalışıyor"
 
-#: apps/openhouse-updater/ui.cpp:628
+#: apps/openhouse-updater/ui.cpp:631
 msgid "openhouse isn't running"
 msgstr "openhouse çalışmıyor"
 
-#: apps/openhouse-updater/ui.cpp:645
+#: apps/openhouse-updater/ui.cpp:648
 msgid "< Dongles"
 msgstr "< Dongle'lar"
 
-#: apps/openhouse-updater/ui.cpp:655
+#: apps/openhouse-updater/ui.cpp:658
 msgid "Turn all your devices on first"
 msgstr "Önce bütün cihazlarını aç"
 
-#: apps/openhouse-updater/ui.cpp:656
+#: apps/openhouse-updater/ui.cpp:659
 msgid "Are you sure you want to update?"
 msgstr "Güncellemek istediğine emin misin?"
 
-#: apps/openhouse-updater/ui.cpp:698
+#: apps/openhouse-updater/ui.cpp:701
 #, c-format
 msgid "%d radio to update"
 msgid_plural "%d radios to update"
 msgstr[0] "Güncellenecek %d radyo"
 msgstr[1] "Güncellenecek %d radyo"
 
-#: apps/openhouse-updater/ui.cpp:698
+#: apps/openhouse-updater/ui.cpp:701
 msgid "Firmware up to date"
 msgstr "Yazılım güncel"
 
-#: apps/openhouse-updater/ui.cpp:700
+#: apps/openhouse-updater/ui.cpp:703
 #, c-format
 msgid "Firmware %s, update available"
 msgstr "Firmware %s, güncelleme var"
 
-#: apps/openhouse-updater/ui.cpp:700
+#: apps/openhouse-updater/ui.cpp:703
 #, c-format
 msgid "Firmware %s, up to date"
 msgstr "Firmware %s, güncel"
 
-#: apps/openhouse-updater/ui.cpp:702
+#: apps/openhouse-updater/ui.cpp:705
 #, c-format
 msgid "%d device to update"
 msgid_plural "%d devices to update"
 msgstr[0] "güncellenecek %d cihaz"
 msgstr[1] "güncellenecek %d cihaz"
 
-#: apps/openhouse-updater/ui.cpp:731
+#: apps/openhouse-updater/ui.cpp:734
 msgid "Dongle firmware: getting the dongle from openhouse..."
 msgstr "Dongle firmware'i: dongle openhouse'tan alınıyor..."
 
-#: apps/openhouse-updater/ui.cpp:733
+#: apps/openhouse-updater/ui.cpp:736
 msgid "Dongle firmware: updating"
 msgstr "Dongle firmware'i: güncelleniyor"
 
-#: apps/openhouse-updater/ui.cpp:736
+#: apps/openhouse-updater/ui.cpp:739
 msgid "Dongle firmware: restarting..."
 msgstr "Dongle firmware'i: yeniden başlıyor..."
 
-#: apps/openhouse-updater/ui.cpp:738
+#: apps/openhouse-updater/ui.cpp:741
 #, c-format
 msgid "Dongle update failed: %s"
 msgstr "Dongle güncellemesi olmadı: %s"
 
-#: apps/openhouse-updater/ui.cpp:740
+#: apps/openhouse-updater/ui.cpp:743
 #, c-format
 msgid "Dongle firmware %s (no firmware files next to the app)"
 msgstr "Dongle firmware'i %s (uygulamanın yanında firmware dosyası yok)"
 
-#: apps/openhouse-updater/ui.cpp:742
+#: apps/openhouse-updater/ui.cpp:745
 #, c-format
 msgid "Dongle firmware %s, update to %s"
 msgstr "Dongle firmware'i %s, %s sürümüne güncelle"
 
-#: apps/openhouse-updater/ui.cpp:744
-#: apps/openhouse-updater/ui.cpp:837
+#: apps/openhouse-updater/ui.cpp:747
+#: apps/openhouse-updater/ui.cpp:840
 msgid "Update it from openhouse-installer"
 msgstr "openhouse-installer'dan güncelle"
 
-#: apps/openhouse-updater/ui.cpp:744
+#: apps/openhouse-updater/ui.cpp:747
 msgid "Too old to update here: use openhouse-installer"
 msgstr "Burada güncellemek için çok eski, openhouse-installer'ı kullan"
 
-#: apps/openhouse-updater/ui.cpp:746
+#: apps/openhouse-updater/ui.cpp:749
 #, c-format
 msgid "Dongle firmware %s, up to date"
 msgstr "Dongle firmware'i %s, güncel"
 
-#: apps/openhouse-updater/ui.cpp:749
-#: apps/openhouse-updater/ui.cpp:809
-#: apps/openhouse-updater/ui.cpp:1058
+#: apps/openhouse-updater/ui.cpp:752
+#: apps/openhouse-updater/ui.cpp:812
+#: apps/openhouse-updater/ui.cpp:1061
 msgid "Starting the update..."
 msgstr "Güncelleme başlıyor..."
 
-#: apps/openhouse-updater/ui.cpp:776
-#: apps/openhouse-updater/ui.cpp:866
+#: apps/openhouse-updater/ui.cpp:779
+#: apps/openhouse-updater/ui.cpp:869
 msgid "Everything that's on is up to date"
 msgstr "Açık olan her şey güncel"
 
-#: apps/openhouse-updater/ui.cpp:776
-#: apps/openhouse-updater/ui.cpp:866
+#: apps/openhouse-updater/ui.cpp:779
+#: apps/openhouse-updater/ui.cpp:869
 msgid "Everything is up to date"
 msgstr "Her şey güncel"
 
-#: apps/openhouse-updater/ui.cpp:779
-#: apps/openhouse-updater/ui.cpp:869
+#: apps/openhouse-updater/ui.cpp:782
+#: apps/openhouse-updater/ui.cpp:872
 msgid "Turn on the devices that are off to check them too"
 msgstr "Kapalı cihazları da açarsan onlara da bakarız"
 
-#: apps/openhouse-updater/ui.cpp:784
-#: apps/openhouse-updater/ui.cpp:874
+#: apps/openhouse-updater/ui.cpp:787
+#: apps/openhouse-updater/ui.cpp:877
 #, c-format
 msgid "%d paired device is off"
 msgid_plural "%d paired devices are off"
 msgstr[0] "Eşleşmiş %d cihaz kapalı"
 msgstr[1] "Eşleşmiş %d cihaz kapalı"
 
-#: apps/openhouse-updater/ui.cpp:789
-#: apps/openhouse-updater/ui.cpp:883
+#: apps/openhouse-updater/ui.cpp:792
+#: apps/openhouse-updater/ui.cpp:886
 msgid "The devices first, then the dongle"
 msgstr "Önce cihazlar, sonra dongle"
 
-#: apps/openhouse-updater/ui.cpp:789
-#: apps/openhouse-updater/ui.cpp:883
+#: apps/openhouse-updater/ui.cpp:792
+#: apps/openhouse-updater/ui.cpp:886
 msgid "The dongle restarts: devices drop for a few seconds"
 msgstr "Dongle yeniden başlar, cihazlar birkaç saniye kopar"
 
-#: apps/openhouse-updater/ui.cpp:790
-#: apps/openhouse-updater/ui.cpp:884
+#: apps/openhouse-updater/ui.cpp:793
+#: apps/openhouse-updater/ui.cpp:887
 msgid "Each device restarts when it's done"
 msgstr "Her cihaz bitince yeniden başlar"
 
-#: apps/openhouse-updater/ui.cpp:824
+#: apps/openhouse-updater/ui.cpp:827
 msgid "Getting it from openhouse..."
 msgstr "openhouse'tan alınıyor..."
 
-#: apps/openhouse-updater/ui.cpp:825
+#: apps/openhouse-updater/ui.cpp:828
 #, c-format
 msgid "Updating %d%%"
 msgstr "Güncelleniyor %d%%"
 
-#: apps/openhouse-updater/ui.cpp:826
-#: apps/openhouse-updater/ui.cpp:898
+#: apps/openhouse-updater/ui.cpp:829
+#: apps/openhouse-updater/ui.cpp:901
 msgid "Restarting"
 msgstr "Yeniden başlıyor"
 
-#: apps/openhouse-updater/ui.cpp:829
+#: apps/openhouse-updater/ui.cpp:832
 #, c-format
 msgid "Update to %s"
 msgstr "%s sürümüne güncelle"
 
-#: apps/openhouse-updater/ui.cpp:833
+#: apps/openhouse-updater/ui.cpp:836
 #, c-format
 msgid "firmware %s"
 msgstr "yazılım %s"
 
-#: apps/openhouse-updater/ui.cpp:895
+#: apps/openhouse-updater/ui.cpp:898
 msgid "Waiting for the device to be turned on, please turn it on!"
 msgstr "Cihazın açılması bekleniyor, açar mısın!"
 
-#: apps/openhouse-updater/ui.cpp:897
+#: apps/openhouse-updater/ui.cpp:900
 msgid "Checking the firmware"
 msgstr "Firmware kontrol ediliyor"
 
-#: apps/openhouse-updater/ui.cpp:899
+#: apps/openhouse-updater/ui.cpp:902
 msgid "Turn on the device to verify the update"
 msgstr "Güncellemeyi doğrulamak için cihazı aç"
 
-#: apps/openhouse-updater/ui.cpp:902
+#: apps/openhouse-updater/ui.cpp:905
 msgid "Off, turn it on to check"
 msgstr "Kapalı, kontrol için aç"
 
-#: apps/openhouse-updater/ui.cpp:903
+#: apps/openhouse-updater/ui.cpp:906
 msgid "Off, turn it on to update"
 msgstr "Kapalı, güncellemek için aç"
 
-#: apps/openhouse-updater/ui.cpp:905
+#: apps/openhouse-updater/ui.cpp:908
 msgid "Update is required to use it with this version of openhouse. Update it"
 msgstr "openhouse'un bu sürümüyle kullanmak için güncellemen lazım"
 
-#: apps/openhouse-updater/ui.cpp:908
+#: apps/openhouse-updater/ui.cpp:911
 #, c-format
 msgid "radio %d, slot %d"
 msgstr "radyo %d, yuva %d"
 
-#: apps/openhouse-updater/ui.cpp:909
+#: apps/openhouse-updater/ui.cpp:912
 #, c-format
 msgid "slot %d"
 msgstr "slot %d"
 
-#: apps/openhouse-updater/ui.cpp:1059
+#: apps/openhouse-updater/ui.cpp:1062
 msgid "Updated, restarting"
 msgstr "Güncellendi, yeniden başlıyor"
 
-#: apps/openhouse-updater/ui.cpp:1062
+#: apps/openhouse-updater/ui.cpp:1065
 msgid "Update available: update it on its own page"
 msgstr "Güncelleme var, kendi sayfasından güncelle"
 
-#: apps/openhouse-updater/ui.cpp:1063
+#: apps/openhouse-updater/ui.cpp:1066
 msgid "Update available: plug it in here to update it"
 msgstr "Güncelleme var, güncellemek için buraya tak"
 
-#: apps/openhouse-updater/ui.cpp:1069
+#: apps/openhouse-updater/ui.cpp:1072
 #, c-format
 msgid "Repeater %s"
 msgstr "Repeater %s"
 
-#: apps/openhouse-updater/ui.cpp:1072
+#: apps/openhouse-updater/ui.cpp:1075
 msgid "Retry"
 msgstr "Tekrar dene"

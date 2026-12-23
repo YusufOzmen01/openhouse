@@ -106,7 +106,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config libudev-dev libglfw3-dev libgl-dev libfreetype-dev patchelf libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev wayland-protocols
+          sudo apt-get install -y ninja-build pkg-config libudev-dev libglfw3-dev libgl-dev libfreetype-dev patchelf libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev wayland-protocols libopenxr-dev
       - name: Lighthouse BLE ABI header
         run: |
           header_dir="$RUNNER_TEMP/lighthouse-abi"

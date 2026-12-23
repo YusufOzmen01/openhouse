@@ -7,6 +7,7 @@
 // USB 2.0 hub's periodic budget (eight on a shared hub chip already failed with Code 10).
 #include "tusb.h"
 #include "dongle.h"
+#include "link.h"
 
 static const tusb_desc_device_t dev_desc = {
     .bLength = sizeof(tusb_desc_device_t), .bDescriptorType = TUSB_DESC_DEVICE,
@@ -20,17 +21,23 @@ const uint8_t *tud_descriptor_device_cb(void) { return (const uint8_t *)&dev_des
 static const uint8_t hid_report_desc[] = { TUD_HID_REPORT_DESC_GENERIC_INOUT(64) };
 const uint8_t *tud_hid_descriptor_report_cb(uint8_t itf) { (void)itf; return hid_report_desc; }
 
-#define CFG_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + (DONGLE_NIF - 1) * TUD_HID_DESC_LEN)
+#define CFG_LEN(nif) (TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + ((nif) - 1) * TUD_HID_DESC_LEN)
 _Static_assert(DONGLE_NIF == 5 && CFG_TUD_HID == DONGLE_NIF, "one descriptor per interface below");
-static const uint8_t cfg_desc[] = {
-    TUD_CONFIG_DESCRIPTOR(1, DONGLE_NIF, 0, CFG_LEN, 0, 100),
-    TUD_HID_INOUT_DESCRIPTOR(0, 0, HID_ITF_PROTOCOL_NONE, sizeof(hid_report_desc), 0x01, 0x81, 64, 1),
-    TUD_HID_DESCRIPTOR(1, 0, HID_ITF_PROTOCOL_NONE, sizeof(hid_report_desc), 0x82, 64, 1),
-    TUD_HID_DESCRIPTOR(2, 0, HID_ITF_PROTOCOL_NONE, sizeof(hid_report_desc), 0x83, 64, 1),
-    TUD_HID_DESCRIPTOR(3, 0, HID_ITF_PROTOCOL_NONE, sizeof(hid_report_desc), 0x84, 64, 1),
-    TUD_HID_DESCRIPTOR(4, 0, HID_ITF_PROTOCOL_NONE, sizeof(hid_report_desc), 0x85, 64, 1),
-};
-const uint8_t *tud_descriptor_configuration_cb(uint8_t i) { (void)i; return cfg_desc; }
+_Static_assert(COMPAT_NIF == 2, "compatibility mode: interfaces 0 and 1");
+#define ITF0 TUD_HID_INOUT_DESCRIPTOR(0, 0, HID_ITF_PROTOCOL_NONE, sizeof(hid_report_desc), 0x01, 0x81, 64, 1)
+#define ITF(n) TUD_HID_DESCRIPTOR(n, 0, HID_ITF_PROTOCOL_NONE, sizeof(hid_report_desc), 0x81 + (n), 64, 1)
+static const uint8_t cfg_desc[] = { TUD_CONFIG_DESCRIPTOR(1, DONGLE_NIF, 0, CFG_LEN(DONGLE_NIF), 0, 100),
+                                    ITF0, ITF(1), ITF(2), ITF(3), ITF(4) };
+/* Compatibility mode: three endpoints, not six, on a hub shared by several radios. */
+static const uint8_t cfg_compat[] = { TUD_CONFIG_DESCRIPTOR(1, COMPAT_NIF, 0, CFG_LEN(COMPAT_NIF), 0, 100), ITF0, ITF(1) };
+/* The fail-safe: interface 0 alone, so the host can still read why and turn compatibility mode on. */
+static const uint8_t cfg_one[] = { TUD_CONFIG_DESCRIPTOR(1, 1, 0, CFG_LEN(1), 0, 100), ITF0 };
+const uint8_t *tud_descriptor_configuration_cb(uint8_t i)
+{
+    (void)i;
+    const int n = usb_nif();
+    return n == 1 ? cfg_one : n == COMPAT_NIF ? cfg_compat : cfg_desc;
+}
 
 static uint16_t str_buf[41];
 const uint16_t *tud_descriptor_string_cb(uint8_t idx, uint16_t langid) {

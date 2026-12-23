@@ -42,6 +42,9 @@ class IInputSink {
   // The transport's own messages (devices plugged in, receivers, failures). Default:
   // stderr, so a bare transport still says what it does.
   virtual void OnTransportLog(LogLevel level, const std::string& text);
+  // How long a covered device is held (SetHoldCovered), 0 with the hold off. Called by the USB
+  // reader on every pump while a device is dark, so it must not block.
+  virtual double CoveredHoldSeconds() const { return 0; }
 };
 
 // Convenience base with no-op handlers.

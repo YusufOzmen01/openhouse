@@ -90,20 +90,41 @@ std::string HeaderField(const std::string& header, const std::string& field) {
   return header.substr(s, e == std::string::npos ? std::string::npos : e - s);
 }
 
+// The printf conversions in a string, in order ("%s", "%.0f" -> 's', 'f'; "%%" left out).
+std::string Conversions(const std::string& s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '%') continue;
+    size_t j = i + 1;
+    while (j < s.size() && std::strchr("-+#0123456789.*hlzjtL", s[j])) ++j;
+    if (j >= s.size()) break;
+    if (std::strchr("diouxXeEfFgGcsp", s[j])) out += s[j];  // "+% above": not a conversion we use
+    i = j;
+  }
+  return out;
+}
+
 Catalog ParsePo(std::string_view text) {
   Catalog c;
   std::string ctx, id, plural, header;
   std::vector<std::string> forms;
   std::string* cur = nullptr;
-  bool fuzzy = false, have = false;
+  bool fuzzy = false, have = false, cformat = false;
   auto flush = [&] {
     if (have) {
       if (id.empty()) header = forms.empty() ? std::string() : forms[0];
-      else if (!fuzzy && std::any_of(forms.begin(), forms.end(), [](const std::string& f) { return !f.empty(); }))
-        c.entries[ctx.empty() ? id : ctx + '\x04' + id] = Entry{forms};
+      else if (!fuzzy && std::any_of(forms.begin(), forms.end(), [](const std::string& f) { return !f.empty(); })) {
+        // A translation is a format string too: one with other conversions than the English (a translation
+        // pasted in twice had twice the %s) read past the arguments and crashed. It's left out, the English shows.
+        const std::string want = Conversions(id), wantPlural = plural.empty() ? want : Conversions(plural);
+        const bool fits = !cformat || std::all_of(forms.begin(), forms.end(), [&](const std::string& f) {
+          return f.empty() || Conversions(f) == want || Conversions(f) == wantPlural;
+        });
+        if (fits) c.entries[ctx.empty() ? id : ctx + '\x04' + id] = Entry{forms};
+      }
     }
     ctx.clear(); id.clear(); plural.clear(); forms.clear();
-    cur = nullptr; fuzzy = false; have = false;
+    cur = nullptr; fuzzy = false; have = false; cformat = false;
   };
   size_t pos = 0;
   while (pos <= text.size()) {
@@ -115,6 +136,7 @@ Catalog ParsePo(std::string_view text) {
     if (line.empty()) continue;
     if (line[0] == '#') {
       if (line.rfind("#,", 0) == 0 && line.find("fuzzy") != std::string_view::npos) { if (have) flush(); fuzzy = true; }
+      if (line.rfind("#,", 0) == 0 && line.find("c-format") != std::string_view::npos) { if (have) flush(); cformat = true; }
       continue;
     }
     if (line.rfind("msgctxt", 0) == 0) { if (have) flush(); have = true; ctx = Unquote(line); cur = &ctx; }

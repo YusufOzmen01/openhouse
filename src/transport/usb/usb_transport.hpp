@@ -55,6 +55,9 @@ struct UsbTransportOptions {
   // whether a radio too old to track with is updated on its own (the driver under a VR runtime).
   std::string radioImageDir;
   bool autoRadioUpdate = false;
+  // Keep SteamVR's device config cache (KeepSteamConfig) for devices whose config was read: the driver.
+  // Off for tools (lhcapture, lhtool) that only read the cache.
+  bool saveSteamConfig = false;
 };
 
 // Decodes a stream of raw reports (live or from a capture) into an IInputSink.
@@ -206,7 +209,7 @@ class UsbTransport {
   // ("" if none). Any thread.
   struct Receiver {
     std::string serial, connected; uint16_t pid = 0;
-    std::string kind = "watchman"; int slot = -1; bool paired = true, linked = false;
+    std::string kind = "watchman"; int slot = -1; bool paired = true, linked = false, off = false;
     double kBytesPerSec = 0, framesPerSec = 0, lossPercent = -1, dropsPerSec = 0;
     int rssiDongle = 0, rssiDevice = 0, devicesOnDongle = 0;
     std::string name; bool keepsName = false;   // openhouse: the name on the dongle, and whether it keeps one
@@ -259,7 +262,6 @@ class UsbTransport {
   // Opt-in live Index controller 42-pad capacitive & ADC diagnostics over feature 0x21.
   // Leases expire automatically after ~3.5 s without refresh and toggle debug output off.
   bool SetFingerDiagnosticMode(const std::string& serial, const std::string& mode, std::string* error = nullptr);
-  bool RunFingerConsoleAction(const std::string& serial, const std::string& action, std::string* error = nullptr);
   std::map<std::string, FingerDiagState> FingerDiagnostics() const;
 
   // The radio serial of the device connected to an open receiver (dongle), 0 if none, or
@@ -448,11 +450,6 @@ class UsbTransport {
     std::string wiredPath;
     std::string wirelessPath;
   };
-  struct PendingConsoleAction {
-    std::string serial;
-    std::string cmd;
-    std::string label;
-  };
   void NoteConsoleEndpoint(const Open& o, bool added);
   void EnsureDiagThreadLocked();
   void DiagMain();
@@ -464,7 +461,6 @@ class UsbTransport {
   std::string diagWantedSerial_;
   std::string diagWantedMode_ = "off";
   double diagLeaseUntil_ = 0.0;
-  std::vector<PendingConsoleAction> diagActions_;
   std::map<std::string, FingerDiagState> fingerDiags_;
 };
 

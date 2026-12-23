@@ -13,6 +13,7 @@
  *           which its fork disables, so it fires once each time it's armed.
  *   PPI 3   RADIO ADDRESS -> TIMER3 CAPTURE[2].  PPI 7: RADIO TXREADY -> TIMER3 CAPTURE[4].
  *   PPI 6   RADIO END -> TIMER2 COUNT. */
+#include <stddef.h>
 #include <string.h>
 #include "nrf.h"
 #include "doorman_link.h"
@@ -71,6 +72,8 @@ typedef struct {
 #define ROLE_F_DEFAULTED 0x02u               /* a NekoVR radio's default (repeater mode off) was applied once */
 #define ROLE_F_LAT_SHIFT 2                   /* bits 2-3: low latency on (nonzero; cmd 0x4A, air 'Q'); 0 as ever */
 #define ROLE_F_LAT_MASK  0x0Cu
+#define ROLE_F_LED_ALWAYS 0x10u              /* keep LED always on (cmd 0x4D): disables 60 s auto-dim */
+#define ROLE_F_COMPAT 0x20u                  /* compatibility mode (cmd 0x4E): COMPAT_SLOTS slots, 2 USB interfaces */
 typedef struct {
   uint32_t magic, used; uint8_t id[DML_SLOTS][8]; uint32_t names_magic; char name[DML_SLOTS][64];
   uint32_t radios_magic; uint32_t radio[DML_SLOTS];
@@ -100,6 +103,8 @@ typedef struct {
 } pair_list_t;
 _Static_assert(sizeof(pair_list_t) <= 4096, "the pairing list must fit one flash page");
 static pair_list_t plist;
+/* Slots that take devices: SLOTS_ON, or COMPAT_SLOTS in compatibility mode. The rest keep their pairings and wait. */
+static uint8_t slots_live = SLOTS_ON;
 static int8_t slot_ent[DML_SLOTS];     /* the list entry bound to each slot, -1 none */
 static uint8_t tst_dcdc[DML_SLOTS];    /* per slot, cmd 0x4C: 0 the testing switch, 1 converter off, 2 on (RAM only; kept
                                           through a rejoin, moved with its device, cleared when another device takes the slot) */
@@ -153,7 +158,9 @@ static void pairs_load(void)
     pairs.r = old->r;
   } else memcpy(&pairs, (const void *)PAIR_PAGE, sizeof pairs);
   const pair_list_t *pl = (const pair_list_t *)PAIR_PAGE;
-  const int listed = pl->magic == PLIST_MAGIC;
+  /* A save cut short (a crash, unplugged) writes the secret first and the magic last (pairs_step): with the secret
+     there the list is used as far as it got. Without this a new secret was made, and every device needed pairing again. */
+  const int listed = pl->magic == PLIST_MAGIC || (pl->magic == 0xFFFFFFFFu && pl->kmagic == KMAGIC);
   if (listed) {                                             /* the list: the slot view is built from it */
     memcpy(&plist, pl, sizeof plist);
     memset(&pairs, 0, sizeof pairs);
@@ -176,7 +183,8 @@ static void pairs_load(void)
     if (listed) pairs_dirty = 1;                            /* (an unlisted page is saved below) */
   }
   kx_issued = plist.kx_reserved;                            /* (epochs reserved before a reset are skipped) */
-  r->flags &= ROLE_F_NO_AUTO | ROLE_F_DEFAULTED | ROLE_F_LAT_MASK;
+  r->flags &= ROLE_F_NO_AUTO | ROLE_F_DEFAULTED | ROLE_F_LAT_MASK | ROLE_F_LED_ALWAYS | ROLE_F_COMPAT;
+  slots_live = (r->flags & ROLE_F_COMPAT) && COMPAT_SLOTS < SLOTS_ON ? COMPAT_SLOTS : SLOTS_ON;
   role_defaults(BOARD_NEKO_RADIO);
   /* a repeater without a main (main_base 0) picks one itself */
   for (int k = 0; k < DML_SLOTS; k++) slot_ent[k] = -1;
@@ -189,7 +197,9 @@ static void pairs_load(void)
     }
     for (int k = 0; k < DML_SLOTS; k++) view_slot(k);
   } else {                                                  /* the old slot page: each slot's device on the list */
+    uint8_t master[32]; memcpy(master, plist.master, 32);  /* the secret just made: kept (it was saved as zeros) */
     memset(&plist, 0, sizeof plist);
+    plist.kmagic = KMAGIC; memcpy(plist.master, master, 32);
     for (int i = 0; i < PAIR_LIST_MAX; i++) plist.e[i].slot = 0xFF;
     view_push();
     for (int k = SLOTS_ON; k < DML_SLOTS; k++)              /* a test build with fewer slots: the rest are spares */
@@ -198,18 +208,63 @@ static void pairs_load(void)
     pairs_save();
   }
 }
+/* Saving the page without stopping the dongle. A page erase halts the CPU for ~85 ms (the code runs from flash):
+   every cycle restarted, the devices lost data, a follower fell out of step. So the page is erased in 1 ms slices
+   (ERASEPAGEPARTIAL) and written a few words at a time, a step per cycle from link_poll (pairs_step), ~0.2 s in
+   all. A change while one runs saves again after it, so what ends in flash is whole. link_flush() finishes it at
+   once, before a reset. */
+#define SAVE_WORDS 16u                                      /* written a step: ~0.7 ms */
+static uint8_t sv_state, sv_again;                          /* 0 idle, 1 erasing, 2 writing */
+static uint16_t sv_word, sv_slices;
+static int pair_page_ok(void)
+{
+  extern uint32_t __etext;                                  /* never erase our own code */
+  return (uint32_t)&__etext <= PAIR_PAGE;
+}
 static void pairs_save(void)
 {
   view_push();
-  plist.magic = PLIST_MAGIC; plist.r = pairs.r;
-  extern uint32_t __etext;                                  /* never erase our own code */
-  if ((uint32_t)&__etext > PAIR_PAGE) return;
-  NRF_NVMC->CONFIG = 2; nvmc_wait();
-  NRF_NVMC->ERASEPAGE = PAIR_PAGE; nvmc_wait();
-  NRF_NVMC->CONFIG = 1; nvmc_wait();
-  const uint32_t *w = (const uint32_t *)&plist;
-  for (unsigned i = 0; i < sizeof plist / 4; i++) { ((volatile uint32_t *)PAIR_PAGE)[i] = w[i]; nvmc_wait(); }
-  NRF_NVMC->CONFIG = 0; nvmc_wait();
+  if (!pair_page_ok()) return;
+  if (sv_state) { sv_again = 1; return; }
+  sv_state = 1; sv_slices = 0;
+}
+static int pair_page_erased(void)
+{
+  const volatile uint32_t *p = (const volatile uint32_t *)PAIR_PAGE;
+  for (unsigned i = 0; i < 1024u; i++) if (p[i] != 0xFFFFFFFFu) return 0;
+  return 1;
+}
+static void pairs_step(void)
+{
+  if (sv_state == 1) {
+    STALL_MARK(SM_ERASE);
+    if (sv_slices && pair_page_erased()) { sv_state = 2; sv_word = 0; plist.magic = PLIST_MAGIC; plist.r = pairs.r; return; }
+    NRF_NVMC->CONFIG = 2; nvmc_wait();
+    if (sv_slices < 200u) {
+      NRF_NVMC->ERASEPAGEPARTIALCFG = 1;                    /* ms */
+      NRF_NVMC->ERASEPAGEPARTIAL = PAIR_PAGE;
+    } else NRF_NVMC->ERASEPAGE = PAIR_PAGE;                 /* (never: the slices add up to ~90) */
+    nvmc_wait();
+    NRF_NVMC->CONFIG = 0; nvmc_wait();
+    sv_slices++;
+  } else if (sv_state == 2) {
+    STALL_MARK(SM_WRITE);
+    /* In this order: the secret and the epochs, the list, the magic. Cut short, the page has no magic and pairs_load
+       keeps the secret (the devices' keys stay valid) with the list as far as it got. */
+    const uint32_t *w = (const uint32_t *)&plist;
+    const unsigned n = sizeof plist / 4, tail = offsetof(pair_list_t, kmagic) / 4;
+    NRF_NVMC->CONFIG = 1; nvmc_wait();
+    for (unsigned k = 0; k < SAVE_WORDS && sv_word < n; k++, sv_word++) {
+      const unsigned i = sv_word < n - tail ? tail + sv_word : sv_word == n - 1 ? 0 : sv_word - (n - tail) + 1;
+      if (w[i] != 0xFFFFFFFFu) { ((volatile uint32_t *)PAIR_PAGE)[i] = w[i]; nvmc_wait(); }
+    }
+    NRF_NVMC->CONFIG = 0; nvmc_wait();
+    if (sv_word >= n) { sv_state = 0; if (sv_again) { sv_again = 0; pairs_save(); } }
+  }
+}
+void link_flush(void)
+{
+  while (sv_state) pairs_step();
 }
 
 /* ---------------- per-slot state ---------------- */
@@ -406,11 +461,11 @@ static uint8_t assign_id[8], assign_slot = 0xFF, assign_left;
 static int slot_pick(int paired)
 {
   const int pend = pend_ent >= 0 && ms_ticks - pend_ms < 3000u;
-  for (int k = 0; k < SLOTS_ON; k++)
+  for (int k = 0; k < slots_live; k++)
     if (slot_ent[k] < 0 && !(pend && pend_slot == k) && !(assign_left && assign_slot == k) && k != kick_slot && k != guest_slot) return k;
   if (!paired && ms_ticks < 2u * SLOT_TAKE_MS) return -1;   /* just started: the devices it has may still come */
   int best = -1;
-  for (int k = 0; k < SLOTS_ON; k++) {
+  for (int k = 0; k < slots_live; k++) {
     if (sl[k].active || (pend && pend_slot == k) || (assign_left && assign_slot == k) || k == kick_slot || k == guest_slot) continue;
     if (!paired && sl[k].last_resp_ms && ms_ticks - sl[k].last_resp_ms < SLOT_TAKE_MS) continue;
     if (best < 0 || (int32_t)(sl[k].last_resp_ms - sl[best].last_resp_ms) < 0) best = k;
@@ -1058,6 +1113,7 @@ static uint8_t load_mask, load_kbps;
 static uint32_t load_at;
 static void load_tick(void)
 {
+  STALL_MARK(SM_LOAD);
   const uint32_t now = ms_ticks, dt = now - load_at;
   load_at = now;
   if (!load_mask || !load_kbps || dt > 100) return;
@@ -1113,6 +1169,7 @@ static int down_push(slot_t *s, const uint8_t *f, uint8_t n)   /* a downlink fra
 /* The guest: turned off once it answers; gone (or GUEST_MAX_MS on), its slot is its own device's again. */
 static void guest_tick(void)
 {
+  STALL_MARK(SM_GUEST);
   if (!guest_on()) return;
   slot_t *s = &sl[guest_slot];
   if (guest_answered && !guest_off_sent) {
@@ -1162,6 +1219,13 @@ static void late_tick(uint32_t period, int forbid)
   }
 }
 
+/* An unpaired slot isn't polled, so it never timed out: it stayed active, its old device's key and signal shown
+   on an empty slot. */
+static void forget_slot_state(int k)
+{
+  sl[k].active = 0;
+  sl[k].au_have = 0; sl[k].au_on = 0; sl[k].au_dev_keyed = 0; sl[k].au_kx = 0; sl[k].au_proved = 0;
+}
 static void slot_reset(uint8_t i)
 {
   slot_t *s = &sl[i];
@@ -1258,6 +1322,13 @@ static GRP_M uint8_t sy_next_slot8, sy_next_n;
 static GRP_M uint8_t sy_r8, sy_next_r8, sy_need_r8;
 static GRP_M uint8_t sy_off;                   /* cmd 0x44 [1][1]: never in step (RAM only, for tests) */   /* leader: the shared cycle its next beacon announces */
 static uint32_t sy_period(void) { return (uint32_t)(sy_n ? sy_n : 1) * sy_slot8 * 8u + sy_r8 * 8u + 700u; }
+/* More devices of its own than the shared count (sy_n): a follower that just took a leader's tuple (the leader learns
+   its count only from its JOIN), or a leader that gained one until its next count-0 beacon. Its POLLs then ran past
+   the fixed period every cycle and each cycle restarted ("fell behind"): ~260 a second with 8 devices behind a
+   newly promoted leader's 472 us x 1, its listens off the leader's grid, for seconds. Now it polls sy_n of them a
+   cycle, in turn, and stays on the grid; its beacon still carries the whole count, so the leader grows the tuple. */
+static GRP_M uint8_t sy_trim_rr;
+static GRP_M uint32_t sy_trims;                /* cycles polled short that way (cmd 0x44 [34]) */
 
 /* Probe on an occasional own beacon turn, even when no other follower is known.
    The first turn is staggered by base. Then the gaps encode two base bits each,
@@ -1282,6 +1353,7 @@ static unsigned sy_turn(unsigned rank) { return rank < 4u ? 2u * rank : 2u * (ra
 static unsigned sy_turn_rank(unsigned cnt) { return cnt & 1u ? 4u + cnt / 2u : cnt / 2u; }
 static void sy_schedule(int *beacon, int *listen)
 {
+  STALL_MARK(SM_SYNC);
   *beacon = sy_cnt == sy_turn(sy_rank) && (sy_mode != SY_FOLLOW || !sy_probe());
   *listen = SY_RX_NONE;
   if (*beacon) return;
@@ -1552,11 +1624,11 @@ static void join_request(const uint8_t *r, int n)
       if (e < 0) return;                                    /* the list is full */
       memcpy(plist.e[e].id, id, 8); plist.e[e].used = 1; fresh = 1;
     }
-    int to = pair_target < DML_SLOTS ? pair_target : slot >= 0 ? slot : slot_pick(1);
+    int to = pair_target < slots_live ? pair_target : slot >= 0 && slot < slots_live ? slot : slot_pick(1);
     int guest = 0;
     if (kick_slot < DML_SLOTS && !memcmp(kick_id, id, 8)) { to = kick_slot; guest = kick_guest; }   /* already under way */
     else if (to < 0) {                                           /* every slot's device on: a spare, via a borrowed slot */
-      for (int k = 0; k < SLOTS_ON; k++)                    /* the one connected last */
+      for (int k = 0; k < slots_live; k++)                  /* the one connected last */
         if (sl[k].active && (to < 0 || (int32_t)(sl[k].join_ms - sl[to].join_ms) > 0)) to = k;
       if (to < 0) { if (fresh) ent_forget(e); return; }
       guest = !pair_replace;
@@ -1607,7 +1679,7 @@ static void join_request(const uint8_t *r, int n)
     if (slot_ent[slot] < 0) { bind(e, slot); pairs_dirty = 1; }
     else { pend_ent = (int8_t)e; pend_slot = (uint8_t)slot; pend_ms = ms_ticks; }
   }
-  if (slot < 0) return;
+  if (slot < 0 || slot >= slots_live) return;              /* compatibility mode: its slot is off, the pairing kept */
   memcpy(assign_id, id, 8); assign_slot = (uint8_t)slot; assign_left = 5;
   memcpy(sl[slot].au_id, id, 8);
   if (paired_now) sl[slot].au_pair_ms = ms_ticks | 1u;      /* just paired: a key exchange is offered */
@@ -1912,7 +1984,7 @@ static uint32_t sat_reserve(void)
 static GRP_M uint16_t loss16[DML_SLOTS];
 static uint16_t sat_listen(uint32_t missed)
 {
-  uint16_t listen = (uint16_t)plan; int n = plan_n;
+  uint16_t listen = (uint16_t)plan; int n = popc(plan);   /* (in step it may poll fewer than plan_n: sy_trims) */
   for (int i = 0; i < DML_SLOTS; i++)
     if ((plan >> i) & 1) loss16[i] = (uint16_t)(loss16[i] - (loss16[i] + 15) / 16 + ((missed >> i) & 1 ? 16 : 0));
   while (n > DML_SAT_LISTEN) {                              /* drop the least lossy (the highest slot on a tie) */
@@ -2450,6 +2522,10 @@ static void sat_poll(void)
   }
   __enable_irq();
 }
+int link_led_always(void)
+{
+  return (pairs.r.flags & ROLE_F_LED_ALWAYS) != 0;
+}
 int link_led(void)                                          /* for main.c's LED, see link.h */
 {
   if (!role_run) return -1;
@@ -2572,9 +2648,9 @@ static void au_dev_key(const uint8_t id[8], uint32_t epoch, uint8_t key[16])
   ohauth_b2s_init(&c, 16, plist.master, 32); ohauth_b2s_update(&c, m, sizeof m); ohauth_b2s_final(&c, key);
 }
 static uint32_t ent_epoch(int e) { return plist.e[e].key | (uint32_t)plist.ep_hi[e] << 16; }
-static uint32_t au_next_epoch(void)                       /* reserved 16 at a time: a flash save per 16 exchanges */
+static uint32_t au_next_epoch(void)                       /* reserved 256 at a time: a flash save per 256 exchanges */
 {
-  if (kx_issued >= plist.kx_reserved) { plist.kx_reserved = kx_issued + 16u; pairs_save(); }
+  if (kx_issued >= plist.kx_reserved) { plist.kx_reserved = kx_issued + 256u; pairs_save(); }
   return ++kx_issued;
 }
 /* Drops downlink a keyed device won't take (sent without a tag): what's queued, and a batch it refused. */
@@ -2614,6 +2690,7 @@ static void au_offer(slot_t *s, int e)
    ("no key") never cuts the real device off. */
 static void au_tick(void)
 {
+  STALL_MARK(SM_AUTH);
   for (int k = 0; k < DML_SLOTS; k++) {
     slot_t *s = &sl[k];
     if (!s->active) continue;                               /* (a guest too: au_id is its own) */
@@ -2700,9 +2777,11 @@ static void au_tick(void)
 }
 void link_poll(void)
 {
+  STALL_MARK(SM_POLL);
   load_tick();
   guest_tick();
   if (pairs_dirty) { pairs_dirty = 0; pairs_save(); }
+  if (sv_state) pairs_step();
   au_tick();
   if (!link_on) { radio_off(); sv_started = 0; return; }
   /* role changed (0x3F): restart in it */
@@ -2800,6 +2879,15 @@ void link_poll(void)
     if (own > slot_us && worst > slot_us) max_resp = (uint8_t)(slot_us > 450u + 4u * 32u ? (slot_us - 450u) / 4u : 32u);
     sy_cnt = (uint8_t)((sy_cnt + 1u) % SYNC_EVERY);
   }
+  if (sync && n > (int)sy_n && sy_n) {                      /* (n, sy_need_n, max_resp: still the whole count) */
+    uint32_t keep = 0; int c = 0, last = sy_trim_rr;
+    for (int j = 0; j < DML_SLOTS && c < (int)sy_n; j++) {
+      const int i = (sy_trim_rr + j) % DML_SLOTS;
+      if ((plan >> i) & 1) { keep |= 1u << i; c++; last = i; }
+    }
+    sy_trim_rr = (uint8_t)((last + 1) % DML_SLOTS);
+    plan = keep; sy_trims++;
+  }
   /* Each slot as long as its own device needs: only a Tracker 1.0's has the extra guard, so with one on, the
      Index family's slots stay short. In step and with repeaters every slot is the same (the shared slot, the
      NEEDs' timing); slot_us is the longest. */
@@ -2854,7 +2942,19 @@ void link_poll(void)
   t_c += cycle_len;                                         /* the previous cycle's own length */
   cycle_len = period_us;
   late_tick(period_us, sat);                                /* off while relaying: early POLLs doubled the loss */
-  if ((int32_t)(us_now() - t_c) > (int32_t)period_us || (int32_t)(t_c - us_now()) > (int32_t)period_us)
+  const int32_t late = (int32_t)(us_now() - t_c);
+  if (sync && late > (int32_t)period_us && late < (int32_t)(64u * period_us))
+  {                                                         /* in step and held up (USB, flash): skip the cycles missed */
+    /* Whole cycles, so it stays on the shared grid: a new start at once missed the leader's beacons (a follower),
+       or moved every follower's (the leader). The devices missed their POLLs and are placed again (rebase_slots). */
+    const uint32_t k = (uint32_t)late / period_us;
+    t_c += k * period_us;
+    if (sy_mode != SY_FOLLOW) sy_cnt = (uint8_t)((sy_cnt + k) % SYNC_EVERY);
+    rebase_slots = pairs.used;
+    sy_behind++;
+    if (sy_mode == SY_FOLLOW) sy_anchor_new = 1;            /* (on the grid already: the count from it) */
+  }
+  else if (late > (int32_t)period_us || (int32_t)(t_c - us_now()) > (int32_t)period_us)
   {                                                         /* fell behind / first run: restart the plan */
     t_c = us_now();
     rebase_slots = pairs.used;
@@ -3001,11 +3101,13 @@ static int stream_pop_packed(uint8_t *rep, slot_t *s, uint8_t si)
 }
 int link_stream_pop(uint8_t *rep, int itf)
 {
+  STALL_MARK(SM_STREAM);
   static uint8_t rrs[DONGLE_NIF];                /* round-robin position per interface */
   uint8_t rr = rrs[itf];
+  const int nif = usb_nif();
   for (int k = 0; k < DML_SLOTS; k++) {
     uint8_t si = (uint8_t)((rr + k) % DML_SLOTS);
-    if (si % DONGLE_NIF != itf) continue;         /* each slot stays on one interface: fragments in order */
+    if (si % nif != itf) continue;                /* each slot stays on one interface: fragments in order */
     slot_t *s = &sl[si];
     if (usb_packed) {
       if (!stream_pop_packed(rep, s, si)) continue;
@@ -3046,6 +3148,7 @@ static void put16_(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 
 int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43, 0x44, 0x46..0x49; d = 61 bytes */
 {
+  STALL_MARK(SM_LINKCMD);
   uint8_t i = in[2] < DML_SLOTS ? in[2] : 0;
   slot_t *s = &sl[i];
   switch (in[0]) {
@@ -3069,7 +3172,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     const int first = in[2] < DML_SLOTS ? in[2] : 0;
     for (int k = first; k < DML_SLOTS && k < first + 6; k++) {
       uint8_t *e = d + (k - first) * 10; slot_t *q = &sl[k];
-      e[0] = (uint8_t)(((pairs.used >> k) & 1) | (q->active << 1) | (au_state(q) << 2));   /* bits 2-4: link key */
+      e[0] = (pairs.used >> k) & 1 ? (uint8_t)(1 | (q->active << 1) | (au_state(q) << 2)) : 0;   /* bits 2-4: link key */
       e[1] = q->rssi_last_d; e[2] = q->rssi_last_t; e[3] = q->rssi_min_d; e[4] = q->rssi_max_d;
       e[5] = cur_ch;
       put32(e + 6, ms_ticks - q->last_resp_ms);
@@ -3160,6 +3263,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     d[0] = pairs.r.role; d[1] = pairs.r.sat_id; put32(d + 2, pairs.r.main_base); put32(d + 6, net_base);
     d[10] = sat_on; d[11] = role_run;
     d[12] = (pairs.r.flags & ROLE_F_NO_AUTO) ? 0 : 1;      /* repeater mode enabled (0x0035+; 0 before: read 0x31) */
+    d[13] = (pairs.r.flags & ROLE_F_LED_ALWAYS) ? 1 : 0;   /* keep LED always on (0x0059+; 0 before) */
     return 1;
   /* a command for repeater [id] (fw 0x0035+): [id][n][n bytes: [cmd][seq][args]] -> [state]; [0xFF] reads:
      [state 0 none / 1 waiting / 2 replied][seq][n][n bytes: the repeater's reply]; [0xFF][offset]: from that byte
@@ -3177,7 +3281,8 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     return 1;
   /* in step with other dongles (fw 0x0035+): [1][1 off / 0 on] switches it (RAM only, tests), else reads: [mode 0 alone/1 leading/2 following][rank][cycle of 8]
      [slot / 8 us][slot count][error us s16][corrections u32][times it lost its leader u32][leader's base u32]
-     [its beacon's lag us][dongles heard] */
+     [its beacon's lag us][dongles heard][windows u32 @21][leader heard u32 @25][restarts u32 @29][reserve / 8 us @33]
+     [cycles polled short, more devices than the shared count u32 @34] */
   case 0x44: {
     if (in[2] == 1) { sy_off = in[3] ? 1 : 0; if (sy_off) sy_mode = SY_ALONE; }
     d[0] = sy_mode; d[1] = sy_rank; d[2] = sy_cnt; d[3] = sy_slot8; d[4] = sy_n;
@@ -3187,6 +3292,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     for (int i = 0; i < SYNC_PEERS; i++) live += sy_peer[i].base && ms_ticks - sy_peer[i].ms <= SYNC_PEER_MS;
     d[20] = (uint8_t)live;
     put32(d + 21, sy_win); put32(d + 25, sy_win_ok); put32(d + 29, sy_behind); d[33] = sy_r8;
+    put32(d + 34, sy_trims);                                /* cycles that polled only sy_n of its devices */
     return 1;
   }
   /* repeater mode: [0 disable / 1 enable / 0xFF read] -> [enabled]. Disabled: never a repeater, on its own or
@@ -3220,6 +3326,17 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
       if (in[3] != 0xFF) { tst_dcdc[in[2]] = in[3]; sl[in[2]].tst_ask_ms = 0; }
     }
     memcpy(d, tst_dcdc, DML_SLOTS);
+    return 1;
+  case 0x4D:                                                /* (0x0059+) keep LED always on: [0 auto-dim / 1 always on / 0xFF read] -> [state] */
+    if (in[2] != 0xFF) {
+      if (in[2] > 1) { *st = 2; return 1; }
+      const uint8_t f = in[2] ? (uint8_t)(pairs.r.flags | ROLE_F_LED_ALWAYS) : (uint8_t)(pairs.r.flags & ~ROLE_F_LED_ALWAYS);
+      if (f != pairs.r.flags) {
+        pairs.r.flags = f;
+        pairs_dirty = 1;
+      }
+    }
+    d[0] = (pairs.r.flags & ROLE_F_LED_ALWAYS) ? 1 : 0;
     return 1;
   case 0x4A:                                                /* low latency: [0 off / 1 on, 0xFF keeps] -> state, per slot state */
     if (in[2] != 0xFF) {
@@ -3267,7 +3384,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
   case 0x24:                                                /* pair SECS [SLOT+1] [ANY] (0/absent: first free slot) */
     if (pairs.r.role) { *st = 2; return 1; }                  /* a repeater never opens a network */
     pairing_until_ms = in[2] ? ms_ticks + 1000u * in[2] : 0;
-    pair_target = in[3] >= 1 && in[3] <= SLOTS_ON ? (uint8_t)(in[3] - 1) : 0xFF;
+    pair_target = in[3] >= 1 && in[3] <= slots_live ? (uint8_t)(in[3] - 1) : 0xFF;
     pair_any = in[4] == 1 && pair_target < DML_SLOTS;       /* [4] 1: any unknown device, not only pairing ones */
     pair_replace = in[5] == 1;                              /* [5] 1: replace, never a spare (0x003C+) */
     d[0] = in[2]; d[1] = pair_target; d[2] = pair_any; return 1;
@@ -3285,9 +3402,11 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     if (in[2] == 0xFF) {                                    /* every pairing, the list's too */
       for (int i = 0; i < PAIR_LIST_MAX; i++) if (plist.e[i].used == 1) ent_forget(i);
       pend_ent = -1; pend_slot = 0xFF;
+      for (int k = 0; k < DML_SLOTS; k++) if (!((pairs.used >> k) & 1)) forget_slot_state(k);
     }
     else if (in[2] < DML_SLOTS) {
       pairs.used &= ~(1u << in[2]); memset(pairs.name[in[2]], 0, sizeof pairs.name[in[2]]); pairs.radio[in[2]] = 0;
+      forget_slot_state(in[2]);
     }
     pairs_save();
     return 1;
@@ -3418,4 +3537,16 @@ void link_rssi_scan(uint8_t first, uint8_t *out, int n)    /* -dBm per channel, 
     radio_off();
   }
   link_on = was_on;
+}
+
+/* Compatibility mode (cmd 0x4E): stored with the role flags; it takes effect at the next start (the USB
+   descriptor is read once). */
+int link_compat(void) { return (pairs.r.flags & ROLE_F_COMPAT) != 0; }
+int link_slots_live(void) { return slots_live; }
+void link_set_compat(int on)
+{
+  const uint8_t f = on ? (uint8_t)(pairs.r.flags | ROLE_F_COMPAT) : (uint8_t)(pairs.r.flags & ~ROLE_F_COMPAT);
+  if (f == pairs.r.flags) return;
+  pairs.r.flags = f;
+  pairs_save();
 }

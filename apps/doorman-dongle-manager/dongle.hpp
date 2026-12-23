@@ -147,6 +147,10 @@ struct DongleState {
     const auto* b = lh::doorman_boards::Find(board, softdeviceVariant);
     return b && b->nekoSync;
   }
+  bool Tundra() const {   // a Tundra receiver's build
+    const auto* b = lh::doorman_boards::Find(board, softdeviceVariant);
+    return b && b->tundra;
+  }
   // An Index or NekoVR radio from before their bank build: it moves onto the banks once through Valve's bootloader
   // (openhouse-updater or openhouse-installer), then updates itself like every dongle.
   bool ValveSingleImage() const { return SingleImageRadio() && !Banked(); }
@@ -251,6 +255,11 @@ struct DongleState {
   std::array<AutoRep, kMaxRepeaters> autoReps{};
   bool autoRepeater = false;           // a repeater on its own (it heard a main with devices); stored role 0
   bool repeaterEnabled = true;         // repeater mode (0x31): off, it's never a repeater, on its own or by hand
+  bool ledAlwaysOn = false;            // keep LED always on (0x4D, fw 0x0059+): disables 60 s auto-dim
+  // Compatibility mode and the USB fail-safe (0x4E, fw 0x005A+). usbMode: -1 not known, 0 all interfaces, 1
+  // compatibility mode, 2 the fail-safe (the USB controller or hub couldn't keep it; until it restarts).
+  bool compat = false;
+  int usbMode = -1, slotsLive = 0, failsafeWhy = 0;
   int satState = -1;                   // repeater: its LED state, 0 looking, 1 standby, 2 relaying, 3 weak
   // main: per slot, over the last second: answers relayed by a repeater, and taken in order
   std::array<double, kSlots> relayRelayedPerSec{}, relayAcceptedPerSec{};
@@ -281,6 +290,7 @@ class Dongle {
   void StopPairing(Done done);
   void Forget(int slot, Done done);             // -1: every slot
   void PowerOff(int slot, Done done);           // host command 0x9f "off!" through the radio
+  void PowerOffAll(Done done);                  // every device on now
   void Identify(int slot, Done done);           // read its config over the radio for its name
   // Read unnamed devices' configs by itself (off while the driver runs: it names them).
   void SetAutoIdentify(bool on) { autoIdentify_ = on; }
@@ -330,6 +340,10 @@ class Dongle {
   void SetRepeaters(uint8_t mask, bool save, Done done);
   // Repeater mode on or off (0x31, kept on the dongle). Off: never a repeater, and one now goes back to normal.
   void SetRepeaterMode(bool on, Done done);
+  // Keep dongle LED always on (0x4D, fw 0x0059+, kept on the dongle): disables 60 s auto-dim.
+  void SetLedAlwaysOn(bool on, Done done);
+  // Compatibility mode (0x4E, fw 0x005A+, kept on the dongle): 4 slots and 2 USB interfaces. The dongle restarts.
+  void SetCompat(bool on, Done done);
   // Low latency (0x4A, kept on the dongle): on, the radios drop frames rather than deliver them late.
   void SetLowLatency(bool on, Done done);
   // Testing switches (0x4B, until the dongle restarts): DML_TST_* bits.

@@ -3,7 +3,12 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include "device_config.hpp"
+#include "usb_transport.hpp"
 
 TEST(DeviceConfig, ReadsAndInflatesFeatureStream) {
   const std::string text = R"({"lighthouse_config":{"modelPoints":[[1,2,3]]}})";
@@ -74,4 +79,132 @@ TEST(DeviceConfig, AChunkLostOnTheWayRestartsTheStream) {
   ASSERT_TRUE(lh::usb::ReadDeviceConfig(read, &result, &error, true)) << error;
   EXPECT_EQ(result, text);
   EXPECT_EQ(starts, 2);
+}
+
+// SteamVR's device config cache (<dir>/lhr-xxxxxxxx/config.json): the stock driver keeps one per
+// device it has seen, and LoadSteamConfig falls back to it. A config read from the device is saved
+// there when SteamVR has none, compared when it has one, and never replaces it.
+namespace {
+struct TempDir {
+  std::filesystem::path path;
+  TempDir() {
+    path = std::filesystem::temp_directory_path() /
+           ("lh-steamcfg-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(path);
+  }
+  ~TempDir() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+  std::string Read(const std::string& rel) const {
+    std::ifstream f(path / rel, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  }
+  void Write(const std::string& rel, const std::string& text) const {
+    std::filesystem::create_directories((path / rel).parent_path());
+    std::ofstream(path / rel, std::ios::binary) << text;
+  }
+};
+const std::string kConfig =
+    R"({"device_class":"controller","device_serial_number":"LHR-0A1B2C3D","imu":{"acc_bias":[0.1,0.2,0.3]}})";
+}  // namespace
+
+TEST(SteamConfigCache, SavesTheDevicesConfigWhenSteamHasNone) {
+  TempDir dir;
+  const auto r = lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", kConfig);
+  EXPECT_EQ(r.state, lh::usb::CachedConfig::Saved) << r.detail;
+  EXPECT_EQ(dir.Read("lhr-0a1b2c3d/config.json"), kConfig);  // the device's bytes, as read
+  EXPECT_EQ(lh::usb::UsbTransport::LoadSteamConfig(dir.path.string(), "LHR-0A1B2C3D"), kConfig);
+}
+
+TEST(SteamConfigCache, SameConfigInOtherFormattingMatches) {
+  TempDir dir;
+  dir.Write("lhr-0a1b2c3d/config.json",
+            "{\n   \"device_class\" : \"controller\",\n   \"device_serial_number\" : \"LHR-0A1B2C3D\",\n"
+            "   \"imu\" : {\n      \"acc_bias\" : [ 0.1, 0.2, 0.3 ]\n   }\n}\n");
+  const std::string before = dir.Read("lhr-0a1b2c3d/config.json");
+  const auto r = lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", kConfig);
+  EXPECT_EQ(r.state, lh::usb::CachedConfig::Same) << r.detail;
+  EXPECT_EQ(dir.Read("lhr-0a1b2c3d/config.json"), before);
+}
+
+namespace {
+std::vector<std::string> Backups(const std::filesystem::path& folder) {
+  std::vector<std::string> names;
+  for (const auto& e : std::filesystem::directory_iterator(folder))
+    if (e.path().filename().string().rfind("config.json.bak-", 0) == 0) names.push_back(e.path().filename().string());
+  return names;
+}
+}  // namespace
+
+// The device's config is the one in use, and Doorman attaches from the cache: a copy that differs
+// (a type switch rewrote the device's config) follows the device, the old one kept beside it.
+TEST(SteamConfigCache, ADifferentCopyIsUpdatedAndTheOldOneKept) {
+  TempDir dir;
+  const std::string cached =
+      R"({"device_class":"controller","device_serial_number":"LHR-0A1B2C3D","imu":{"acc_bias":[0.4,0.2,0.3]}})";
+  dir.Write("lhr-0a1b2c3d/config.json", cached);
+  const auto r = lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", kConfig);
+  EXPECT_EQ(r.state, lh::usb::CachedConfig::Differs);
+  EXPECT_EQ(r.detail.rfind("imu; old copy kept as config.json.bak-", 0), 0u) << r.detail;
+  EXPECT_EQ(dir.Read("lhr-0a1b2c3d/config.json"), kConfig);
+  const auto backups = Backups(dir.path / "lhr-0a1b2c3d");
+  ASSERT_EQ(backups.size(), 1u);
+  EXPECT_EQ(dir.Read("lhr-0a1b2c3d/" + backups[0]), cached);
+  bool warn = false;
+  EXPECT_NE(lh::usb::DescribeCachedConfig("LHR-0A1B2C3D", r, &warn), "");
+  EXPECT_TRUE(warn);
+}
+
+TEST(SteamConfigCache, ADamagedCopyIsReplacedAndKept) {
+  TempDir dir;
+  dir.Write("lhr-0a1b2c3d/config.json", "{\"device_class\" : \"contr");
+  const auto r = lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", kConfig);
+  EXPECT_EQ(r.state, lh::usb::CachedConfig::Differs);
+  EXPECT_EQ(dir.Read("lhr-0a1b2c3d/config.json"), kConfig);
+  const auto backups = Backups(dir.path / "lhr-0a1b2c3d");
+  ASSERT_EQ(backups.size(), 1u);
+  EXPECT_EQ(dir.Read("lhr-0a1b2c3d/" + backups[0]), "{\"device_class\" : \"contr");
+}
+
+// Doorman reads a device again every few seconds until it's usable: one result per device.
+TEST(SteamConfigCache, OncePerDeviceAndFolder) {
+  TempDir dir;
+  EXPECT_EQ(lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", kConfig).state, lh::usb::CachedConfig::Saved);
+  EXPECT_EQ(lh::usb::KeepSteamConfig(dir.path.string(), "lhr-0a1b2c3d", kConfig).state, lh::usb::CachedConfig::Skipped);
+}
+
+TEST(SteamConfigCache, OnlyAnLhrSerialBecomesAPath) {
+  TempDir dir;
+  for (const std::string serial : {"IMMRSV-GLV-LEFT", "../LHR-0A1B2C3", "LHR-0A1B2C3G", "LHR-0A1B2C3D/x"}) {
+    std::string config = kConfig;
+    config.replace(config.find("LHR-0A1B2C3D"), 12, serial);
+    EXPECT_EQ(lh::usb::KeepSteamConfig(dir.path.string(), serial, config).state, lh::usb::CachedConfig::Skipped) << serial;
+  }
+  EXPECT_TRUE(std::filesystem::is_empty(dir.path));
+}
+
+TEST(SteamConfigCache, ASerialThatIsNotAStringIsSkippedNotThrown) {
+  TempDir dir;
+  bool warn = true;
+  const auto r = lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", R"({"device_serial_number":12})");
+  EXPECT_EQ(r.state, lh::usb::CachedConfig::Skipped);
+  EXPECT_EQ(lh::usb::DescribeCachedConfig("LHR-0A1B2C3D", r, &warn), "");
+  EXPECT_FALSE(warn);
+  EXPECT_TRUE(std::filesystem::is_empty(dir.path));
+}
+
+TEST(SteamConfigCache, NothingIsWrittenForAConfigThatIsNotThatDevices) {
+  TempDir dir;
+  // another serial in the config, no serial, not JSON: nothing saved
+  EXPECT_EQ(lh::usb::KeepSteamConfig(dir.path.string(), "LHR-99999999", kConfig).state, lh::usb::CachedConfig::Skipped);
+  EXPECT_EQ(lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", R"({"device_class":"controller"})").state,
+            lh::usb::CachedConfig::Skipped);
+  EXPECT_EQ(lh::usb::KeepSteamConfig(dir.path.string(), "LHR-0A1B2C3D", "{nope").state, lh::usb::CachedConfig::Skipped);
+  EXPECT_TRUE(std::filesystem::is_empty(dir.path));
+}
+
+TEST(SteamConfigCache, NoSteamFolderNoWrite) {
+  TempDir dir;
+  const std::string missing = (dir.path / "no-steam").string();
+  EXPECT_EQ(lh::usb::KeepSteamConfig(missing, "LHR-0A1B2C3D", kConfig).state, lh::usb::CachedConfig::Skipped);
+  EXPECT_EQ(lh::usb::KeepSteamConfig("", "LHR-0A1B2C3D", kConfig).state, lh::usb::CachedConfig::Skipped);
+  EXPECT_FALSE(std::filesystem::exists(missing));
 }

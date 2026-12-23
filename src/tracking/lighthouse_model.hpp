@@ -70,25 +70,43 @@ void QuatRotate(const T q[4], const P p[3], T out[3]) {
   out[2] = e + e + p[2];
 }
 
+constexpr double kSixth = 0.5235987755982988;  // pi/6: 0x1a9770, table 0x1a2970
+
+// Only the base calibration determines these values. A room solve can share
+// them across all observations and iterations of the same sweep plane.
+struct SweepTilt {
+  double tangent, sine, cosine;
+};
+
+inline SweepTilt PrepareTilt(int model, int axis, const double* cal14) {
+  double tilt = cal14[axis * kCalPerAxis + kTilt];
+  if (model < 2 || model > 5) return {std::tan(tilt), 0, 1};
+  const int side = model == 3 || model == 5 ? 1 - axis : axis;
+  tilt += side == 0 ? -kSixth : kSixth;
+  return {std::tan(tilt), std::sin(tilt), std::cos(tilt)};
+}
+
 // LH1 sweep angle of point (x,y,z) in base frame for one axis (model type 1).
 // cal points at the 7 doubles of that axis.
 template <typename T>
-T Lh1Angle(int axis, const T& x, const T& y, const T& z, const double* cal) {
+T Lh1Angle(int axis, const T& x, const T& y, const T& z, const double* cal,
+           const SweepTilt* prepared = nullptr) {
   using std::asin;
   using std::atan2;
   using std::cos;
   using std::sqrt;
   using std::tan;
+  const T tangent = prepared ? T(prepared->tangent) : tan(T(cal[kTilt]));
   const T nz = -z;
   if (axis == 0) {
     T a = atan2(nz, x) - cal[kPhase];
-    a = a - asin((tan(T(cal[kTilt])) * y) / sqrt(z * z + x * x));
+    a = a - asin((tangent * y) / sqrt(z * z + x * x));
     a = a - cos(a + cal[kGibPhase]) * cal[kGibMag];
     const T d = atan2(y, nz);
     return (cal[kCurve] * d) * d + a;
   }
   T a = atan2(nz, -y) - cal[kPhase];
-  a = a - asin((tan(T(cal[kTilt])) * x) / sqrt(z * z + y * y));
+  a = a - asin((tangent * x) / sqrt(z * z + y * y));
   a = a - cos(a + cal[kGibPhase]) * cal[kGibMag];
   const T d = atan2(x, nz);
   return (cal[kCurve] * d) * d + a;
@@ -104,22 +122,17 @@ T Lh1Angle(int axis, const T& x, const T& y, const T& z, const double* cal) {
 constexpr double kLh2Curve[4] = {0.0076069798, 5.3685255e-06, 0.0028679863, -8.0108022e-06};  // 0x1a3700
 
 template <typename T>
-bool Lh2Angle(int plane, bool flip, const T& x, const T& y, const T& z, const double* cal, T* out) {
+bool Lh2Angle(int plane, const SweepTilt& tilt, const T& x, const T& y, const T& z, const double* cal, T* out) {
   using std::asin;
   using std::atan2;
-  using std::cos;
   using std::sin;
   using std::sqrt;
-  using std::tan;
-  constexpr double kSixth = 0.5235987755982988;  // pi/6: 0x1a9770, table 0x1a2970
   const T nz = -z;
   const T b = atan2(nz, x);
-  const int side = flip ? 1 - plane : plane;
-  const double tilt = cal[kTilt] + (side == 0 ? -kSixth : kSixth);
   const T r2 = nz * nz + x * x;
-  const T s = (T(tan(tilt)) * y) / sqrt(r2);
+  const T s = (T(tilt.tangent) * y) / sqrt(r2);
   if (s < T(-1.0) || s > T(1.0)) return false;
-  const double sn = sin(tilt), cs = cos(tilt);
+  const double sn = tilt.sine, cs = tilt.cosine;
   const T u = y / (sqrt(r2 + y * y) * cs);
   if (u > T(1.0) || u < T(-1.0)) return false;
   const T e = asin(u);  // elevation of the point off the plane's sweep
@@ -144,18 +157,20 @@ bool Lh2Angle(int plane, bool flip, const T& x, const T& y, const T& z, const do
 // 0x1a9a60; types 4 and 5 plane 0: 9.25 mm, 0x1a9b40). cal14 is the whole base
 // calibration (both axes). LH2 points outside the model's domain return NaN.
 template <typename T>
-T BaseAngle(int model, int axis, const T& x, const T& y, const T& z, const double* cal14) {
+T BaseAngle(int model, int axis, const T& x, const T& y, const T& z, const double* cal14,
+            const SweepTilt* prepared = nullptr) {
   const double* cal = cal14 + axis * kCalPerAxis;
   if (model >= 2 && model <= 5) {
     double dy = 0;
     if (model == 3 && axis == 1) dy = 0.00914;
     if (model >= 4 && axis == 0) dy = 0.00925;
     T out;
-    if (!Lh2Angle(axis, model == 3 || model == 5, x, T(y - dy), z, cal, &out))
+    const SweepTilt tilt = prepared ? *prepared : PrepareTilt(model, axis, cal14);
+    if (!Lh2Angle(axis, tilt, x, T(y - dy), z, cal, &out))
       return T(std::numeric_limits<double>::quiet_NaN());
     return out;
   }
-  return Lh1Angle(axis, x, y, z, cal);
+  return Lh1Angle(axis, x, y, z, cal, prepared);
 }
 
 // Full CSensorPositionAngular, any model type: state -> predicted angle.

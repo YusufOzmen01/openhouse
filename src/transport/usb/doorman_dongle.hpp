@@ -55,9 +55,8 @@ extern bool g_doormanHidapiScan;
 extern bool g_doormanNoOpenThread;
 
 // The dongle's USB data interfaces: interface 0 carries commands and replies, slot s streams on
-// interface s % (its count) (dongle-fw usb_descriptors.c): five from firmware 0x002B, four before.
-constexpr int kDoormanInterfaces = 5;   // the most a dongle has
-int DoormanInterfaceCount(unsigned short firmware);   // from the USB bcdDevice
+// interface s % (its count) (dongle-fw usb_descriptors.c).
+constexpr int kDoormanInterfaces = 5;   // the most a dongle has (2 in compatibility mode, 1 in the USB fail-safe)
 // Older than the firmware this driver was built with (doorman/common/doorman_versions.h).
 bool DongleOutdated(int firmware);
 bool RadioOutdated(uint32_t radio);
@@ -174,6 +173,7 @@ class DoormanDongle {
   // Link stats of each paired slot (dongle command 0x23, polled each second). Any thread.
   struct SlotStat {
     int slot = 0; bool used = false, active = false; DeviceId serial;
+    bool off = false;   // compatibility mode: the slot takes no device (its pairing stays)
     double kBytesPerSec = 0, framesPerSec = 0, lossPercent = -1, dropsPerSec = 0;
     int rssiDongle = 0, rssiDevice = 0, devicesOnDongle = 0;
     std::string name; bool haveName = false;   // the name kept on the dongle (haveName: it keeps names)
@@ -199,6 +199,7 @@ class DoormanDongle {
   bool StartRadioUpdate(int slot);
   // Devices whose radio isn't this openhouse's (radio::Outdated: older or newer) get their update started on their own.
   void SetAutoRadioUpdate(bool on) { autoRadioUpdate_ = on; }
+  void SetSaveSteamConfig(bool on) { saveSteamConfig_ = on; }   // KeepSteamConfig after a config read
 
  private:
   struct Slot {
@@ -277,6 +278,8 @@ class DoormanDongle {
     double lastLightT = 0, lightRejoinT = -1e9; bool streamedLight = false; int lightRejoins = 0;
     double mcuBusyT = -1e9;   // last feature read sent: its main MCU busy answering
     bool lightRejoined = false;   // made to rejoin for no light, and none since
+    bool lightOnLink = false;     // light since this link (re)started: dark after it is a cover, not a stuck radio
+    bool darkRejoined = false;    // made to rejoin after going dark that way, and no light since
     int silentRejoins = 0, garbledRejoins = 0;
     uint32_t logPolls = 0, logOk = 0, logBytes = 0, logDrops = 0; double logT = 0; bool logHave = false;   // the log line's last counters   // from feature 0x05 (devices without 'H', e.g. stock main firmware)
   };
@@ -397,6 +400,7 @@ class DoormanDongle {
   std::vector<SlotStat> statsCache_;   // under mutex_
   std::array<bool, kSlots> wantRadioUpdate_{};   // under mutex_: StartRadioUpdate, taken by Pump
   std::atomic<bool> autoRadioUpdate_{false};
+  std::atomic<bool> saveSteamConfig_{false};
   // Repeaters (dongle firmware 0x0031+): 0x3F is probed once after the dongle opens; if it answers status 1
   // (upstream firmware), nothing more is sent. The role is read again after a restart or role change, and the
   // status every second.
@@ -405,6 +409,10 @@ class DoormanDongle {
   std::array<int, 4> repSeq_{-1, -1, -1, -1};       // pending seq: 0x3D p0; 0x3E p0 or 0x3D p1; 0x3E p1; 0x3E p2
   int relayFirst_ = 0;
   int autoMask_ = 0;
+  // Compatibility mode and the USB fail-safe (kCmdCompat), read on each open. Under mutex_.
+  struct UsbMode { bool compat = false; int mode = -1, slotsLive = 0, failsafeWhy = 0; };
+  UsbMode usb_;
+  bool reopen_ = false;   // reader thread: fewer interfaces open than it has
   std::atomic<int> board_{-1};                      // info byte 57                                // repeaters that joined on their own (0x3E byte 38)
   struct AutoInfo { uint32_t base = 0; std::string serial; int board = -1, firmware = 0, state = -1, hearsMain = 0; };
   std::array<AutoInfo, 2> autoInfo_{};              // 0x3E page 2, per repeater id                              // first slot of the last 0x3E page 1 request: 0 or 4

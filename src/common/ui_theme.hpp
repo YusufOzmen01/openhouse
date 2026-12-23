@@ -67,13 +67,15 @@ inline ImVec4 CardColor() { return ImVec4(0.11f, 0.122f, 0.157f, 0.92f); }
 // ---- icons ----
 
 enum class Icon {
-  Download, Refresh, Trash, Chip, Restore, BaseStation, Wireless, Dongle, Tracker, Wire,
+  Download, Update, Refresh, Trash, Chip, Restore, BaseStation, Wireless, Dongle, Tracker, Wire,
   Overview, Map, Settings, Debug, About, Slots, Channels, Record, Folder, Wrench, Headset,
   Repeater,  // a dongle with two radio arcs on each side
   Plug,      // a USB plug on its cable
   Charger,   // a wall charger: prongs, body and a USB port
   Timing,    // a stopwatch: ring, crown, one hand
-  Hand       // an open hand: palm and five fingers
+  Body,      // a person: head, arms out and legs apart
+  Check,     // a tick
+  Next       // a right-facing chevron
 };
 
 inline void Arc(ImDrawList* dl, ImVec2 c, float r, float a0, float a1, ImU32 col, float th) {
@@ -111,6 +113,12 @@ inline void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col) {
     case Icon::Download:
       dl->AddLine(P(0, -0.85f), P(0, 0.0f), col, th);
       dl->AddTriangleFilled(P(-0.36f, -0.05f), P(0.36f, -0.05f), P(0, 0.38f), col);
+      dl->PathLineTo(P(-0.8f, 0.35f)); dl->PathLineTo(P(-0.8f, 0.8f)); dl->PathLineTo(P(0.8f, 0.8f)); dl->PathLineTo(P(0.8f, 0.35f));
+      dl->PathStroke(col, 0, th);
+      break;
+    case Icon::Update:
+      dl->AddLine(P(0, 0.36f), P(0, -0.45f), col, th);
+      dl->AddTriangleFilled(P(-0.36f, -0.40f), P(0.36f, -0.40f), P(0, -0.84f), col);
       dl->PathLineTo(P(-0.8f, 0.35f)); dl->PathLineTo(P(-0.8f, 0.8f)); dl->PathLineTo(P(0.8f, 0.8f)); dl->PathLineTo(P(0.8f, 0.35f));
       dl->PathStroke(col, 0, th);
       break;
@@ -293,13 +301,26 @@ inline void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float s, ImU32 col) {
       dl->AddCircleFilled(o, th * 0.9f, col, 12);
       break;
     }
-    case Icon::Hand: {
-      // Palm + four fingers + thumb out to the left.
-      dl->AddRect(P(-0.42f, 0.02f), P(0.56f, 0.85f), col, h * 0.25f, 0, th);
-      const float xs[4] = {-0.30f, -0.05f, 0.20f, 0.44f};
-      const float tops[4] = {-0.72f, -0.88f, -0.80f, -0.58f};
-      for (int i = 0; i < 4; ++i) dl->AddLine(P(xs[i], 0.02f), P(xs[i], tops[i]), col, th * 1.25f);
-      dl->AddLine(P(-0.42f, 0.36f), P(-0.80f, -0.06f), col, th * 1.25f);
+    case Icon::Body: {
+      const float t = th * 1.1f;
+      dl->AddCircle(P(0, -0.66f), h * 0.2f, col, 20, t);
+      dl->AddLine(P(0, -0.38f), P(0, 0.22f), col, t);                                     // spine
+      dl->PathLineTo(P(-0.72f, -0.02f)); dl->PathLineTo(P(-0.42f, -0.26f)); dl->PathLineTo(P(0.42f, -0.26f));
+      dl->PathLineTo(P(0.72f, -0.02f)); dl->PathStroke(col, 0, t);                         // arms
+      dl->PathLineTo(P(-0.38f, 0.92f)); dl->PathLineTo(P(-0.22f, 0.22f)); dl->PathLineTo(P(0.22f, 0.22f));
+      dl->PathLineTo(P(0.38f, 0.92f)); dl->PathStroke(col, 0, t);                          // hips and legs
+      for (const ImVec2 j : {P(-0.72f, -0.02f), P(0.72f, -0.02f), P(-0.38f, 0.92f), P(0.38f, 0.92f), P(0, -0.08f)})
+        dl->AddCircleFilled(j, t * 1.15f, col, 10);                                          // the joints trackers go on
+      break;
+    }
+    case Icon::Check: {
+      const ImVec2 pts[3] = {P(-0.62f, 0.02f), P(-0.18f, 0.5f), P(0.66f, -0.5f)};
+      dl->AddPolyline(pts, 3, col, 0, th * 1.6f);
+      break;
+    }
+    case Icon::Next: {
+      const ImVec2 pts[3] = {P(-0.25f, -0.6f), P(0.35f, 0.f), P(-0.25f, 0.6f)};
+      dl->AddPolyline(pts, 3, col, 0, th * 1.6f);
       break;
     }
   }

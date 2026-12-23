@@ -248,7 +248,7 @@ def main_of(base, skip):
         h.close()
     return None
 
-def set_mask(h, mask, save):   # save: also write to flash now (stops the radio ~85 ms: setup only)
+def set_mask(h, mask, save):   # save: also write to flash now (0x005B+: in 1 ms slices; before, it stopped the radio ~85 ms)
     st, _ = cmd(h, 0x3C, bytes([mask, 1 if save else 0]))
     if st: sys.exit(f"the main refused repeater mask {mask:#x} ({st})")
 

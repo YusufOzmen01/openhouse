@@ -12,6 +12,10 @@
 /* USB data interfaces: slot s streams on interface s % DONGLE_NIF (interface 0 also carries commands).
    Five since 0x002B (four before): hosts take the count from bcdDevice. */
 #define DONGLE_NIF         5
+/* Compatibility mode (cmd 0x4E), for hubs that can't carry every radio's endpoints (a multi-radio receiver):
+   COMPAT_NIF interfaces and COMPAT_SLOTS slots. The fail-safe exposes interface 0 alone. */
+#define COMPAT_NIF         2
+#define COMPAT_SLOTS       4
 #define STREAM_KIND        0x80   /* IN report: [0x80][slot][n][n bytes of [len][frame]... stream] */
 
 /* host <-> dongle, 64-byte HID reports (no report ID)
@@ -23,6 +27,9 @@ enum {
     /* self-update (banks.h): [size u32][crc u32] erases the other bank; [offset u32][n][n bytes] writes
        into it; commit checks the CRC, writes its header (next sequence number) and restarts into it */
     CMD_BANK_BEGIN = 0x40, CMD_BANK_WRITE = 0x41, CMD_BANK_COMMIT = 0x42,
+    /* compatibility mode: [0 off / 1 on / 0xFF read] -> [stored][USB mode now: 0 full, 1 compatibility, 2 fail-safe]
+       [slots live][fail-safe reason: 0 none, 1 reset after being configured, 2 never configured]. A change restarts the dongle. */
+    CMD_COMPAT = 0x4E,
 };
 enum { ST_OK = 0, ST_BAD_CMD = 1, ST_BAD_ARG = 2, ST_TIMEOUT = 3,
        ST_UNSIGNED = 4,     /* a bank update over the air without a valid signature (ohsign.h) */

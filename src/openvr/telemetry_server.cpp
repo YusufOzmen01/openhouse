@@ -102,9 +102,7 @@ void TelemetryServer::Log(double time, LogLevel level, const std::string& serial
 
 void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                                    const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                                   const std::vector<DoormanRepeaterStatus>& doormanDongles,
-                                   const std::map<std::string, ControllerFingerCalibration>& fingerCalibrations,
-                                   const std::map<std::string, FingerDiagState>& fingerDiags) {
+                                   const std::vector<DoormanRepeaterStatus>& doormanDongles) {
   if (!thread_.joinable()) return;
   {
     std::lock_guard lock(mutex_);
@@ -140,28 +138,15 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     json inFilter = json::array();
     for (uint32_t b : pose.bases) inFilter.push_back(BaseName(b));
     const auto battery = u ? u->batteryPercent : d.info.batteryPercent;
-    json dev = {{"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
-                {"hand", d.info.controllerRole}, {"connected", u ? u->connected : d.info.connected},
-                {"enabled", d.info.enabled}, {"imuDisabled", d.info.imuDisabled}, {"battery", battery ? json(*battery) : json(nullptr)},
-                {"charging", u ? u->charging : d.info.charging}, {"state", StateName(pose.state)},
-                {"valid", pose.valid}, {"p", json::array({p[0], p[1], p[2]})},
-                {"q", json::array({q[0], q[1], q[2], q[3]})}, {"v", Vec(pose.velocity)},
-                {"primary", pose.primaryBase ? BaseName(pose.primaryBase) : ""}, {"bases", inFilter},
-                {"coverage", coverage}, {"basesSeen", seeing}, {"result", ResultName(pose.result)}};
-    if (d.info.role == DeviceRole::Controller) {
-      dev["controllerType"] = d.info.controllerType == ControllerType::Index      ? "index"
-                              : d.info.controllerType == ControllerType::ViveWand ? "wand"
-                                                                                  : "mapped";
-    }
+    json dev = json::object();
+    if (d.info.role == DeviceRole::Controller && d.info.controllerType == ControllerType::Index) dev["index"] = true;
     const auto& optInput = (u && u->input) ? u->input : d.input;
     if (d.info.role == DeviceRole::Controller && d.info.controllerType == ControllerType::Index && optInput) {
       const ControllerInput& raw = *optInput;
-      const auto calIt = fingerCalibrations.find(d.info.serial);
-      const ControllerFingerCalibration cal =
-          calIt == fingerCalibrations.end() ? ControllerFingerCalibration::Default() : calIt->second;
-      const ControllerInput c = cal.Apply(raw);
+      ControllerInput c = raw;
+      if (auto it = indexProfiles.find(d.info.serial); it != indexProfiles.end()) it->second.Apply(c);
       const double curl = (c.fingerMiddle + c.fingerRing + c.fingerPinky) / 3.0;
-      const double gripThreshold = cal.enabled ? double(cal.gripTouchThreshold) : 0.7;
+      constexpr double gripThreshold = .7;
       auto touchBits = [](const ControllerInput& in) {
         return int(in.triggerTouch) | (int(in.thumbstickTouch) << 1) | (int(in.trackpadTouch) << 2) |
                (int(in.aTouch) << 3) | (int(in.bTouch) << 4) | (int(in.systemTouch) << 5);
@@ -184,9 +169,9 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
           {"clicks", clicks},
       };
     }
-    if (const auto diagIt = fingerDiags.find(d.info.serial); diagIt != fingerDiags.end()) {
+    if (const auto diagIt = indexDiagnostics.find(d.info.serial); diagIt != indexDiagnostics.end()) {
       const FingerDiagState& fg = diagIt->second;
-      if (fg.mode != "off" || fg.active || !fg.lastAction.empty() || fg.frames > 0) {
+      if (fg.mode != "off" || fg.active || fg.frames > 0) {
         json pads = json::array();
         for (int v : fg.pads) pads.push_back(v);
         dev["fingerDiag"] = {
@@ -200,18 +185,26 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
             {"fsrTopAdc", fg.fsrTopAdc},
             {"fsrGripAdc", fg.fsrGripAdc},
             {"stickRaw", json::array({fg.stickRawX, fg.stickRawY})},
-            {"lastAction", fg.lastAction},
+
         };
       }
     }
-    devices.push_back(std::move(dev));
+    devices.push_back({{"indexSensors", std::move(dev)}, {"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
+                       {"hand", d.info.controllerRole}, {"connected", u ? u->connected : d.info.connected},
+                       {"enabled", d.info.enabled}, {"imuDisabled", d.info.imuDisabled}, {"holdCovered", d.info.holdCovered}, {"battery", battery ? json(*battery) : json(nullptr)},
+                       {"charging", u ? u->charging : d.info.charging}, {"state", StateName(pose.state)},
+                       {"valid", pose.valid}, {"p", json::array({p[0], p[1], p[2]})},
+                       {"q", json::array({q[0], q[1], q[2], q[3]})}, {"v", Vec(pose.velocity)},
+                       {"primary", pose.primaryBase ? BaseName(pose.primaryBase) : ""}, {"bases", inFilter},
+                       {"coverage", coverage}, {"basesSeen", seeing}, {"result", ResultName(pose.result)},
+                       {"holdLeft", pose.holdLeft}});
   }
   json rx = json::array();
   for (const auto& r : receivers) {
     json e = {{"serial", r.serial}, {"connected", r.connected}, {"kind", r.kind}, {"linked", r.linked},
               {"kBytesPerSec", r.kBytesPerSec}, {"framesPerSec", r.framesPerSec}};
     if (r.slot >= 0) {   // a Doorman Dongle slot
-      e["slot"] = r.slot; e["paired"] = r.paired; e["loss"] = r.lossPercent; e["drops"] = r.dropsPerSec;
+      e["slot"] = r.slot; e["paired"] = r.paired; if (r.off) e["off"] = true; e["loss"] = r.lossPercent; e["drops"] = r.dropsPerSec;
       e["rssi"] = {r.rssiDongle, r.rssiDevice};
       if (r.firmware) { e["firmware"] = r.firmware; e["firmwareOld"] = r.firmwareOld; }
       if (r.radio) { e["radio"] = r.radio; e["radioOld"] = r.radioOld; e["radioIncompatible"] = r.radioIncompatible; }
@@ -231,6 +224,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     char base[12];
     std::snprintf(base, sizeof base, "%08X", unsigned(p.netBase));
     json e = {{"serial", p.serial}, {"role", p.role == 1 ? "repeater" : "main"}, {"netBase", base}, {"board", p.board}, {"auto", p.autoRole}};
+    if (p.usbMode >= 0) { e["compat"] = p.compat; e["usbMode"] = p.usbMode; e["slotsLive"] = p.slotsLive; e["failsafeWhy"] = p.failsafeWhy; }
     if (p.role == 0) {
       json reps = json::array();
       for (const auto& x : p.repeaters)

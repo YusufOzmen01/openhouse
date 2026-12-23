@@ -8,13 +8,12 @@
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
-#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "common/finger_calibration.hpp"
+#include "common/index_workarounds.hpp"
 #include "common/net.hpp"
 #include "lh/log_level.hpp"
 #include "lh/session.hpp"
@@ -39,12 +38,13 @@ class TelemetryServer {
   bool Start(int port, std::string host, std::string* error = nullptr);
   void Stop();
 
+  // Published and consumed on the driver thread only.
+  IndexWorkarounds::Profiles indexProfiles;
+  std::map<std::string, FingerDiagState> indexDiagnostics;
   void Log(double time, LogLevel level, const std::string& serial, const std::string& text);
   void PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                     const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                    const std::vector<DoormanRepeaterStatus>& doormanDongles = {},
-                    const std::map<std::string, ControllerFingerCalibration>& fingerCalibrations = {},
-                    const std::map<std::string, FingerDiagState>& fingerDiags = {});
+                    const std::vector<DoormanRepeaterStatus>& doormanDongles = {});
   // The driver's settings as the overlay shows them: a JSON object, sent in every state.
   void SetSettings(std::string json);
 

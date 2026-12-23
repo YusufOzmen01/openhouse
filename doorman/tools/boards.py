@@ -29,6 +29,8 @@ build/doorman_dongle_<name>*, its zip <name>.zip):
   kind        dongle (default) | index_radio | nekovr_radio | check (built in CI, never shipped)
   dfu_by_pads its bootloader only starts from its pads
   sync        a NekoVR receiver radio on a synced receiver (radio 1 drives the board's sync line; Valve VR Radio)
+  tundra      a Tundra Labs SW receiver's radio (kind nekovr_radio: the same build and flashing; its stock firmware is
+              Valve VR Radio, as a synced NekoVR receiver's)
 """
 import json
 import pathlib
@@ -164,11 +166,12 @@ def cstr(s):
 def cpp(boards):
     rows = []
     for b in sorted((b for b in boards if b['kind'] != 'check'), key=lambda b: (b['id'], b['softdevice'], b['name'])):
-        rows.append('  {%s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s},' % (
+        rows.append('  {%s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s},' % (
             cstr(b['name']), b['id'], 'true' if b['softdevice'] else 'false', cstr(b['display']), cstr(b.get('note', '')),
             cstr(b['soc']), cstr(b['bootloader']),
             'true' if b['kind'] == 'index_radio' else 'false', 'true' if b['kind'] == 'nekovr_radio' else 'false',
             'true' if b.get('sync') else 'false',
+            'true' if b.get('tundra') else 'false',
             'true' if b.get('dfu_by_pads') else 'false',
             cstr(b.get('slimevr_board', ''))))
     return f'''// Doorman dongle boards, made by doorman/tools/boards.py from doorman/boards/*.json. Don't edit:
@@ -192,6 +195,7 @@ struct Board {{
   bool indexRadio;
   bool nekoRadio;            // a NekoVR receiver's radio build (same flash as the Index, its own product string)
   bool nekoSync;             // ... for a synced receiver (its stock firmware: the Valve VR Radio sync build)
+  bool tundra;               // ... for a Tundra receiver (its stock firmware: Valve VR Radio)
   bool dfuByPads;
   const char* slimevrBoard;  // optional CONFIG_BOARD name from SlimeVR nRF Receiver `info`
 }};

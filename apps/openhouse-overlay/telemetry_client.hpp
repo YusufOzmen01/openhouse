@@ -25,17 +25,13 @@ struct LogLine {
 struct Coverage { std::string base; int frames = 0; double sensors = 0; };
 
 struct Device {
-  std::string serial, role, controllerType, model, hand, state, primary, name;
-  bool connected = false, enabled = true, charging = false, valid = false, imuDisabled = false;
-  std::optional<int> battery;
-  std::array<double, 3> p{}, v{};
-  std::array<double, 4> q{1, 0, 0, 0};
-  std::vector<std::string> bases;  // in the filter
-  std::vector<Coverage> coverage;  // light in the last 0.5 s
+  std::string serial, role, model, hand, state, primary, name;
+  bool connected = false, enabled = true, charging = false, valid = false, imuDisabled = false, holdCovered = true;
+  bool indexController = false;
   struct Input {
     bool present = false;
     std::array<double, 4> rawFingers{};  // index, middle, ring, pinky (0..1 from hardware)
-    std::array<double, 4> fingers{};     // after personalized calibration
+    std::array<double, 4> fingers{};     // after sensor workarounds
     double trigger = 0, rawGripForce = 0, gripForce = 0, gripValue = 0, padForce = 0;
     bool gripTouch = false;
     std::array<double, 2> stick{}, pad{};
@@ -43,12 +39,18 @@ struct Device {
   } input;
   struct FingerDiag {
     bool present = false, active = false, haveAdc = false;
-    std::string mode = "off", lastAction;
+    std::string mode = "off";
     double age = -1.0;
     uint64_t frames = 0;
     std::array<int, 42> pads{};
     int triggerAdc = 0, fsrTopAdc = 0, fsrGripAdc = 0, stickRawX = 0, stickRawY = 0;
   } fingerDiag;
+  std::optional<int> battery;
+  double holdLeft = 0;  // s left of a covered hold
+  std::array<double, 3> p{}, v{};
+  std::array<double, 4> q{1, 0, 0, 0};
+  std::vector<std::string> bases;  // in the filter
+  std::vector<Coverage> coverage;  // light in the last 0.5 s
 };
 
 struct Base {
@@ -85,6 +87,8 @@ struct Dongle {
   std::string serial, role, netBase;   // role "main" or "repeater"
   int board = -1;                      // 0 Pro Micro, 1 Holyiot, 2 PCA10059, 3 Kuroshin
   bool autoRole = false;               // repeater: on its own, a dongle again once it pairs or its device turns on
+  bool compat = false;                 // compatibility mode (4 slots)
+  int usbMode = -1;                    // -1 not known, 0 all interfaces, 1 compatibility mode, 2 the USB fail-safe
   struct Repeater {
     int id = 0; bool answering = false; double lastAnswer = -1, asksPerSec = 0, answersPerSec = 0;
     bool wireless = false;             // joined on its own over the air: what it said of itself

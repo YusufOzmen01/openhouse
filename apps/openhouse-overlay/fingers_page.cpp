@@ -1,6 +1,6 @@
 #include "ui.hpp"
 
-#include "common/finger_calibration.hpp"
+#include "common/index_workarounds.hpp"
 #include "common/i18n.hpp"
 #include "common/ui_fonts.hpp"
 #include "common/ui_theme.hpp"
@@ -25,7 +25,7 @@ const ImVec4 kGood{0.36f, 0.80f, 0.45f, 1}, kWarn{1.00f, 0.78f, 0.30f, 1}, kBad{
     kInfo{0.45f, 0.70f, 1.00f, 1}, kOff{0.55f, 0.58f, 0.62f, 1}, kAccent{1.00f, 0.86f, 0.55f, 1};
 
 bool IsIndexController(const Device& d) {
-  return d.role == "controller" && d.controllerType == "index";
+  return d.role == "controller" && d.indexController;
 }
 
 std::string ControllerLabel(const Device& d) {
@@ -192,7 +192,7 @@ void DrawTopControlsDiagram(const Device& d, float stickDeadzone) {
 }
 
 // Dual horizontal gauge showing raw [0..1] (with min/max markers) above calibrated [0..1].
-void DrawFingerDualBar(const char* name, double raw, double cal, float minV, float maxV, bool calEnabled) {
+void DrawFingerDualBar(const char* name, double raw, double cal) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float fs = ImGui::GetFontSize();
   const float labelW = fs * 5.2f;
@@ -223,45 +223,15 @@ void DrawFingerDualBar(const char* name, double raw, double cal, float minV, flo
     dl->AddRectFilled(ImVec2(b0.x, splitY + 1.0f), ImVec2(b0.x + barW * cClamped, b1.y),
                       IM_COL32(86, 168, 255, 235), fs * 0.20f);
   }
-  // Min / Max calibration window ticks on the raw strip
-  if (calEnabled) {
-    const float mx0 = b0.x + barW * std::clamp(minV, 0.0f, 1.0f);
-    const float mx1 = b0.x + barW * std::clamp(maxV, 0.0f, 1.0f);
-    dl->AddLine(ImVec2(mx0, b0.y), ImVec2(mx0, b1.y), IM_COL32(242, 196, 82, 220), 1.6f);
-    dl->AddLine(ImVec2(mx1, b0.y), ImVec2(mx1, b1.y), IM_COL32(98, 206, 120, 220), 1.6f);
-  }
   dl->AddRect(b0, b1, IM_COL32(65, 72, 88, 180), fs * 0.25f);
 
   ImGui::InvisibleButton(name, ImVec2(barW, barH + fs * 0.2f));
   if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip(TR("%s\nRaw from controller: %.0f%%\nCalibrated output: %.0f%%\nWindow: %.0f%% .. %.0f%%"),
-                      name, rClamped * 100.f, cClamped * 100.f, minV * 100.f, maxV * 100.f);
+    ImGui::SetTooltip(TR("%s\nRaw from controller: %.0f%%\nAfter workarounds: %.0f%%"),
+                      name, rClamped * 100.f, cClamped * 100.f);
   }
   ImGui::SameLine(labelW + barW + fs * 0.5f);
   ImGui::Text(NOTR("%3.0f%% > %3.0f%%"), rClamped * 100.f, cClamped * 100.f);
-}
-
-// Mini response curve preview showing how raw [0..1] maps to calibrated [0..1] for one finger.
-void DrawMiniCurve(const lh::ControllerFingerCalibration& cal, size_t fingerIdx, double liveRaw, float side) {
-  ImDrawList* dl = ImGui::GetWindowDrawList();
-  const ImVec2 p0 = ImGui::GetCursorScreenPos();
-  const ImVec2 p1(p0.x + side, p0.y + side);
-  dl->AddRectFilled(p0, p1, IM_COL32(20, 23, 30, 240), 4.0f);
-  dl->AddLine(ImVec2(p0.x, p1.y), ImVec2(p1.x, p0.y), IM_COL32(60, 66, 80, 120), 1.0f);
-  ImVec2 prev{};
-  constexpr int kSteps = 24;
-  for (int i = 0; i <= kSteps; ++i) {
-    const double x = double(i) / double(kSteps);
-    const double y = cal.RemapFinger(fingerIdx, x);
-    const ImVec2 pt(p0.x + float(x) * side, p1.y - float(y) * side);
-    if (i > 0) dl->AddLine(prev, pt, lh::ui::kAccent, 1.8f);
-    prev = pt;
-  }
-  const double rx = std::clamp(std::isfinite(liveRaw) ? liveRaw : 0.0, 0.0, 1.0);
-  const double ry = cal.RemapFinger(fingerIdx, rx);
-  dl->AddCircleFilled(ImVec2(p0.x + float(rx) * side, p1.y - float(ry) * side), 3.6f, lh::ui::kGreen, 12);
-  dl->AddRect(p0, p1, IM_COL32(70, 76, 92, 180), 4.0f);
-  ImGui::Dummy(ImVec2(side, side));
 }
 
 }  // namespace
@@ -274,7 +244,7 @@ void Ui::PollFingerDiag(double now) {
   }
   std::string wantSerial;
   std::string wantMode = "off";
-  if (page_ == Page::Fingers && fingerDiagEnabled_ && !selectedFingerDevice_.empty()) {
+  if (page_ == Page::IndexDiagnostics && fingerDiagEnabled_ && !selectedFingerDevice_.empty()) {
     for (const auto& d : client_.Current().devices) {
       if (d.serial == selectedFingerDevice_ && d.connected && IsIndexController(d)) {
         wantSerial = d.serial;
@@ -309,15 +279,16 @@ void Ui::PollFingerDiag(double now) {
   }
 }
 
-void Ui::Fingers() {
-  Title(TR("Finger tracking & calibration"), lh::ui::Icon::Hand);
+void Ui::IndexDiagnostics() {
+  Title(TR("Index sensor diagnostics"), lh::ui::Icon::Wrench);
+  if (ImGui::Button(TR("Back to Settings"))) { page_ = Page::Settings; return; }
   if (!client_.Connected() || !client_.HaveState()) {
     ImGui::TextColored(kBad, TR("Not connected to the driver"));
     return;
   }
   const State& s = client_.Current();
   const json st = ParseSettings(s);
-  const auto savedMap = lh::ControllerFingerCalibration::ParseAll(st);
+  const auto savedMap = lh::IndexWorkarounds::ParseAll(st);
   const float hostThumbDz = st.value("thumbDeadzone", 0.05f);
 
   std::vector<const Device*> controllers;
@@ -355,8 +326,8 @@ void Ui::Fingers() {
     if (!c->connected) btn += std::string(" — ") + TR("Off");
     if (BigButton(btn.c_str())) {
       selectedFingerDevice_ = c->serial;
-      separationMessage_.clear();
-      fingerWizardStep_ = 0;
+
+
     }
     if (sel) ImGui::PopStyleColor(2);
     ImGui::PopID();
@@ -364,78 +335,16 @@ void Ui::Fingers() {
   }
   if (!dev) return;
 
-  // Keep draft calibration synced with driver settings unless the user is mid-drag or running the wizard.
-  const auto savedIt = savedMap.find(dev->serial);
-  const lh::ControllerFingerCalibration savedCal =
-      savedIt == savedMap.end() ? lh::ControllerFingerCalibration::Default() : savedIt->second;
-  if (!fingerDrafts_.count(dev->serial) ||
-      (fingerEditingSerial_ != dev->serial && fingerWizardStep_ == 0)) {
-    fingerDrafts_[dev->serial] = savedCal;
-  }
-  lh::ControllerFingerCalibration& cal = fingerDrafts_[dev->serial];
-
-  auto commitCal = [&](const std::string& what) {
-    cal.Sanitize();
-    Send(json{{"cmd", "setFingerCalibration"}, {"serial", dev->serial}, {"calibration", cal.ToJson()}}.dump(), what);
-    fingerEditingSerial_.clear();
-  };
-
-  // Capture open, relaxed and closed poses.
-  if (fingerWizardSerial_ != dev->serial || !dev->connected || !dev->input.present) fingerWizardStep_ = 0;
-  if (fingerWizardStep_) {
-    const double remaining = fingerWizardUntil_ - now_;
-    if (remaining < 1.8 && remaining > 0) {
-      ++fingerSamples_;
-      for (size_t f = 0; f < 4; ++f) fingerWizardPeak_[f] += dev->input.rawFingers[f];
-    }
-    if (remaining <= 0) {
-      if (fingerSamples_ >= 5) {
-        for (auto& x : fingerWizardPeak_) x /= fingerSamples_;
-        if (fingerWizardStep_ == 1) fingerOpen_ = fingerWizardPeak_;
-        if (fingerWizardStep_ == 2) fingerRelaxed_ = fingerWizardPeak_;
-        if (fingerWizardStep_ >= 4) {
-          if (fingerWizardStep_ == 4) fingerOpen_ = fingerWizardPeak_;
-          else fingerSingle_[fingerWizardStep_ - 5] = fingerWizardPeak_;
-          if (++fingerWizardStep_ == 9) {
-            fingerWizardStep_ = 0;
-            auto candidate = cal;
-            if (candidate.LearnSeparation(fingerOpen_, fingerSingle_) &&
-                candidate.spill != lh::ControllerFingerCalibration::Poses{}) {
-              cal = candidate;
-              commitCal(TR("Saved finger separation"));
-              separationMessage_ = TR("Saved. Try curling one finger and watch the blue bars.");
-            } else {
-              separationMessage_ = TR("No clear overlap detected. Settings unchanged. Try again with slower curls.");
-            }
-          }
-        } else if (++fingerWizardStep_ == 4) {
-          bool changed = false;
-          for (size_t f = 0; f < 4; ++f) {
-            const double lo = fingerOpen_[f] + 0.03, hi = fingerWizardPeak_[f] - 0.02;
-            if (!(hi - lo >= 0.15)) continue;
-            auto& ft = cal.fingers[f];
-            ft.min = float(lo);
-            ft.max = float(hi);
-            // Invert Schlick bias to place relaxed fingers at half curl.
-            ft.curve = float(std::clamp((hi - fingerRelaxed_[f]) / (hi - lo), 0.15, 0.85));
-            changed = true;
-          }
-          fingerWizardStep_ = 0;
-          if (changed) {
-            cal.ClearLearning();
-            cal.enabled = true;
-            commitCal(TR("Saved calibration for fingers with sufficient movement"));
-          }
-        }
-      }
-      fingerWizardUntil_ = now_ + 3.2;
-      fingerSamples_ = 0;
-      fingerWizardPeak_ = {};
-    }
-  }
-
   ImGui::Spacing();
   const float fs = ImGui::GetFontSize();
+  const auto it = savedMap.find(dev->serial);
+  if (repairSerial_ != dev->serial) repairDraft_ = it == savedMap.end() ? lh::IndexWorkarounds{} : it->second;
+  auto& cal = repairDraft_;
+  auto save = [&] {
+    repairSerial_.clear();
+    Send(json{{"cmd", "setIndexWorkarounds"}, {"serial", dev->serial}, {"profile", cal.ToJson()}}.dump(),
+         TR("Saved sensor workarounds"));
+  };
   const float totalW = ImGui::GetContentRegionAvail().x;
   const float leftW = std::floor(totalW * 0.52f);
 
@@ -444,7 +353,7 @@ void Ui::Fingers() {
   Dot(dev->connected ? kGood : kOff);
   ImGui::Text("%s — %s", ControllerLabel(*dev).c_str(), dev->connected ? TR("Live sensor view") : TR("Disconnected"));
 
-  const float effectiveDz = (cal.enabled && cal.stickDeadzone >= 0.0f) ? cal.stickDeadzone : hostThumbDz;
+  const float effectiveDz = (cal.stickDeadzone >= 0.0f) ? cal.stickDeadzone : hostThumbDz;
   DrawTopControlsDiagram(*dev, effectiveDz);
 
   // Trigger & Grip Squeeze bars
@@ -477,12 +386,11 @@ void Ui::Fingers() {
   }
 
   ImGui::SeparatorText(TR("Finger curl"));
-  ImGui::TextWrapped(TR("Gray is Valve's reading. Blue is the openhouse output sent to games."));
+  ImGui::TextWrapped(TR("Gray is Valve's reading. Blue shows input after workarounds."));
   {
     const char* fNames[4] = {TR("Index"), TR("Middle"), TR("Ring"), TR("Pinky")};
     for (size_t f = 0; f < 4; ++f) {
-      DrawFingerDualBar(fNames[f], dev->input.rawFingers[f], dev->input.fingers[f],
-                        cal.fingers[f].min, cal.fingers[f].max, cal.enabled);
+      DrawFingerDualBar(fNames[f], dev->input.rawFingers[f], dev->input.fingers[f]);
     }
   }
 
@@ -678,325 +586,45 @@ void Ui::Fingers() {
   ImGui::EndChild();
 
   ImGui::SameLine();
-
-  // ==================== RIGHT COLUMN: CUSTOM CALIBRATION ====================
-  ImGui::BeginChild("finger-cal", ImVec2(0, 0), ImGuiChildFlags_Borders);
-  ImGui::PushFont(nullptr, lh::ui::kTitleSize);
-  ImGui::TextUnformatted(TR("Custom calibration"));
-  ImGui::PopFont();
-  if (savedIt == savedMap.end())
-    ImGui::TextDisabled(TR("Using defaults  |  %s"), dev->serial.c_str());
-  else if (savedCal.enabled)
-    ImGui::TextColored(kGood, TR("Custom settings saved and active  |  %s"), dev->serial.c_str());
-  else
-    ImGui::TextColored(kWarn, TR("Custom settings saved but off  |  %s"), dev->serial.c_str());
+  ImGui::BeginChild("index-repairs", ImVec2(0, 0), ImGuiChildFlags_Borders);
+  ImGui::SeparatorText(TR("Sensor workarounds"));
+  if (it == savedMap.end()) ImGui::TextDisabled(TR("Using defaults  |  %s"), dev->serial.c_str());
+  else ImGui::TextColored(kGood, TR("Saved for %s"), dev->serial.c_str());
+  ImGui::TextWrapped(TR("Changes apply to this controller only. Tracking and smoothing are controlled separately in Settings."));
   ImGui::Spacing();
-
-  if (ImGui::Checkbox(TR("Enable custom calibration"), &cal.enabled)) {
-    commitCal(cal.enabled ? TR("Enabled custom finger calibration") : TR("Disabled custom finger calibration"));
-  }
-  ImGui::BeginDisabled(!cal.enabled || fingerWizardStep_ != 0);
-  if (ImGui::Checkbox(TR("Adapt to my grip"), &cal.adaptive)) {
-    cal.ClearLearning();
-    commitCal(cal.adaptive ? TR("Adaptive calibration enabled") : TR("Using fixed calibration"));
-  }
-  if (cal.adaptive) {
-    if (cal.enabled && cal.locked)
-      ImGui::TextColored(kGood, TR("Locked for this controller"));
-    else if (cal.enabled && dev->connected)
-      ImGui::TextColored(kInfo, TR("Learning during play"));
-    ImGui::TextWrapped(TR("Hold your hand open, then curl one finger at a time. Lock to keep the learned adjustments after restart."));
-    if (cal.spill == lh::ControllerFingerCalibration::Poses{})
-      ImGui::TextWrapped(TR("Run finger separation below to teach openhouse which fingers overlap."));
-    ImGui::BeginDisabled(!dev->connected || !dev->input.present);
-    if (ImGui::Button(cal.locked ? TR("Resume learning") : TR("Lock and save adjustments"))) {
-      cal.locked = !cal.locked;
-      commitCal(cal.locked ? TR("Saved learned adjustments") : TR("Resumed learning"));
+  ImGui::SeparatorText(TR("Trigger"));
+  if (ImGui::Checkbox(TR("Ignore trigger proximity"), &cal.triggerTouchOnly)) save();
+  ImGui::TextWrapped(TR("If your index finger curls while hovering, keep it open until touch or pull. Trigger pressure stays analog."));
+  if (ImGui::Checkbox(TR("Ignore trigger touch"), &cal.ignoreTriggerTouch)) save();
+  ImGui::TextWrapped(TR("For a stuck touch sensor, require a pull or click to register touch. Combine both options to close the finger only on a pull."));
+  ImGui::SeparatorText(TR("Thumb controls"));
+  if (ImGui::Checkbox(TR("Ignore thumbstick touch"), &cal.ignoreStickTouch)) save();
+  if (ImGui::Checkbox(TR("Ignore trackpad touch"), &cal.ignorePadTouch)) save();
+  ImGui::TextWrapped(TR("Use clicks for faulty touch sensors. Ignoring trackpad touch also clears position and force until clicked."));
+  ImGui::SeparatorText(TR("Tuning"));
+  auto slider = [&](const char* label, float& value, float low, float high) {
+    float pct = value * 100;
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * .52f);
+    if (ImGui::SliderFloat(label, &pct, low, high, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+      value = pct / 100;
+      repairSerial_ = dev->serial;
     }
-    ImGui::EndDisabled();
-    ImGui::TextWrapped(TR("Running either guided calibration starts learning again."));
+    if (ImGui::IsItemDeactivatedAfterEdit()) save();
+  };
+  slider(TR("Minimum squeeze"), cal.gripForceMin, 0, std::min(90.f, cal.gripForceMax * 100 - 5));
+  slider(TR("Full squeeze"), cal.gripForceMax, cal.gripForceMin * 100 + 5, 100);
+  bool overrideDz = cal.stickDeadzone >= 0;
+  if (ImGui::Checkbox(TR("Override thumb pose deadzone"), &overrideDz)) {
+    cal.stickDeadzone = overrideDz ? hostThumbDz : -1.f;
+    save();
   }
-  ImGui::EndDisabled();
+  if (overrideDz) slider(TR("Thumb deadzone"), cal.stickDeadzone, 0, 95);
   ImGui::Spacing();
-  ImGui::SeparatorText(TR("Fit the controller to your hand"));
-  ImGui::TextWrapped(TR("Wear the strap. Follow three poses for about 10 seconds. This turns on calibration."));
-  ImGui::BeginDisabled(!dev->connected || !dev->input.present || fingerWizardStep_ != 0);
-  if (BigButton(TR("Start guided calibration"), -1)) {
-    fingerWizardSerial_ = dev->serial;
-    fingerWizardStep_ = 1;
-    fingerSamples_ = 0;
-    fingerWizardUntil_ = now_ + 3.2;
-    fingerWizardPeak_ = {0, 0, 0, 0};
-  }
-  Tip(TR("Capture open, relaxed and closed poses. Fingers with too little movement keep their settings."));
-  ImGui::Spacing();
-  ImGui::SeparatorText(TR("Do other fingers move too?"));
-  ImGui::TextWrapped(TR("Start with an open hand, then curl one finger at a time. Keep the others open. Takes about 16 seconds."));
-  if (BigButton(TR("Calibrate finger separation"), -1)) {
-    fingerWizardSerial_ = dev->serial;
-    fingerWizardStep_ = 4;
-    fingerSamples_ = 0;
-    fingerWizardUntil_ = now_ + 3.2;
-    fingerWizardPeak_ = {};
-    separationMessage_.clear();
-  }
-  ImGui::EndDisabled();
-  if (!separationMessage_.empty()) ImGui::TextWrapped("%s", separationMessage_.c_str());
-  if (cal.spill != lh::ControllerFingerCalibration::Poses{} && !fingerWizardStep_) {
-    ImGui::BeginDisabled(!cal.enabled);
-    float strength = cal.separation * 100.f;
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderFloat("##separation", &strength, 0.f, 100.f, TR("Correction %.0f%%"))) {
-      cal.separation = strength / 100.f;
-      fingerEditingSerial_ = dev->serial;
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Adjusted finger separation"));
-    ImGui::TextWrapped(TR("Lower this if intentional curls feel weak. Set to 0% to turn correction off."));
-    ImGui::EndDisabled();
-  }
-
-  if (fingerAdvanced_ && ImGui::Button(TR("Reset this controller to defaults"))) {
-    separationMessage_.clear();
-    fingerWizardStep_ = 0;
-    cal = lh::ControllerFingerCalibration::Default();
-    Send(json{{"cmd", "setFingerCalibration"}, {"serial", dev->serial}, {"reset", true}}.dump(),
-         TR("Reset finger calibration to stock defaults"));
-  }
-
-  // Guided Wizard Banner
-  if (fingerWizardStep_ != 0 && fingerWizardSerial_ == dev->serial) {
-    ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.25f, 0.42f, 0.95f));
-    ImGui::BeginChild("wizard-card", ImVec2(0, fs * 7.5f), ImGuiChildFlags_Borders);
-    ImGui::PopStyleColor();
-    const float left = float(std::max(0.0, fingerWizardUntil_ - now_));
-    if (fingerWizardStep_ >= 4) {
-      const char* poses[] = {TR("Open all fingers"), TR("Curl only your index finger"),
-                             TR("Curl only your middle finger"), TR("Curl only your ring finger"),
-                             TR("Curl only your pinky")};
-      ImGui::TextColored(kAccent, "%d / 5   %s   %.1f s", fingerWizardStep_ - 3, poses[fingerWizardStep_ - 4], left);
-      ImGui::TextDisabled("%s", left > 1.8f ? TR("Move into position") : TR("Hold still while measuring"));
-    } else if (fingerWizardStep_ == 1) {
-      ImGui::TextColored(kAccent, TR("Step 1 of 3: Hold all 4 fingers OPEN and relaxed (%.1f s)"), left);
-      ImGui::TextDisabled(TR("Keep your hand in the strap without touching the grip or trigger..."));
-    } else if (fingerWizardStep_ == 2) {
-      ImGui::TextColored(kAccent, TR("Step 2 of 3: Relax halfway (%.1f s)"), left);
-      ImGui::TextDisabled(TR("This pose sets the midpoint of each response curve."));
-    } else {
-      ImGui::TextColored(kGood, TR("Step 3 of 3: Close your hand naturally (%.1f s)"), left);
-      ImGui::TextDisabled(TR("Wrap your fingers comfortably without squeezing hard..."));
-    }
-    ImGui::ProgressBar(1.0f - std::clamp(left / 3.2f, 0.0f, 1.0f), ImVec2(-fs * 7.0f, 0));
-    ImGui::SameLine();
-    if (ImGui::Button(TR("Cancel"), ImVec2(-1, 0))) fingerWizardStep_ = 0;
-    ImGui::EndChild();
-  }
-
-  ImGui::Spacing();
-  ImGui::SeparatorText(TR("Index finger"));
-  ImGui::BeginDisabled(!cal.enabled || fingerWizardStep_ != 0);
-  if (ImGui::Checkbox(TR("Ignore trigger proximity"), &cal.triggerTouchOnly))
-    commitCal(TR("Updated index finger tracking"));
-  ImGui::EndDisabled();
-  if (!cal.enabled) ImGui::TextWrapped(TR("Enable custom calibration above to use this option."));
-  ImGui::TextWrapped(TR("Use this if your index finger curls while hovering. It stays open until you touch the trigger, then closes fully. Trigger pressure still works."));
-  if (cal.enabled && cal.triggerTouchOnly && cal.ignoreTriggerTouch)
-    ImGui::TextWrapped(TR("Touch sensing is disabled in Advanced settings. Only a pull or click closes the finger."));
-  if (dev->connected && dev->input.present) {
-    ImGui::TextColored(kInfo, TR("Sensor %.0f%%    Game %.0f%%"),
-                       dev->input.rawFingers[0] * 100.0, dev->input.fingers[0] * 100.0);
-  }
-  ImGui::Spacing();
-  ImGui::Separator();
-  if (ImGui::Checkbox(TR("Advanced settings"), &fingerAdvanced_) && !fingerAdvanced_) {
+  if (ImGui::Checkbox(TR("Advanced sensor readings"), &fingerAdvanced_) && !fingerAdvanced_)
     fingerDiagMode_ = "norm";
-    fingerDiagNextLease_ = 0;
-  }
-  if (!fingerAdvanced_) {
-    ImGui::TextWrapped(TR("Show individual finger adjustments, grip sensitivity, sensor readings and hardware calibration."));
-    ImGui::EndChild();
-    return;
-  }
-  ImGui::BeginDisabled(!cal.enabled || fingerWizardStep_ != 0);
-  ImGui::SeparatorText(TR("Per-finger range & response curve"));
-  {
-    const char* fNames[4] = {TR("Index finger"), TR("Middle finger"), TR("Ring finger"), TR("Pinky finger")};
-    const float sliderW = fs * 11.5f;
-    for (size_t f = 0; f < 4; ++f) {
-      ImGui::PushID(int(f));
-      auto& ft = cal.fingers[f];
-      const double liveRaw = dev->input.rawFingers[f];
-      ImGui::TextColored(kInfo, "%s", fNames[f]);
-      ImGui::SameLine(fs * 11.0f);
-      ImGui::TextDisabled(TR("Sensor %.0f%%   Game %.0f%%"), liveRaw * 100.0, dev->input.fingers[f] * 100.0);
-      if (f == 0 && cal.triggerTouchOnly) {
-        ImGui::TextWrapped(TR("Turn off Ignore trigger proximity to adjust index curl."));
-        ImGui::PopID();
-        continue;
-      }
-
-      DrawMiniCurve(cal, f, liveRaw, fs * 4.4f);
-      ImGui::SameLine();
-      ImGui::BeginGroup();
-
-      // Min (open floor)
-      float minPct = ft.min * 100.0f;
-      ImGui::SetNextItemWidth(sliderW);
-      if (ImGui::SliderFloat(TR("Open floor"), &minPct, 0.0f, 85.0f, "%.0f%%")) {
-        fingerEditingSerial_ = dev->serial;
-        ft.min = minPct / 100.0f;
-        if (ft.max < ft.min + 0.05f) ft.max = std::min(1.0f, ft.min + 0.05f);
-      }
-      if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated finger floor"));
-      Tip(TR("Values below this count as fully open (eliminates ghost curling)"));
-      ImGui::SameLine();
-      if (ImGui::SmallButton(TR("Set open##min"))) {
-        ft.min = std::clamp(float(liveRaw) + 0.02f, 0.0f, 0.85f);
-        if (ft.max < ft.min + 0.05f) ft.max = std::min(1.0f, ft.min + 0.10f);
-        commitCal(TR("Captured open floor"));
-      }
-      Tip(TR("Set open floor from current raw reading (+2% margin)"));
-
-      // Max (closed ceiling)
-      float maxPct = ft.max * 100.0f;
-      ImGui::SetNextItemWidth(sliderW);
-      if (ImGui::SliderFloat(TR("Full curl"), &maxPct, 15.0f, 100.0f, "%.0f%%")) {
-        fingerEditingSerial_ = dev->serial;
-        ft.max = maxPct / 100.0f;
-        if (ft.min > ft.max - 0.05f) ft.min = std::max(0.0f, ft.max - 0.05f);
-      }
-      if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated finger ceiling"));
-      Tip(TR("Values at or above this reach 100% finger curl"));
-      ImGui::SameLine();
-      if (ImGui::SmallButton(TR("Set closed##max"))) {
-        ft.max = std::clamp(float(liveRaw), ft.min + 0.10f, 1.0f);
-        commitCal(TR("Captured full curl"));
-      }
-      Tip(TR("Set full-curl ceiling from current raw reading"));
-
-      // Curve & Fist Bias
-      ImGui::SetNextItemWidth(sliderW * 0.62f);
-      if (ImGui::SliderFloat(TR("Curve"), &ft.curve, 0.15f, 0.85f, "%.2f")) fingerEditingSerial_ = dev->serial;
-      if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated response curve"));
-      Tip(TR("0.50 = linear; above 0.50 curls sooner on light proximity; below 0.50 stays open longer"));
-      ImGui::SameLine();
-      ImGui::SetNextItemWidth(sliderW * 0.62f);
-      if (ImGui::SliderFloat(TR("Fist bias"), &ft.fistBias, 0.10f, 0.90f, "%.2f")) fingerEditingSerial_ = dev->serial;
-      if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated skeleton fist bias"));
-      Tip(TR("OpenXR / WithoutController hand-skeleton curl bias (stock: 0.50 / 0.25 / 0.30 / 0.30)"));
-
-      ImGui::EndGroup();
-      if (f < 3) ImGui::Separator();
-      ImGui::PopID();
-    }
-  }
-
-  ImGui::SeparatorText(TR("Grip, smoothing & sensor overrides"));
-  {
-    const float w = fs * 13.0f;
-    ImGui::SetNextItemWidth(w);
-    if (ImGui::SliderFloat(TR("Finger smoothing"), &cal.smoothing, 30.0f, 500.0f, "%.0f /s"))
-      fingerEditingSerial_ = dev->serial;
-    if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated finger smoothing"));
-    Tip(TR("Skeleton spring speed (stock = 250; lower = smoother, higher = snappier)"));
-
-    float gripTouchPct = cal.gripTouchThreshold * 100.0f;
-    ImGui::SetNextItemWidth(w);
-    if (ImGui::SliderFloat(TR("Grip touch threshold"), &gripTouchPct, 10.0f, 98.0f, "%.0f%%")) {
-      fingerEditingSerial_ = dev->serial;
-      cal.gripTouchThreshold = gripTouchPct / 100.0f;
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated grip touch threshold"));
-    Tip(TR("Average middle/ring/pinky curl needed to trigger /input/grip/touch (stock = 70%)"));
-
-    float gfMin = cal.gripForceMin * 100.0f, gfMax = cal.gripForceMax * 100.0f;
-    ImGui::SetNextItemWidth(w * 0.5f);
-    if (ImGui::SliderFloat(TR("Squeeze min"), &gfMin, 0.0f, 80.0f, "%.0f%%")) {
-      fingerEditingSerial_ = dev->serial;
-      cal.gripForceMin = gfMin / 100.0f;
-      if (cal.gripForceMax < cal.gripForceMin + 0.05f) cal.gripForceMax = std::min(1.0f, cal.gripForceMin + 0.05f);
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated squeeze deadzone"));
-    Tip(TR("Deadzone before FSR grip force begins registering"));
-
-    ImGui::SetNextItemWidth(w * 0.5f);
-    if (ImGui::SliderFloat(TR("Squeeze max"), &gfMax, 15.0f, 100.0f, "%.0f%%")) {
-      fingerEditingSerial_ = dev->serial;
-      cal.gripForceMax = gfMax / 100.0f;
-      if (cal.gripForceMin > cal.gripForceMax - 0.05f) cal.gripForceMin = std::max(0.0f, cal.gripForceMax - 0.05f);
-    }
-    if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated squeeze max"));
-    Tip(TR("Squeeze force required for 100% /input/grip/force (lower = easier squeeze)"));
-
-    bool customDz = cal.stickDeadzone >= 0.0f;
-    if (ImGui::Checkbox(TR("Override thumbstick deadzone for thumb pose"), &customDz)) {
-      cal.stickDeadzone = customDz ? std::clamp(hostThumbDz, 0.05f, 0.90f) : -1.0f;
-      commitCal(TR("Updated thumb deadzone override"));
-    }
-    if (customDz) {
-      float dzPct = cal.stickDeadzone * 100.0f;
-      ImGui::SetNextItemWidth(w);
-      if (ImGui::SliderFloat(TR("Thumb deadzone"), &dzPct, 0.0f, 90.0f, "%.0f%%")) {
-        fingerEditingSerial_ = dev->serial;
-        cal.stickDeadzone = dzPct / 100.0f;
-      }
-      if (ImGui::IsItemDeactivatedAfterEdit()) commitCal(TR("Updated thumb deadzone"));
-    }
-
-    if (ImGui::Checkbox(TR("Require a trigger pull instead of touch"), &cal.ignoreTriggerTouch))
-      commitCal(TR("Updated trigger touch override"));
-    if (ImGui::Checkbox(TR("Ignore capacitive thumbstick touch (rescue stuck thumb)"), &cal.ignoreStickTouch))
-      commitCal(TR("Updated thumbstick touch override"));
-    if (ImGui::Checkbox(TR("Ignore capacitive trackpad touch (rescue ghost trackpad)"), &cal.ignorePadTouch))
-      commitCal(TR("Updated trackpad touch override"));
-  }
-  ImGui::EndDisabled();
-
-  // Onboard Controller Firmware Calibration (official feature 0x21 commands)
-  ImGui::Spacing();
-  if (ImGui::CollapsingHeader(TR("Onboard controller hardware calibration (firmware)"))) {
-    ImGui::TextWrapped(TR("Uses the Index controller's built-in calibration commands (no firmware modification). "
-                          "If onboard finger baselines drifted: click Clear, leave the controller untouched on a flat "
-                          "surface for 5 seconds, drum your fingers a few times, then click Save."));
-    ImGui::Spacing();
-    ImGui::BeginDisabled(!dev->connected);
-    if (ImGui::Button(TR("Clear onboard finger cal"))) {
-      pendingHwCalAction_ = "fingers_clear_cal";
-      pendingHwCalLabel_ = TR("Erase stored onboard finger calibration on the controller?");
-      ImGui::OpenPopup(TR("Hardware calibration"));
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(TR("Save onboard finger cal"))) {
-      Send(json{{"cmd", "fingerDiag"}, {"serial", dev->serial}, {"action", "fingers_save_cal"}}.dump(),
-           TR("Save onboard finger calibration"));
-    }
-    if (ImGui::Button(TR("Clear trackpad cal"))) {
-      pendingHwCalAction_ = "trackpad_clear_cal";
-      pendingHwCalLabel_ = TR("Erase stored onboard trackpad calibration on the controller?");
-      ImGui::OpenPopup(TR("Hardware calibration"));
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(TR("Save trackpad cal"))) {
-      Send(json{{"cmd", "fingerDiag"}, {"serial", dev->serial}, {"action", "trackpad_save_cal"}}.dump(),
-           TR("Save onboard trackpad calibration"));
-    }
-    ImGui::EndDisabled();
-    if (!dev->fingerDiag.lastAction.empty()) {
-      ImGui::TextColored(kInfo, TR("Controller status: %s"), dev->fingerDiag.lastAction.c_str());
-    }
-    if (ImGui::BeginPopupModal(TR("Hardware calibration"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-      ImGui::TextWrapped("%s", pendingHwCalLabel_.c_str());
-      ImGui::Spacing();
-      const float bw = fs * 7.0f;
-      if (BigButton(TR("Confirm"), bw)) {
-        Send(json{{"cmd", "fingerDiag"}, {"serial", dev->serial}, {"action", pendingHwCalAction_}}.dump(),
-             TR("Hardware calibration reset"));
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::SameLine();
-      if (BigButton(TR("Cancel"), bw)) ImGui::CloseCurrentPopup();
-      ImGui::EndPopup();
-    }
+  if (it != savedMap.end() && ImGui::Button(TR("Reset sensor workarounds"))) {
+    cal = {};
+    save();
   }
   ImGui::EndChild();
 }

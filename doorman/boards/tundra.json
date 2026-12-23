@@ -1,0 +1,12 @@
+{
+  "id": 25,
+  "display": "Tundra Receiver",
+  "product": "Tundra Radio",
+  "note": "A Tundra Labs SW receiver's radio",
+  "kind": "nekovr_radio",
+  "tundra": true,
+  "soc": "nrf52840",
+  "bootloader": "valve_serial",
+  "pair_page": "0xDF000",
+  "softdevice": true
+}

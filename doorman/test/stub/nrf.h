@@ -28,7 +28,7 @@ typedef struct {
   NRF_PPI_FORK_Type FORK[32];
 } NRF_PPI_Type;
 typedef struct { volatile uint32_t DEVICEID[2]; } NRF_FICR_Type;
-typedef struct { volatile uint32_t READY, CONFIG, ERASEPAGE; } NRF_NVMC_Type;
+typedef struct { volatile uint32_t READY, CONFIG, ERASEPAGE, ERASEPAGEPARTIAL, ERASEPAGEPARTIALCFG; } NRF_NVMC_Type;
 typedef struct { volatile uint32_t TASKS_START, TASKS_STOP, EVENTS_VALRDY, CONFIG, VALUE; } NRF_RNG_Type;
 /* every access: a value ready (the host's rand()) */
 NRF_RNG_Type *stub_rng(void);

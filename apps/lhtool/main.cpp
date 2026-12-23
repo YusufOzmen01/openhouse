@@ -25,6 +25,7 @@
 #include "lh/input_sink.hpp"
 #include "lh/session.hpp"
 #include "lh/tracker.hpp"
+#include "runtime/covered_legs.hpp"
 #include "raw_capture.hpp"
 #include "usb_transport.hpp"
 #include "common/host_load.hpp"
@@ -185,12 +186,17 @@ int Usage() {
           "  lhtool track live [SECONDS] [--db DATABASE.json]\n"
           "  lhtool session IN.lhraw|live [--seconds N] [--rate HZ] [--room ROOM.json] [--realtime] [--disable SERIAL]... [--settings SETTINGS.json] [--steam-db DB.json|-] [--preinit DIR|-]\n"
           "      [--from S] [--to S] [--only SERIAL]... [--trace OUT.jsonl] [--smoothing S] [--no-acceleration] [--mixed-light]\n"
-          "      [--mixed-no-rotor-reference] [--mixed-switch S]...\n"
+          "      [--mixed-no-rotor-reference] [--mixed-switch S]... [--hide-light SERIAL:FROM:TO]... [--role SERIAL=ROLE]...\n"
+          "      [--body-height M]\n"
           "      replay window (capture seconds), devices, and every pose at 100 Hz of capture time;\n"
           "      --mixed-light: 1.0 and 2.0 base stations together, as the SteamVR settings switch\n"
           "      --mixed-no-rotor-reference: with it, don't take each 2.0 rotor's wobble, as devices in LH2 mode\n"
           "        measure it, off the sorted hits (it's on by default)\n"
           "      --mixed-switch: flip that switch at S capture seconds, as it was live\n"
+          "      --hide-light: drop that device's light from FROM to TO capture seconds, as if covered; the hold keys\n"
+          "        (holdCoveredTrackers/Controllers/Seconds, moveCoveredBody/Arms) come from --settings, roles from --role\n"
+          "        (Waist, Chest, Left/RightKnee, Foot, Ankle, Elbow, Wrist), body height (1.2-2.2 m, from the driver log's 'body height' line)\n"
+          "        from --body-height\n"
           "      liblh session: shared room map, roles from device JSON, Index input; JSON Lines\n"
           "  lhtool haptics SERIAL [--frequency HZ] [--amplitude 0..1] [--duration S] [--pulses N] [--capture OUT]\n"
           "      direct receiver vibration diagnostic; prints actual HID write results\n"
@@ -427,6 +433,8 @@ int SessionCommand(int argc, char** argv) {
   if (!live) { options.replayPath = argv[2]; options.replayRealtime = false; }
   double seconds = 0, rate = 30, smoothing = 0.06;
   bool acceleration = true;
+  std::map<std::string, lh::BodyRole> roles;
+  double bodyHeight = 0;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--seconds" && i + 1 < argc) seconds = std::atof(argv[++i]);
@@ -447,12 +455,52 @@ int SessionCommand(int argc, char** argv) {
     else if (a == "--mixed-rotor-reference") options.mixedLight.rotorReference = true;  // the default
     else if (a == "--mixed-no-rotor-reference") options.mixedLight.rotorReference = false;
     else if (a == "--mixed-switch" && i + 1 < argc) options.replayMixedSwitch.push_back(std::atof(argv[++i]));
-    else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+    else if (a == "--hide-light" && i + 1 < argc) {  // SERIAL:FROM:TO, capture seconds
+      const std::string v = argv[++i];
+      const auto b = v.rfind(':'), c = b == std::string::npos ? b : v.rfind(':', b - 1);
+      if (c == std::string::npos || c == 0) { fprintf(stderr, "--hide-light takes SERIAL:FROM:TO\n"); return 2; }
+      options.replayHideLight.push_back({v.substr(0, c), std::atof(v.substr(c + 1).c_str()), std::atof(v.substr(b + 1).c_str())});
+    } else if (a == "--hide-keep-sensors" && i + 1 < argc) {  // 0,3,5: the hidden devices keep these sensors' light
+      std::stringstream ss(argv[++i]);
+      for (std::string n; std::getline(ss, n, ',');) options.replayHideKeepSensors.push_back(std::atoi(n.c_str()));
+    } else if (a == "--role" && i + 1 < argc) {  // SERIAL=left foot, as tracker_roles.json
+      const std::string v = argv[++i];
+      const auto eq = v.find('=');
+      const lh::BodyRole role = eq == std::string::npos ? lh::BodyRole::None : lh::runtime::BodyRoleFromName(v.substr(eq + 1));
+      if (role == lh::BodyRole::None) { fprintf(stderr, "--role takes SERIAL=ROLE: chest, waist, left/right elbow, hand, knee or foot\n"); return 2; }
+      roles[v.substr(0, eq)] = role;
+    } else if (a == "--host-head" && i + 1 < argc) {  // the driver's recording (driver.jsonl, unpacked): its hostHead lines
+      std::ifstream in(argv[++i]);
+      for (std::string line; std::getline(in, line);) {
+        const auto j = nlohmann::json::parse(line, nullptr, false);
+        if (!j.is_object() || !j.contains("hostHead")) continue;
+        const auto& v = j["hostHead"];
+        options.replayHostHead.push_back({j["t"].get<double>(), lh::Pose{{v[0].get<double>(), v[1].get<double>(), v[2].get<double>()}, {v[3].get<double>(), v[4].get<double>(), v[5].get<double>(), v[6].get<double>()}}});
+      }
+    } else if (a == "--calibrate-body" && i + 1 < argc) {  // capture seconds, as VRChat's calibration live
+      options.replayCalibrateBody.push_back(std::atof(argv[++i]));
+    } else if (a == "--body-height" && i + 1 < argc) {
+      bodyHeight = std::atof(argv[++i]);
+      if (!(bodyHeight >= 1.2 && bodyHeight <= 2.2)) { fprintf(stderr, "--body-height takes metres, 1.2 to 2.2\n"); return 2; }
+    } else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
   auto session = lh::Session::Create(options);
+  // Before Start: a file replay processes samples as soon as it starts.
+  if (!options.settingsPath.empty()) {  // the covered-hold keys the driver reads from SteamVR's settings
+    std::ifstream in(options.settingsPath);
+    const auto j = nlohmann::json::parse(in, nullptr, false);
+    if (j.is_object())
+      session->SetHoldCovered(j.value("holdCoveredTrackers", false), j.value("holdCoveredControllers", false),
+                              1e9,   // as the driver: held for as long as they're connected
+                              j.value("moveCoveredBody", j.value("moveCoveredLegs", false)), j.value("moveCoveredArms", false));
+  }
+  session->SetBodyRoles(roles);
+  session->SetBodyHeight(bodyHeight);
   std::string error;
   if (!session->Start(&error)) { fprintf(stderr, "lhtool: %s\n", error.c_str()); return 1; }
   session->SetOutputTuning(smoothing, smoothing, acceleration);  // what the SteamVR settings page sets
+  for (const auto& [serial, role] : roles)
+    printf("%s\n", nlohmann::json({{"event", serial + ": body role " + lh::runtime::BodyRoleName(role) + " (--role)"}}).dump().c_str());
   const auto start = std::chrono::steady_clock::now();
   double lastSample = -1e9;
   auto emit = [&] {

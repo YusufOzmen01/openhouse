@@ -31,7 +31,23 @@ Details for each device: its state, battery, position and speed, and which base 
 
 Trackers can also be **named** here (for example _Waist_, _Left foot_): **Rename tracker** asks for a name, which openhouse keeps by the tracker's hardware serial so it follows that tracker across reconnects and restarts, and **Clear name** goes back to the default label. In the SteamVR dashboard the name is typed on SteamVR's own keyboard; in the desktop window it's an ordinary text box. SteamVR itself keeps identifying the tracker by its serial.
 
+**Keep when covered** turns the covered hold off for one device (it's greyed out while its group's **Keep covered** setting is off); a device being held shows _Held (covered), N s_ with the seconds it has left. See [Configuration](configuration.md#settingsjson).
+
+The body roles are set on the [Tracker estimation](#tracker-estimation) page.
+
 <img src="../images/overlay-devices.png" alt="Devices" width="720">
+
+### Tracker estimation
+Keeps trackers that lose tracking, like when you're under a blanket or lying on them, and moves them with your body. Click **Enable** to turn it on. It tells you what it does first, then walks you through setting your tracker roles and your height.
+
+- **Trackers**: your connected trackers. Move one and it lights up in the list, so you know which one it is. Pick its role (chest, waist, an elbow, hand, knee or foot) next to it. Roles are saved by the tracker's serial in `tracker_roles.json`, so they follow the tracker when you swap them and they work on SteamVR, Monado and WiVRn. A role another connected tracker has is greyed out
+- **Body**: which joints have a tracker and what's still missing. A tracker lights up on the body when it moves and turns yellow while it's covered
+- **Move covered body**: a covered chest, waist, knee or foot moves with the joint above it
+- **Move covered arms**: a covered elbow, wrist tracker or controller moves with the joint above it
+- **Keep covered controllers**: controllers are kept the same way
+- **Your height**: sizes your neck, shoulders and arms. It's measured when you stand up straight in VR
+
+See [Configuration](configuration.md#settingsjson) for how each one works.
 
 ### Base stations
 Where each base station is, how well it's placed (uncertainty), its faults and which devices see it.

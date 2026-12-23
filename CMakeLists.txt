@@ -20,6 +20,21 @@ else()
   add_compile_options(-Wall -Wextra -Wno-unused-parameter)
   # Release binaries name no path on the builder's machine (__FILE__ in messages).
   add_compile_options(-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=)
+  # The filter is a quarter faster with AVX2, which every PC that runs VR has. Eigen keeps the 16-byte
+  # alignment it has without AVX, so matrices still match a Ceres built without it (a distro's).
+  # The package triplets (cmake/triplets) build Ceres with the same flags.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mavx2> $<$<COMPILE_LANGUAGE:C,CXX>:-mfma>
+                        # Only Eigen uses FMA. GCC would also merge a*b+c everywhere else, which rounds the light's
+                        # timing differently from the stock driver's.
+                        $<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
+    add_compile_definitions(EIGEN_MAX_ALIGN_BYTES=16)
+    if(MINGW)
+      # Windows only aligns the stack to 16 bytes and GCC spills 32-byte registers there with
+      # aligned moves, which crash. The assembler turns those into unaligned ones.
+      add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wa,-muse-unaligned-vector-move>)
+    endif()
+  endif()
 endif()
 if(WIN32)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -178,6 +193,7 @@ if(LH_BUILD_USB)
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
   target_include_directories(lh_usb PRIVATE src doorman/common)   # doorman_versions.h
   target_link_libraries(lh_usb PUBLIC lh_common ${LH_HIDAPI_TARGET} Threads::Threads ZLIB::ZLIB)
+  target_link_libraries(lh_usb PRIVATE nlohmann_json::nlohmann_json)   # device_config.cpp: SteamVR's config cache
   if(WIN32)
     target_link_libraries(lh_usb PUBLIC advapi32)
   endif()
@@ -454,20 +470,6 @@ if(LH_BUILD_VIEWER)
     if(MSVC)
       target_link_options(openhouse-installer PRIVATE /ENTRY:mainCRTStartup)
     endif()
-    # Keep local Windows installer payloads in sync with the binaries being built.
-    if(WIN32 AND TARGET driver_lighthouse AND NOT CMAKE_CONFIGURATION_TYPES)
-      add_custom_command(TARGET driver_lighthouse POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:driver_lighthouse> "${CMAKE_BINARY_DIR}/driver_lighthouse.dll")
-      add_dependencies(openhouse-installer driver_lighthouse)
-      foreach(app openhouse-overlay lhsession)
-        if(TARGET ${app})
-          add_custom_command(TARGET ${app} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/apps"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${app}> "${CMAKE_BINARY_DIR}/apps/")
-          add_dependencies(openhouse-installer ${app})
-        endif()
-      endforeach()
-    endif()
     install(TARGETS openhouse-installer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     # doorman-dongle-manager: the Doorman Dongle Manager (slots, pairing, radio telemetry, firmware).
     # A desktop window; device names from the driver's telemetry when it runs.
@@ -498,6 +500,20 @@ if(LH_BUILD_VIEWER)
         target_link_options(openhouse-updater PRIVATE /ENTRY:mainCRTStartup)
       endif()
       install(TARGETS openhouse-updater RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+      # openhouse-headpose (Linux): the headset's pose under Monado and WiVRn, which don't give it to drivers.
+      # Only the OpenXR headers at build time: it opens the loader at run time.
+      if(UNIX AND NOT APPLE)
+        find_path(OPENXR_HEADERS openxr/openxr.h)
+        if(OPENXR_HEADERS)
+          add_executable(openhouse-headpose apps/openhouse-headpose/main.cpp)
+          target_include_directories(openhouse-headpose PRIVATE ${OPENXR_HEADERS})
+          target_link_libraries(openhouse-headpose PRIVATE ${CMAKE_DL_LIBS})
+          target_compile_options(openhouse-headpose PRIVATE -Wno-missing-field-initializers)  # OpenXR's {XR_TYPE_...} style
+          install(TARGETS openhouse-headpose RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        else()
+          message(WARNING "No OpenXR headers (openxr/openxr.h): no openhouse-headpose, so no headset for covered bodies under Monado")
+        endif()
+      endif()
       # openhouse-basestations: base station power and channels over Bluetooth (ShayBox's Lighthouse library),
       # run by the driver as a helper process so the library never loads into vrserver / monado-service.
       add_executable(openhouse-basestations apps/openhouse-basestations/main.cpp)
@@ -542,9 +558,12 @@ if(LH_BUILD_TESTS)
     tests/unit/test_dongle_manager_board.cpp
     tests/unit/test_slimevr_flash.cpp
     tests/unit/test_base_auto_on_chase.cpp
-    tests/unit/test_finger_calibration.cpp
+    tests/unit/test_index_workarounds.cpp
+    tests/unit/test_standing_height.cpp
+    tests/unit/test_locales.cpp
     src/runtime/mixed_light.cpp)
   target_include_directories(lh_unit_tests PRIVATE src apps/openhouse-basestations)
+  target_compile_definitions(lh_unit_tests PRIVATE LH_LOCALES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources/locales")
   target_link_libraries(lh_unit_tests PRIVATE lh_tracking lh_i18n nlohmann_json::nlohmann_json GTest::gtest_main)
   if(TARGET lh_ui_fonts)
     target_sources(lh_unit_tests PRIVATE tests/unit/test_ui_fonts.cpp)

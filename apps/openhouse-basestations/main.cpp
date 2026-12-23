@@ -555,7 +555,9 @@ class Manager {
       }
       if (waiting_) return WaitingStep(now);
     }
-    if (!adapter_ || now >= adapterCheck_) CheckAdapter(now);
+    /* adapterCheck_ gates the check in every state. `!adapter_ ||` ran it on every pass once there was
+       no adapter; a failed check sets dirty_, so the status below returned without the wait. */
+    if (now >= adapterCheck_) CheckAdapter(now);
     if (manage_ && adapter_ && now >= scanDue_) Scan(now);
     if (manage_ && adapter_ && scanned_ && autoOn_) {
       const bool none = std::none_of(stations_.begin(), stations_.end(), [](const Station& s) { return !s.serial.empty(); });

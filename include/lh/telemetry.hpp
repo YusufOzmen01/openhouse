@@ -13,9 +13,9 @@
 //                   "learned":N,"seen":N},
 //           "bases":[{"serial","channel","mode","lh2","seen","placed","origin","locked",
 //                     "observations","sigma","learned","status","p":[x,y,z],"q":[w,x,y,z],"faults"}],
-//           "devices":[{"serial","role","model","connected","enabled","imuDisabled","battery","charging",
+//           "devices":[{"serial","role","model","connected","enabled","imuDisabled","holdCovered","battery","charging",
 //                       "state","result","valid","p","q","v","primary","bases":[...],
-//                       "coverage":[{"base","frames","sensors"}],"basesSeen":N}],
+//                       "coverage":[{"base","frames","sensors"}],"basesSeen":N,"holdLeft":S}],
 //           "receivers":[{"serial","connected", Doorman slots: "firmware","firmwareOld" (the dongle's),
 //                         "radio","radioOld" (the device's radio; Old: older than the driver's),
 //                         "radioIncompatible" (too old to track with until updated),
@@ -33,7 +33,10 @@
 //           "settings":{"positionSmoothingMs","rotationSmoothingMs","predictWithAcceleration",
 //                       "hideLostDevices","mixedLight","mixedLight...","host","steamvr",
 //                       "recording","recordingPath","reportBusy","report":{"count","path","error"},"steamRooms",
-//                       "trackerNames":{"LHR-...":"..."}}}
+//                       "trackerNames":{"LHR-...":"..."},
+//                       "trackerRoles":{"LHR-...":"left foot"} (tracker_roles.json, as set with setBodyRole),
+//                       "bodyRoles":{"LHR-...":{"role":"left foot","unusedBy":"LHR-..."}} (only trackers whose
+//                         role another connected tracker has)}}
 //
 // Clients may send commands, one JSON object per line (openhouse-overlay):
 //   {"type":"command","id":N,"cmd":"set","key":"<SteamVR settings key>","value":V}
@@ -43,6 +46,8 @@
 //   {"type":"command","id":N,"cmd":"identify"|"powerOff","serial":"LHR-..."}
 //   {"type":"command","id":N,"cmd":"enable","serial":"LHR-...","enabled":B}
 //   {"type":"command","id":N,"cmd":"imu","serial":"LHR-...","enabled":B}   (false: optical-only tracking)
+//   {"type":"command","id":N,"cmd":"holdCovered","serial":"LHR-...","enabled":B}   (false: lost when covered)
+//   {"type":"command","id":N,"cmd":"setBodyRole","serial":"LHR-...","role":"left foot"}   (tracker_roles.json; "" clears)
 //   {"type":"command","id":N,"cmd":"renameTracker","serial":"LHR-...","name":"..."}
 //       Names are trimmed of spaces and limited to 63 UTF-8 bytes without ASCII control characters.
 //       An empty name clears the alias for a known tracker.

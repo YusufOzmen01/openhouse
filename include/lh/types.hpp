@@ -105,6 +105,11 @@ struct DoormanRepeaterStatus {
   std::string serial;       // the dongle's serial ("OHDG-...")
   int board = -1;           // 0 Pro Micro, 1 Holyiot, 2 PCA10059, 3 Kuroshin (info byte 57), -1 not known
   int role = -1;            // -1: firmware without repeaters (or not read yet), 0 main, 1 repeater
+  // Its USB (firmware 0x005A+): compatibility mode stored, the mode now (-1 not known, 0 all interfaces,
+  // 1 compatibility mode, 2 the fail-safe: the host couldn't keep it), the slots taking devices, and why the fail-safe
+  // came on (1 reset after being configured, 2 never configured).
+  bool compat = false;
+  int usbMode = -1, slotsLive = 0, failsafeWhy = 0;
   bool autoRole = false;    // a repeater on its own (it heard a main with devices): still a dongle to pair to
   uint32_t netBase = 0;     // its own network base
   // main: the repeater ids it uses now (one bit each), and the status of each

@@ -577,6 +577,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   };
   if (fs::exists(p.data / overlay.filename(), ec)) {
     Shortcut s{"openhouse", "openhouse", "Devices, base stations, room and settings", p.data / overlay.filename(), icon("openhouse.png"), {}};
+    s.desktop = "openhouse";
 #ifndef _WIN32
     // Envision: the openhouse window as a plugin to opt into (it opens with each session), and the
     // update check as its own, hidden from the menu.
@@ -596,7 +597,11 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     } catch (const std::exception& e) {
       log(std::string("Dongle manager not updated (is it open?): ") + e.what());
     }
-    if (fs::exists(p.data / m.filename(), ec)) shortcuts.push_back({"doorman-dongle-manager", "Doorman Dongle Manager", "Doorman Dongle pairing, channels and firmware", p.data / m.filename(), icon("dongle-manager.png"), {}});
+    if (fs::exists(p.data / m.filename(), ec)) {
+      Shortcut s{"doorman-dongle-manager", "Doorman Dongle Manager", "Doorman Dongle pairing, channels and firmware", p.data / m.filename(), icon("dongle-manager.png"), {}};
+      s.desktop = "Doorman Dongle Manager";
+      shortcuts.push_back(s);
+    }
   }
   // The driver's base station helper (power and channels over Bluetooth), next to the Bluetooth library.
   if (const fs::path b = tools / (std::string("openhouse-basestations") + kExe); fs::exists(b, ec)) {
@@ -604,6 +609,14 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
       CopyOver(b, p.data / b.filename());
     } catch (const std::exception& e) {
       log(std::string("Base station helper not updated (is it running?): ") + e.what());
+    }
+  }
+  // The headset's pose under Monado and WiVRn (Linux): the driver starts it for Move covered body and arms.
+  if (const fs::path h = tools / "openhouse-headpose"; fs::exists(h, ec)) {
+    try {
+      CopyOver(h, p.data / h.filename());
+    } catch (const std::exception& e) {
+      log(std::string("Headset pose helper not updated (is it running?): ") + e.what());
     }
   }
   // The firmware updater: the driver starts it when a device's radio is too old, SteamVR's Update button
@@ -620,9 +633,12 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   }
   // The installer this install came from (the saved package's): to reinstall, repair, uninstall or
   // flash firmware later without finding the extracted package again.
-  if (const fs::path installer = saved / (std::string("openhouse-installer") + kExe); fs::exists(installer, ec))
-    shortcuts.push_back({"installer", std::string("openhouse installer (v") + lh::kVersion + ")",
-                         "Installs, repairs or removes openhouse, and flashes its firmware", installer, icon("openhouse.png"), {}});
+  if (const fs::path installer = saved / (std::string("openhouse-installer") + kExe); fs::exists(installer, ec)) {
+    Shortcut s{"installer", std::string("openhouse installer (v") + lh::kVersion + ")",
+               "Installs, repairs or removes openhouse, and flashes its firmware", installer, icon("openhouse.png"), {}};
+    s.desktop = "openhouse installer";
+    shortcuts.push_back(s);
+  }
   // Run from the Nix store (the flake's package): its own menu entries are already there (openhouse,
   // the dongle manager, the installer), so only the hidden Envision update check is written here.
   if (Utf8(here).rfind("/nix/store/", 0) == 0)
@@ -644,6 +660,14 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     else envisionHadWindow = EnvisionPluginTicked(OldShortcutFile("openhouse"));
   }
 #endif
+  if (!options.desktop)
+    for (auto& s : shortcuts) s.desktop.clear();
+  if (!options.shortcuts)   // the menu entries go, the desktop ones stay if asked for
+  {
+    shortcuts.erase(std::remove_if(shortcuts.begin(), shortcuts.end(), [](const Shortcut& s) { return !s.hidden && s.desktop.empty(); }),
+                    shortcuts.end());
+    for (auto& s : shortcuts) if (!s.hidden) s.menu = false;
+  }
   // SteamVR's firmware Update button on a device opens openhouse://update-dongles: the saved installer.
   if (!InstallUrlHandler(saved / (std::string("openhouse-installer") + kExe))) log("SteamVR's Update button won't open the updater");
   if (const std::string failed = InstallShortcuts(shortcuts); !failed.empty()) log("Menu entries not added: " + failed);
@@ -665,8 +689,6 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   } else {
     EnableEnvisionPlugin(checkPlugin, false);
   }
-#else
-  (void)options;
 #endif
 }
 
@@ -718,7 +740,7 @@ void UninstallDriver(const fs::path& steamvr, const std::function<void(const std
   for (const char* name : {"update-checker", "update-checker.exe", "update-checker.vrmanifest", "openhouse-installer", "openhouse-installer.exe", "openhouse-overlay",
                            "openhouse-overlay.exe", "openhouse-overlay.vrmanifest", "openhouse-monado-watch", "doorman-dongle-manager",
                            "doorman-dongle-manager.exe", "openhouse-updater", "openhouse-updater.exe", "openhouse-basestations",
-                           "openhouse-basestations.exe", kBleLibrary})
+                           "openhouse-basestations.exe", "openhouse-headpose", kBleLibrary})
     RemoveFile(p.data / name);
   fs::remove_all(p.data / "icons", ec);
   fs::remove_all(p.data / "package", ec);
