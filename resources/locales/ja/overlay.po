@@ -567,6 +567,20 @@ msgstr "%s を隠れたら保持しない"
 msgid "Off: it's lost when covered"
 msgstr "オフにすると、隠れたときにロストします"
 
+#: apps/openhouse-overlay/ui.cpp:872
+msgid "Use as tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:874
+#, c-format
+msgid "Use %s as a tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:874
+#, c-format
+msgid "Use %s as a controller"
+msgstr ""
+
 #: apps/openhouse-overlay/ui.cpp:866
 msgid "Light"
 msgstr "受光"
@@ -1143,10 +1157,15 @@ msgstr "短い途切れでは消えません"
 msgid "Show repeaters in SteamVR"
 msgstr "SteamVR にリピーターを表示"
 
+#: apps/openhouse-overlay/ui.cpp:875
 #: apps/openhouse-overlay/ui.cpp:1797
 #: apps/openhouse-overlay/ui.cpp:1814
 msgid "Restart SteamVR after changing it"
 msgstr "変更したら SteamVR を再起動してください"
+
+#: apps/openhouse-overlay/ui.cpp:876
+msgid "Restart SteamVR"
+msgstr ""
 
 #: apps/openhouse-overlay/ui.cpp:1799
 msgid "Index controllers"

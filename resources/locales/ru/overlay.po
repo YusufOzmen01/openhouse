@@ -567,6 +567,20 @@ msgstr "Не удерживать %s, если закрыт"
 msgid "Off: it's lost when covered"
 msgstr "Выключено: закрытое устройство теряется"
 
+#: apps/openhouse-overlay/ui.cpp:872
+msgid "Use as tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:874
+#, c-format
+msgid "Use %s as a tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:874
+#, c-format
+msgid "Use %s as a controller"
+msgstr ""
+
 #: apps/openhouse-overlay/ui.cpp:866
 msgid "Light"
 msgstr "Свет"
@@ -1143,10 +1157,15 @@ msgstr "Короткие пропадания не заставляют их м�
 msgid "Show repeaters in SteamVR"
 msgstr "Показывать ретрансляторы в SteamVR"
 
+#: apps/openhouse-overlay/ui.cpp:875
 #: apps/openhouse-overlay/ui.cpp:1797
 #: apps/openhouse-overlay/ui.cpp:1814
 msgid "Restart SteamVR after changing it"
 msgstr "После изменения перезапустите SteamVR"
+
+#: apps/openhouse-overlay/ui.cpp:876
+msgid "Restart SteamVR"
+msgstr ""
 
 #: apps/openhouse-overlay/ui.cpp:1799
 msgid "Index controllers"

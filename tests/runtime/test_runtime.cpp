@@ -2731,6 +2731,40 @@ TEST(CoveredHold, ExceptListIsReadAndSaved) {
   std::filesystem::remove(path);
 }
 
+nlohmann::json ChangeSettings(const std::string& text, const std::function<void(Session&)>& change) {
+  const auto path = (std::filesystem::temp_directory_path() /
+                     ("lh-test-settings-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  { std::ofstream(path) << text; }
+  SessionOptions options;
+  options.replayPath = "no-such-capture.lhraw";  // Start reads the settings, then fails to open it
+  options.settingsPath = path;
+  auto session = Session::Create(options);
+  std::string error;
+  session->Start(&error);
+  change(*session);
+  session->Stop();
+  session.reset();
+  auto j = nlohmann::json::parse(std::ifstream(path), nullptr, false);
+  std::filesystem::remove(path);
+  return j;
+}
+
+TEST(UseAsTracker, SettingsAreReadAndSaved) {
+  using nlohmann::json;
+  auto j = ChangeSettings(R"({"roles": {"LHR-A": "left_hand"}})", [](Session& s) { s.SetDeviceAsTracker("LHR-B", true); });
+  EXPECT_EQ(j.value("roles", json(nullptr)), (json{{"LHR-A", "left_hand"}, {"LHR-B", "generic_tracker"}}));
+  j = ChangeSettings(R"({"roles": {"LHR-B": "generic_tracker"}})", [](Session& s) { s.SetDeviceAsTracker("LHR-B", false); });
+  EXPECT_EQ(j.value("roles", json(nullptr)), json::object());
+  j = ChangeSettings(R"({"roles": {"LHR-A": "left_hand"}})", [](Session& s) {
+    s.SetDeviceAsTracker("LHR-A", true);
+    s.SetDeviceAsTracker("LHR-A", false);
+  });
+  EXPECT_EQ(j.value("roles", json(nullptr)), (json{{"LHR-A", "left_hand"}}));
+  j = ChangeSettings(R"({"mixedLight": 5, "roles": {"LHR-A": "generic_tracker"}})",  // 5: the roles after it aren't read
+                     [](Session& s) { s.SetDeviceAsTracker("LHR-B", true); });
+  EXPECT_EQ(j.value("roles", json(nullptr)), (json{{"LHR-A", "generic_tracker"}, {"LHR-B", "generic_tracker"}}));
+}
+
 // A listed tracker is never held: covered (its light hidden in a replay), it's lost; another one is held.
 TEST(CoveredHold, ListedDeviceIsNeverHeld) {
   const std::string capture = TestCapture("lh2-five-devices/input.lhraw");

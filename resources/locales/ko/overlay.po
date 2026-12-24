@@ -575,6 +575,20 @@ msgstr "가려지면 %s 유지 안 함"
 msgid "Off: it's lost when covered"
 msgstr "끄면 가려졌을 때 추적을 잃습니다"
 
+#: apps/openhouse-overlay/ui.cpp:872
+msgid "Use as tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:874
+#, c-format
+msgid "Use %s as a tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:874
+#, c-format
+msgid "Use %s as a controller"
+msgstr ""
+
 #: apps/openhouse-overlay/ui.cpp:866
 msgid "Light"
 msgstr "광신호"
@@ -1151,10 +1165,15 @@ msgstr "짧은 끊김에는 깜빡이지 않습니다"
 msgid "Show repeaters in SteamVR"
 msgstr "SteamVR에 리피터 표시"
 
+#: apps/openhouse-overlay/ui.cpp:875
 #: apps/openhouse-overlay/ui.cpp:1797
 #: apps/openhouse-overlay/ui.cpp:1814
 msgid "Restart SteamVR after changing it"
 msgstr "변경 후 SteamVR을 다시 시작하세요"
+
+#: apps/openhouse-overlay/ui.cpp:876
+msgid "Restart SteamVR"
+msgstr ""
 
 #: apps/openhouse-overlay/ui.cpp:1799
 msgid "Index controllers"

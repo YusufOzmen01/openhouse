@@ -2715,6 +2715,10 @@ class Provider : public IServerTrackedDeviceProvider {
       session_->SetDeviceHoldCovered(serial, j.value("enabled", true));
       return true;
     }
+    if (cmd == "useAsTracker") {
+      session_->SetDeviceAsTracker(serial, j.value("enabled", true));
+      return true;
+    }
     if (cmd == "setBodyRole") {
       const std::string role = text("role");
       if (!std::any_of(snapshot_.devices.begin(), snapshot_.devices.end(), [&](const lh::DeviceState& d) {
