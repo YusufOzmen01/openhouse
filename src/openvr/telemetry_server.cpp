@@ -144,9 +144,11 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     if (d.info.role == DeviceRole::Controller && d.info.controllerType == ControllerType::Index && optInput) {
       const ControllerInput& raw = *optInput;
       ControllerInput c = raw;
-      if (auto it = indexProfiles.find(d.info.serial); it != indexProfiles.end()) it->second.Apply(c);
+      const auto profile = indexProfiles.find(d.info.serial);
+      const auto repairs = profile == indexProfiles.end() ? lh::IndexWorkarounds{} : profile->second;
+      repairs.Apply(c);
       const double curl = (c.fingerMiddle + c.fingerRing + c.fingerPinky) / 3.0;
-      constexpr double gripThreshold = .7;
+      const double gripThreshold = repairs.gripTouchPct / 100.;
       auto touchBits = [](const ControllerInput& in) {
         return int(in.triggerTouch) | (int(in.thumbstickTouch) << 1) | (int(in.trackpadTouch) << 2) |
                (int(in.aTouch) << 3) | (int(in.bTouch) << 4) | (int(in.systemTouch) << 5);

@@ -1307,7 +1307,7 @@ class Device : public ITrackedDeviceServerDriver {
     const double grip = std::max(curl, s.gripForce);
     const double values[InputCount] = {
         double(s.systemClick), double(s.systemTouch), double(s.aClick), double(s.aTouch), double(s.bClick),
-        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > 0.7),
+        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > (IsIndexController() ? indexRepairs.gripTouchPct / 100. : 0.7)),
         grip, s.gripForce, double(s.thumbstickClick), double(s.thumbstickTouch), s.thumbstickX, s.thumbstickY,
         double(s.trackpadTouch), s.trackpadX, s.trackpadY, s.trackpadForce, s.fingerIndex, s.fingerMiddle,
         s.fingerRing, s.fingerPinky, double(s.trackpadClick), double(s.gripClick), double(s.menuClick)};

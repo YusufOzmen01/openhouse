@@ -76,6 +76,43 @@ TEST(IndexWorkarounds, IgnoresTrackingAndScopesOverridesBySerial) {
   settings["indexWorkarounds"]["left"] = nlohmann::json::object();
   EXPECT_TRUE(lh::IndexWorkarounds::ParseAll(settings).empty());
 }
+TEST(IndexWorkarounds, ScalesEachFingerAndPreservesTouchOverride) {
+  lh::IndexWorkarounds c;
+  c.startPct = {35, 10, 25, 0};
+  c.fullPct = {85, 90, 75, 100};
+  c.gripTouchPct = 42;
+  EXPECT_EQ(lh::IndexWorkarounds::FromJson(c.ToJson()), c);
+  lh::ControllerInput in;
+  in.fingerIndex = .3;
+  in.fingerMiddle = .5;
+  in.fingerRing = .8;
+  in.fingerPinky = .17;
+  c.Apply(in);
+  EXPECT_EQ(in.fingerIndex, 0);
+  EXPECT_DOUBLE_EQ(in.fingerMiddle, .5);
+  EXPECT_EQ(in.fingerRing, 1);
+  EXPECT_EQ(in.fingerPinky, .17);
+  in.fingerIndex = .60;
+  c.Apply(in);
+  EXPECT_DOUBLE_EQ(in.fingerIndex, .5);
+  c.triggerTouchOnly = true;
+  in.fingerIndex = .9;
+  c.Apply(in);
+  EXPECT_EQ(in.fingerIndex, 0);
+  in.triggerTouch = true;
+  c.Apply(in);
+  EXPECT_EQ(in.fingerIndex, 1);
+}
+
+TEST(IndexWorkarounds, BoundsInvalidRangesAndDefaultsOldProfiles) {
+  auto c = lh::IndexWorkarounds::FromJson({{"startPct", {110, -1, 50, nullptr}},
+                                            {"fullPct", {10, 150, 40, "bad"}}, {"gripTouchPct", 120}});
+  EXPECT_EQ(c.startPct, (std::array<int, 4>{95, 0, 50, 0}));
+  EXPECT_EQ(c.fullPct, (std::array<int, 4>{100, 100, 55, 100}));
+  EXPECT_EQ(c.gripTouchPct, 99);
+  EXPECT_EQ(lh::IndexWorkarounds::FromJson({{"startPct", {20, 30}}}), lh::IndexWorkarounds{});
+}
+
 TEST(IndexWorkarounds, GripLayoutCoversAll32Electrodes) {
   std::set<int> left, right;
   for (int r = 0; r < lh::CapsensePadLayout::kGripRows; ++r) {

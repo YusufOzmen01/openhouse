@@ -597,6 +597,40 @@ void Ui::IndexDiagnostics() {
   ImGui::TextWrapped(TR("If your index finger curls while hovering, keep it open until touch or pull. Trigger pressure stays analog."));
   if (ImGui::Checkbox(TR("Ignore trigger touch"), &cal.ignoreTriggerTouch)) save();
   ImGui::TextWrapped(TR("For a stuck touch sensor, require a pull or click to register touch. Combine both options to close the finger only on a pull."));
+  ImGui::SeparatorText(TR("Finger detection"));
+  ImGui::TextWrapped(TR("Raise Start above the gray reading with your hand open. Lower Full if a closed finger falls short. Values are sensor percentages, not physical distances."));
+  auto threshold = [&](const char* label, int& value, int low, int high) {
+    ImGui::SetNextItemWidth(label[0] == '#' ? -1.f : ImGui::GetContentRegionAvail().x * .52f);
+    if (ImGui::SliderInt(label, &value, low, high, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+      repairSerial_ = dev->serial;
+    if (ImGui::IsItemDeactivatedAfterEdit()) save();
+  };
+  const char* names[] = {TR("Index"), TR("Middle"), TR("Ring"), TR("Pinky")};
+  if (ImGui::BeginTable("finger-ranges", 3, ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn(TR("Finger"), ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn(TR("Start"), ImGuiTableColumnFlags_WidthStretch, 1.f);
+    ImGui::TableSetupColumn(TR("Full"), ImGuiTableColumnFlags_WidthStretch, 1.f);
+    ImGui::TableHeadersRow();
+    for (int i = 0; i < 4; ++i) {
+      ImGui::PushID(i);
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(names[i]);
+      if (i == 0 && cal.triggerTouchOnly) {
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled(TR("Touch only"));
+        ImGui::TableNextColumn();
+      } else {
+        ImGui::TableNextColumn();
+        threshold("##start", cal.startPct[i], 0, cal.fullPct[i] - 5);
+        ImGui::TableNextColumn();
+        threshold("##full", cal.fullPct[i], cal.startPct[i] + 5, 100);
+      }
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  threshold(TR("Grip touch"), cal.gripTouchPct, 0, 99);
+  ImGui::TextWrapped(TR("Grip touch turns on when the average curl of your middle, ring and pinky fingers exceeds this value."));
   ImGui::SeparatorText(TR("Thumb controls"));
   if (ImGui::Checkbox(TR("Ignore thumbstick touch"), &cal.ignoreStickTouch)) save();
   if (ImGui::Checkbox(TR("Ignore trackpad touch"), &cal.ignorePadTouch)) save();

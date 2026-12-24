@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <string>
@@ -12,11 +13,14 @@ struct IndexWorkarounds {
   bool triggerTouchOnly = false, ignoreTriggerTouch = false;
   bool ignoreStickTouch = false, ignorePadTouch = false;
   float gripForceMin = 0, gripForceMax = 1, stickDeadzone = -1;
+  std::array<int, 4> startPct{}, fullPct{100, 100, 100, 100};
+  int gripTouchPct = 70;
   bool operator==(const IndexWorkarounds&) const = default;
   using Profiles = std::map<std::string, IndexWorkarounds>;
 
   nlohmann::json ToJson() const {
-    return {{"triggerTouchOnly",triggerTouchOnly},{"ignoreTriggerTouch",ignoreTriggerTouch},
+    return {{"startPct", startPct}, {"fullPct", fullPct}, {"gripTouchPct", gripTouchPct},
+            {"triggerTouchOnly",triggerTouchOnly},{"ignoreTriggerTouch",ignoreTriggerTouch},
             {"ignoreStickTouch",ignoreStickTouch},{"ignorePadTouch",ignorePadTouch},
             {"gripForceMin",gripForceMin},{"gripForceMax",gripForceMax},{"stickDeadzone",stickDeadzone}};
   }
@@ -29,6 +33,17 @@ struct IndexWorkarounds {
       const float v = j[key].get<float>();
       return std::isfinite(v) ? std::clamp(v,low,high) : fallback;
     };
+    auto percent = [&](const char* key, int i, int fallback) {
+      auto a = j.find(key);
+      if (a == j.end() || !a->is_array() || a->size() != 4 || !(*a)[i].is_number()) return fallback;
+      const double v = (*a)[i].get<double>();
+      return std::isfinite(v) ? int(std::round(std::clamp(v, 0., 100.))) : fallback;
+    };
+    for (int i = 0; i < 4; ++i) {
+      c.startPct[i] = std::min(95, percent("startPct", i, 0));
+      c.fullPct[i] = std::max(c.startPct[i] + 5, percent("fullPct", i, 100));
+    }
+    c.gripTouchPct = int(std::round(number("gripTouchPct", 70, 0, 99)));
     c.triggerTouchOnly = flag("triggerTouchOnly");
     c.ignoreTriggerTouch = flag("ignoreTriggerTouch");
     c.ignoreStickTouch = flag("ignoreStickTouch");
@@ -65,6 +80,13 @@ struct IndexWorkarounds {
     }
   }
   void Apply(ControllerInput& in) const {
+    // Scale once per report, before the binary trigger override and skeleton cache.
+    double* fingers[] = {&in.fingerIndex, &in.fingerMiddle, &in.fingerRing, &in.fingerPinky};
+    for (int i = 0; i < 4; ++i) {
+      if (startPct[i] == 0 && fullPct[i] == 100) continue;
+      const double low = startPct[i] / 100., high = fullPct[i] / 100.;
+      *fingers[i] = std::clamp((*fingers[i] - low) / (high - low), 0., 1.);
+    }
     RepairTouches(in);
     if (gripForceMin != 0 || gripForceMax != 1)
       in.gripForce = std::clamp((in.gripForce - gripForceMin) / (gripForceMax - gripForceMin), 0., 1.);
