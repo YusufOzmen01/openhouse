@@ -1164,8 +1164,8 @@ void UsbTransport::Haptic(const DeviceId& serial, double frequency, double ampli
   // Coalesce by device: a newer command replaces a pending one.
   for (auto it = haptics_.begin(); it != haptics_.end();) {
     if (it->serial == serial && it->powerOff) return;
-    // Only pending pulses: a queued light-mode command must still go out.
-    if (it->serial == serial && it->opticalMode < 0) it = haptics_.erase(it); else ++it;
+    // Only pending pulses: a queued light-mode or inputs command must still go out.
+    if (it->serial == serial && it->opticalMode < 0 && it->inputs < 0) it = haptics_.erase(it); else ++it;
   }
   if (haptics_.size() < 64) haptics_.push_back({serial, HapticReport(frequency, amplitude, duration), HostNow() + 0.1});
 }
@@ -1179,6 +1179,12 @@ void UsbTransport::PowerOff(const DeviceId& serial) {
 void UsbTransport::SetOpticalSubProtocol(const DeviceId& serial, int sub) {
   std::lock_guard lock(hapticMutex_);
   if (haptics_.size() < 64) haptics_.push_back({serial, OpticalSubProtocolReport(sub), HostNow() + 1.0, false, sub});
+}
+
+void UsbTransport::SetControllerInputs(const DeviceId& serial, uint8_t inputs) {
+  std::lock_guard lock(hapticMutex_);
+  std::erase_if(haptics_, [&](const auto& command) { return command.serial == serial && command.inputs >= 0; });
+  if (haptics_.size() < 64) haptics_.push_back({serial, ControllerInputsReport(inputs), HostNow() + 1.0, false, -1, inputs});
 }
 
 void UsbTransport::Run() {
@@ -1239,12 +1245,13 @@ void UsbTransport::Run() {
     std::vector<HapticCommand> commands;
     { std::lock_guard lock(hapticMutex_); commands.swap(haptics_); }
     for (const auto& command : commands) {
-      DeviceCommandResult result{command.serial, command.powerOff, "not-connected", 0, command.report, command.opticalMode};
+      DeviceCommandResult result{command.serial, command.powerOff, "not-connected", 0, command.report, command.opticalMode, command.inputs};
       Open* target = nullptr;
       Open* confirmedReceiver = nullptr;
       int wirelessMatches = 0;
       if (passStart > command.deadline) result.status = "expired";
       else for (auto& o : open_) {
+        if (command.inputs >= 0) break;  // only over a Doorman Dongle
         if (o.disconnected || o.info.serial != command.serial) continue;
         // A cable carries mode and verbosity directly even if the device is still paired.
         if (command.opticalMode >= 0 && o.info.kind == EndpointKind::Imu) {
@@ -1288,7 +1295,7 @@ void UsbTransport::Run() {
       }
       if (opts_.onCommandResult) decoder_.Call([cb = opts_.onCommandResult, result](IInputSink*) { cb(result); });   // takes the session's lock
       else if (std::string(result.status) != "written")
-        Log(LogLevel::Debug, "%s: %s %s (%d bytes)\n", command.serial.c_str(), command.powerOff ? "power-off" : command.opticalMode >= 0 ? "light mode" : "haptic", result.status, result.bytes);
+        Log(LogLevel::Debug, "%s: %s %s (%d bytes)\n", command.serial.c_str(), command.powerOff ? "power-off" : command.opticalMode >= 0 ? "light mode" : command.inputs >= 0 ? "inputs" : "haptic", result.status, result.bytes);
     }
     for (auto& o : open_) {
       // Pairing a receiver that has a device: the device is replaced, so the receiver

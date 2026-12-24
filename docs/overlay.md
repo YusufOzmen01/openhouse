@@ -35,6 +35,8 @@ Trackers can also be **named** here (for example _Waist_, _Left foot_): **Rename
 
 **Use as tracker** makes SteamVR see a controller as a tracker. Restart SteamVR after changing it.
 
+**Inputs** lets you turn off fingers, trackpad, trigger, thumbstick and force sensors to save battery (Doorman and [Borealis](https://github.com/Nyabsi/Borealis) only). They're all off by default when the controller is used as a tracker, and greyed out when its Borealis is too old.
+
 The body roles are set on the [Tracker estimation](#tracker-estimation) page.
 
 <img src="../images/overlay-devices.png" alt="Devices" width="720">

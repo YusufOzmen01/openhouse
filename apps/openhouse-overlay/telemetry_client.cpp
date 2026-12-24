@@ -130,6 +130,9 @@ void TelemetryClient::Handle(const std::string& line) {
       x.enabled = d.value("enabled", true);
       x.imuDisabled = d.value("imuDisabled", false);
       x.holdCovered = d.value("holdCovered", true);
+      x.inputsAvailable = d.value("inputsAvailable", 0);
+      x.inputsEnabled = d.value("inputsEnabled", 0);
+      x.inputsOutdated = d.value("inputsOutdated", false);
       x.holdLeft = d.value("holdLeft", 0.0);
       x.charging = d.value("charging", false);
       x.valid = d.value("valid", false);

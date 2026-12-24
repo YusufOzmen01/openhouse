@@ -32,6 +32,7 @@
 #include <thread>
 #include <vector>
 
+#include "../../common/controller_inputs.hpp"
 #include "../../common/radio_image.hpp"
 #include "lh/input_sink.hpp"
 #include "lh/log_level.hpp"
@@ -225,6 +226,7 @@ class DoormanDongle {
     std::string fetchedConfig, fetchedSerial;
     int8_t fetchedGyro = -1, fetchedAccel = -1;
     int fetchedSensorType = -1;
+    inputs::State fetchedInputs, controllerInputs;
     // link stats: last raw 0x23 counters and the rates derived from them
     bool haveStats = false; double statsT = 0;
     uint32_t polls = 0, respOk = 0, framesUp = 0, bytesUp = 0, drops = 0;

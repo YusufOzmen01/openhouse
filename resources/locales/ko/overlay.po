@@ -575,16 +575,16 @@ msgstr "가려지면 %s 유지 안 함"
 msgid "Off: it's lost when covered"
 msgstr "끄면 가려졌을 때 추적을 잃습니다"
 
-#: apps/openhouse-overlay/ui.cpp:872
+#: apps/openhouse-overlay/ui.cpp:873
 msgid "Use as tracker"
 msgstr ""
 
-#: apps/openhouse-overlay/ui.cpp:874
+#: apps/openhouse-overlay/ui.cpp:875
 #, c-format
 msgid "Use %s as a tracker"
 msgstr ""
 
-#: apps/openhouse-overlay/ui.cpp:874
+#: apps/openhouse-overlay/ui.cpp:875
 #, c-format
 msgid "Use %s as a controller"
 msgstr ""
@@ -1171,8 +1171,50 @@ msgstr "SteamVR에 리피터 표시"
 msgid "Restart SteamVR after changing it"
 msgstr "변경 후 SteamVR을 다시 시작하세요"
 
-#: apps/openhouse-overlay/ui.cpp:876
+#: apps/openhouse-overlay/ui.cpp:877
 msgid "Restart SteamVR"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:881
+msgid "Inputs"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:882
+msgid "Update Borealis"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:883
+msgid "Fingers"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:883
+msgid "Trackpad"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:883
+msgid "Trigger"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:884
+msgid "Thumbstick"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:884
+msgid "Force sensors"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:891
+#, c-format
+msgid "Turn on %s"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:891
+#, c-format
+msgid "Turn off %s"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:892
+msgid "Off saves battery"
 msgstr ""
 
 #: apps/openhouse-overlay/ui.cpp:1799

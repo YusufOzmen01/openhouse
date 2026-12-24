@@ -2,6 +2,7 @@
 // device. Each fake dongle has interface 0 (commands, replies, even slots' stream) and, unless a
 // test leaves it out, interface 1 (odd slots' stream), listed in whatever order a test chooses.
 #include <gtest/gtest.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cctype>
@@ -277,6 +278,11 @@ struct Sink : lh::InputSinkBase {
   void OnDeviceDetached(const lh::DeviceId& id) override {
     detached.push_back(id);
     if (transport) transport->OnDeviceGone(id);
+  }
+  std::vector<int> controllerInputs;
+  void OnControllerInputs(const lh::DeviceId&, uint8_t available, bool) override {
+    EXPECT_FALSE(attached.empty());
+    controllerInputs.push_back(available);
   }
   mutable std::mutex logMutex;   // the transport's threads log too
   std::vector<std::pair<lh::DeviceId, lh::InputReport>> inputs;
@@ -2824,4 +2830,102 @@ TEST_F(Doorman, ADeviceDarkAfterHavingLightWithTheHoldOffRejoinsButNeverRestarts
   EXPECT_EQ(sink.CountContaining("(" + Serial(kB2) + "): no light for"), 1u);
   run(t0 + 5 + 120);
   EXPECT_EQ(Sent("A0", 0x12), 0u) << "restarted the dongle for a covered device";
+}
+
+namespace {
+struct FakeMainMcu {
+  std::string config;
+  std::vector<uint8_t> info;
+  std::vector<uint8_t> packed;
+  size_t at = 0;
+  std::vector<uint8_t> asked;
+  std::vector<std::vector<uint8_t>> commands;
+  void operator()(fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path == "A0" && w.size() > 3 && w[1] == 0x29 && w[3] == 0) {
+      h.input.push_back(Live(0b10));
+      h.input.back()[1] = w[2];
+    }
+    if (h.path != "A0" || w.size() < 7 || w[1] != 0x21 || w[3] != 1) return;
+    const std::vector<uint8_t> f(w.begin() + 5, w.begin() + 5 + w[4]);
+    if (f[0] == 'P') { commands.push_back(f); return; }
+    if (f.size() != 3 || f[0] != 0xC5) return;
+    asked.push_back(f[2]);
+    std::vector<uint8_t> r = {0xC4, f[1]};
+    switch (f[2]) {
+      case 0x01: r.insert(r.end(), {3, 2}); break;
+      case 0x05: r.resize(2 + 52, 1); r[2 + 40] = 0x09; break;
+      case 0x10: {
+        uLongf n = compressBound(uLong(config.size()));
+        packed.resize(n);
+        compress(packed.data(), &n, reinterpret_cast<const Bytef*>(config.data()), uLong(config.size()));
+        packed.resize(n);
+        at = 0;
+        r.insert(r.end(), {uint8_t(n >> 8), uint8_t(n)});
+        break;
+      }
+      case 0x11: {
+        const size_t n = std::min<size_t>(48, packed.size() - at);
+        r.push_back(uint8_t(n));
+        r.insert(r.end(), packed.begin() + long(at), packed.begin() + long(at + n));
+        at += n;
+        break;
+      }
+      case 0x83: r.insert(r.end(), info.begin(), info.end()); break;
+      default: return;
+    }
+    if (fake::Handle* in = fake::Open("A1")) in->input.push_back(Stream(1, r));
+  }
+};
+}  // namespace
+
+class DoormanControllerInputs : public Doorman {
+ protected:
+  FakeMainMcu mcu;
+  const std::string serial = Serial(0xC001);
+  void Join(const std::string& deviceClass, const std::string& model = "") {
+    mcu.config = "{\"device_class\":\"" + deviceClass + "\",\"device_serial_number\":\"" + serial + "\",\"render_model\":\"" + model + "\"}";
+    fake::onWrite = [this](fake::Handle& h, const std::vector<uint8_t>& w) { mcu(h, w); };
+    Plug("A", L"TESTA");
+    Step();
+    for (int i = 0; i < 1000 && sink.attached.empty(); ++i) {
+      t += 0.02;
+      Access::Pump(*transport, t);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(sink.attached, std::vector<std::string>{serial});
+  }
+};
+
+TEST_F(DoormanControllerInputs, SetOnBorealis) {
+  mcu.info = {0x83, 10, 0x09, 0x09, 0, 0x0B, 0x11, 0x40, 0x1F, 0x1F, 0, 0};
+  Join("controller");
+  EXPECT_EQ(sink.controllerInputs, std::vector<int>{0x1F});
+  EXPECT_EQ(std::count(mcu.asked.begin(), mcu.asked.end(), 0x83), 1);
+  mcu.commands.clear();
+  transport->SetControllerInputs(serial, 0x1F);
+  transport->SetControllerInputs(serial, 0x04);
+  transport->Haptic(serial, 160, 1.0, 0.01);
+  Access::Pass(*transport);
+  ASSERT_EQ(mcu.commands.size(), 2u);
+  EXPECT_EQ(mcu.commands[0], (std::vector<uint8_t>{'P', 0x87, 3, 0x40, 0x04, 0}));
+  EXPECT_EQ(mcu.commands[1][1], 0x8f);
+}
+
+TEST_F(DoormanControllerInputs, NotOnOtherFirmware) {
+  mcu.info = {0x83, 10, 0x01, 0, 0x23, 0, 0, 0x09, 0x09, 0, 0x0F, 0x11};
+  Join("controller");
+  EXPECT_TRUE(sink.controllerInputs.empty());
+}
+
+TEST_F(DoormanControllerInputs, TrackersArentAsked) {
+  mcu.info = {0x83, 5, 0x40, 0x1F, 0x1F, 0, 0};
+  Join("generic_tracker", "vr_tracker_vive_1_0");
+  EXPECT_TRUE(sink.controllerInputs.empty());
+  EXPECT_EQ(std::count(mcu.asked.begin(), mcu.asked.end(), 0x83), 0);
+}
+
+TEST_F(DoormanControllerInputs, AskedWhenMadeATracker) {
+  mcu.info = {0x83, 5, 0x40, 0x1F, 0x1F, 0, 0};
+  Join("generic_tracker", "{knuckles}valve_controller_knu_1_0_right");
+  EXPECT_EQ(sink.controllerInputs, std::vector<int>{0x1F});
 }

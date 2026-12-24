@@ -21,6 +21,7 @@
 #include <sstream>
 #include <thread>
 
+#include "common/controller_inputs.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "device_role.hpp"
 #include "device_tracker.hpp"
@@ -217,6 +218,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
   void SetDeviceImuDisabled(const std::string& serial, bool disabled) override;
   void SetDeviceAsTracker(const std::string& serial, bool tracker) override;
+  void SetControllerInputs(const std::string& serial, uint8_t enabled) override;
   std::vector<Receiver> Receivers() const override {
     std::vector<Receiver> out;
     if (usb_)
@@ -341,6 +343,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void OnLh2SensorWord(const DeviceId&, const Lh2SensorWord&) override;
   void OnInput(const DeviceId&, const InputReport&) override;
   void OnBattery(const DeviceId&, const BatteryReport&) override;
+  void OnControllerInputs(const DeviceId&, uint8_t available, bool outdated) override;
 
  private:
   struct Device {
@@ -359,6 +362,8 @@ class SessionImpl final : public Session, public InputSinkBase {
     // Light mode (live only): 0 = LH1 pulses, 1 = LH2 words; -1 not set yet.
     int lightMode = -1;
     double modeSince = 0, lastGoodLight = -1e300;  // host time
+    uint8_t inputsAvailable = 0;
+    bool inputsOutdated = false;
     // 1.0 and 2.0 stations together: see UpdateMixedLight.
     double lastPulse = -1e300, lastBeam = -1e300, lastTracked = -1e300, modeSent = -1e300, nextLightCheck = 0;
     double lastBeamDeviceTime = 0, lastPulseDeviceTime = 0;
@@ -429,6 +434,8 @@ class SessionImpl final : public Session, public InputSinkBase {
   void ObserveBaseConfig(const DeviceId& id, const BaseConfig& config, const BaseDynamicState& dynamic);
   void ApplyBaseCalibration(const SessionBase& base);
   void UpdateLightMode(const DeviceId& id, Device& d);
+  uint8_t WantedInputs(const DeviceId& id, const Device& d) const;
+  void UpdateControllerInputs(const DeviceId& id, const Device& d);
   void UpdateLh1Keyframes(const DeviceId& id, Device& d);
   void UpdateMixedLight(const DeviceId& id, Device& d);
   void UpdateMixedRoom();
@@ -611,6 +618,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   double calibrateAskedAt_ = 0, standingStillSince_ = -1, legsAutoAt_ = -1e9;
   std::map<std::string, std::string> roles_;  // settings.json "roles": serial -> tracked_controller_role
   std::map<std::string, bool> useAsTracker_;  // changed since the start
+  std::map<std::string, uint8_t> controllerInputs_;  // settings.json "controllerInputs"
   bool persist_ = false;
   MixedLightOptions mixed_;  // SetMixedLight
   DoormanChannelPolicy channelPolicy_;  // settings.json "doormanChannels"
@@ -739,9 +747,10 @@ bool SessionImpl::Start(std::string* error) {
       std::lock_guard lock(mutex_);
       std::ostringstream text;
       const bool lightMode = result.opticalMode >= 0;
-      text << (result.powerOff ? "power-off " : lightMode ? "light mode " : "haptic ") << result.serial << ": "
+      text << (result.powerOff ? "power-off " : lightMode ? "light mode " : result.inputs >= 0 ? "inputs " : "haptic ") << result.serial << ": "
            << result.status << " (HID bytes=" << result.bytes;
       if (lightMode) text << ", mode " << result.opticalMode;
+      else if (result.inputs >= 0) text << ", enabled " << result.inputs;
       else if (!result.powerOff) text << ", on=" << (result.report[4] | result.report[5] << 8)
                                 << ", off=" << (result.report[6] | result.report[7] << 8)
                                 << ", repeats=" << (result.report[8] | result.report[9] << 8);
@@ -935,6 +944,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     // A radio reconnect is a new timestamp/protocol epoch, not a duplicate attach.
     d.haveClock = false;
     d.clockOffset = 0;
+    d.inputsAvailable = 0;
     d.info.batteryPercent.reset();
     d.info.charging = false;
     d.input.reset();
@@ -2361,6 +2371,9 @@ SessionSnapshot SessionImpl::Snapshot() const {
     s.info.imuDisabled = disableImuDevices_.count(id) > 0;
     s.info.holdCovered = !holdCoveredExcept_.count(id);
     if (d.info.role == DeviceRole::Controller || UseAsTracker(id) || useAsTracker_.count(id)) s.info.useAsTracker = UseAsTracker(id);
+    s.info.inputsAvailable = d.inputsAvailable;
+    s.info.inputsEnabled = d.inputsOutdated ? d.inputsAvailable : WantedInputs(id, d) & d.inputsAvailable;
+    s.info.inputsOutdated = d.inputsOutdated;
     s.pose = MakePose(d);
     if (!s.info.connected || !s.info.enabled || d.preinitConnected) {
       s.pose.state = TrackingState::Disconnected;
@@ -2581,6 +2594,17 @@ void SessionImpl::LoadSettings() {
         roles_[serial] = r;
       }
     }
+    if (j.contains("controllerInputs")) {
+      for (const auto& [serial, names] : j.at("controllerInputs").items()) {
+        uint8_t enabled = 0;
+        for (const auto& name : names.get<std::vector<std::string>>()) {
+          const uint8_t input = inputs::FromName(name);
+          if (!input) throw std::runtime_error("controllerInputs: " + serial + ": unknown input " + name);
+          enabled |= input;
+        }
+        controllerInputs_[serial] = enabled;
+      }
+    }
   } catch (const std::exception& e) {
     Emit(SessionEventType::Log, "", "settings " + settingsPath_ + ": " + e.what());
   }
@@ -2734,6 +2758,7 @@ void SessionImpl::SaveSettings() {
       else if (role != roles_.end() && role->second != "generic_tracker") j["roles"][serial] = role->second;
       else if (j.contains("roles")) j["roles"].erase(serial);
     }
+    for (const auto& [serial, enabled] : controllerInputs_) j["controllerInputs"][serial] = inputs::ToNames(enabled);
     const std::filesystem::path target(settingsPath_);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = settingsPath_ + ".tmp";
@@ -2777,6 +2802,39 @@ void SessionImpl::SetDeviceAsTracker(const std::string& serial, bool tracker) {
   useAsTracker_[serial] = tracker;
   Emit(SessionEventType::Log, serial, serial + (tracker ? ": tracker" : ": controller") + " after a restart", LogLevel::Info);
   SaveSettings();
+}
+
+void SessionImpl::SetControllerInputs(const std::string& serial, uint8_t enabled) {
+  std::lock_guard lock(mutex_);
+  const auto chosen = controllerInputs_.find(serial);
+  if (chosen != controllerInputs_.end() && chosen->second == enabled) return;
+  controllerInputs_[serial] = enabled;
+  if (auto found = devices_.find(serial); found != devices_.end()) UpdateControllerInputs(serial, found->second);
+  SaveSettings();
+}
+
+uint8_t SessionImpl::WantedInputs(const DeviceId& id, const Device& d) const {
+  if (const auto chosen = controllerInputs_.find(id); chosen != controllerInputs_.end()) return chosen->second;
+  return d.info.role == DeviceRole::Tracker ? 0 : inputs::kAll;
+}
+
+void SessionImpl::UpdateControllerInputs(const DeviceId& id, const Device& d) {
+  if (!usb_ || !d.attached || !d.inputsAvailable || d.inputsOutdated) return;
+  const uint8_t enabled = WantedInputs(id, d) & d.inputsAvailable;
+  usb_->SetControllerInputs(id, enabled);
+  std::string names;
+  for (const auto& name : inputs::ToNames(enabled)) names += " " + name;
+  Emit(SessionEventType::Log, id, id + ": inputs on:" + (names.empty() ? " none" : names), LogLevel::Info);
+}
+
+void SessionImpl::OnControllerInputs(const DeviceId& id, uint8_t available, bool outdated) {
+  std::lock_guard lock(mutex_);
+  auto found = devices_.find(id);
+  if (found == devices_.end()) return;
+  found->second.inputsAvailable = available;
+  found->second.inputsOutdated = outdated;
+  if (outdated) Emit(SessionEventType::Log, id, id + ": Borealis is too old to turn off inputs", LogLevel::Info);
+  UpdateControllerInputs(id, found->second);
 }
 
 void SessionImpl::SetDeviceHoldCovered(const std::string& serial, bool hold) {

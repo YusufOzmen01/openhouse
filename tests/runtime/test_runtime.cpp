@@ -2765,6 +2765,18 @@ TEST(UseAsTracker, SettingsAreReadAndSaved) {
   EXPECT_EQ(j.value("roles", json(nullptr)), (json{{"LHR-A", "generic_tracker"}, {"LHR-B", "generic_tracker"}}));
 }
 
+TEST(ControllerInputs, SettingsAreReadAndSaved) {
+  using nlohmann::json;
+  auto j = ChangeSettings(R"({"controllerInputs": {"LHR-C": ["fingers"]}})", [](Session& s) {
+    s.SetControllerInputs("LHR-A", 0);
+    s.SetControllerInputs("LHR-B", 0x06);
+  });
+  EXPECT_EQ(j.value("controllerInputs", json(nullptr)),
+            (json{{"LHR-A", json::array()}, {"LHR-B", {"trackpad", "trigger"}}, {"LHR-C", {"fingers"}}}));
+  j = ChangeSettings(R"({"controllerInputs": {"LHR-B": ["trigger"]}})", [](Session& s) { s.SetDeviceAsTracker("LHR-B", true); });
+  EXPECT_EQ(j.value("controllerInputs", json(nullptr)), (json{{"LHR-B", {"trigger"}}}));
+}
+
 // A listed tracker is never held: covered (its light hidden in a replay), it's lost; another one is held.
 TEST(CoveredHold, ListedDeviceIsNeverHeld) {
   const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
