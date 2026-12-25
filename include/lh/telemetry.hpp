@@ -34,7 +34,9 @@
 //                       "hideLostDevices","mixedLight","mixedLight...","host","steamvr",
 //                       "recording","recordingPath","reportBusy","report":{"count","path","error"},"steamRooms",
 //                       "trackerNames":{"LHR-...":"..."},
-//                       "trackerRoles":{"LHR-...":"left foot"} (tracker_roles.json, as set with setBodyRole),
+//                       "trackerRoles":{"LHR-...":"left foot"} (effective assignments),
+//                       "trackerRoleSources":{"LHR-...":"SteamVR"} (Manual, VRChat, SteamVR, Standable, Detected),
+//                       "roleDetection":{"status":"sampling","elapsed":1.2} (idle, sampling, complete, uncertain; seconds),
 //                       "bodyRoles":{"LHR-...":{"role":"left foot","unusedBy":"LHR-..."}} (only trackers whose
 //                         role another connected tracker has)}}
 //
@@ -47,7 +49,9 @@
 //   {"type":"command","id":N,"cmd":"enable","serial":"LHR-...","enabled":B}
 //   {"type":"command","id":N,"cmd":"imu","serial":"LHR-...","enabled":B}   (false: optical-only tracking)
 //   {"type":"command","id":N,"cmd":"holdCovered","serial":"LHR-...","enabled":B}   (false: lost when covered)
-//   {"type":"command","id":N,"cmd":"setBodyRole","serial":"LHR-...","role":"left foot"}   (tracker_roles.json; "" clears)
+//   {"type":"command","id":N,"cmd":"setBodyRole","serial":"LHR-...","role":"left foot"}   ("none" opts out, "" clears)
+//   {"type":"command","id":N,"cmd":"detectRoles"}         replace pose guesses this session only
+//   {"type":"command","id":N,"cmd":"calibrateBody"}       resolve missing roles, then measure legs
 //   {"type":"command","id":N,"cmd":"renameTracker","serial":"LHR-...","name":"..."}
 //       Names are trimmed of spaces and limited to 63 UTF-8 bytes without ASCII control characters.
 //       An empty name clears the alias for a known tracker.

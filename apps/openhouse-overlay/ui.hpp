@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <imgui.h>
+#include <nlohmann/json_fwd.hpp>
 
 #include "base_channels.hpp"
 #include "log_view.hpp"
@@ -56,22 +57,22 @@ class Ui {
   // Tracker estimation: covered trackers kept and moved with the body (holdCovered*, moveCovered*, body roles)
   void Estimation();
   void EstimationIntro();
-  void EstimationSetup();
+  void EstimationSetup(const nlohmann::json& st);
   void UpdateMotion(const viewer::State& s);
-  bool EstimationOn(const viewer::State& s) const;
+  bool EstimationOn(const nlohmann::json& st) const;
   void SetEstimation(bool on);
-  void RoleCombo(const viewer::State& s, const viewer::Device& d, float width);
-  bool TrackerRow(const viewer::State& s, const viewer::Device& d, float width);
-  void BodyFigure(const viewer::State& s, ImVec2 size);
-  void Readiness(const viewer::State& s);
+  bool DetectionControls(const nlohmann::json& st);
+  void RoleCombo(const viewer::Device& d, float width, const std::string& mine, bool manual, bool conflict, bool supportsDetection);
+  bool TrackerRow(const nlohmann::json& st, const viewer::Device& d, float width, bool supportsDetection);
+  void BodyFigure(const viewer::State& s, const nlohmann::json& st, ImVec2 size);
+  void Readiness(const viewer::State& s, const nlohmann::json& st);
   struct Motion { std::array<double, 4> q{1, 0, 0, 0}; double t = -1, level = 0; };
   std::map<std::string, Motion> motion_;   // serial -> how much it moves now, 0 to 1
   std::string hoveredTracker_;
   bool estimationIntro_ = false, setupOpen_ = false;
   int setupStep_ = 0;
-  int setupMode_ = -1;        // the setup's first step: 0 from VRChat, 1 by hand
-  double setupWaitFrom_ = 0;  // unix time a step started waiting for VRChat or the body calibration
-  float setupHeight_ = 175;
+  double setupWaitFrom_ = 0;  // unix time a step started waiting for the body calibration
+  float setupHeight_ = 0;  // Only an edit overrides the driver's height.
   void Bases();
   void BaseChannelControls(const viewer::Base& base);
   void PollBaseChannels();

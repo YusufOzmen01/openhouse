@@ -17,7 +17,7 @@ Settings are in `~/.config/lh/` on Linux and `%APPDATA%\lh\` on Windows.
 | `roommap.json` | Delete it to learn the room from scratch. You can delete it while openhouse is running too, it notices and starts learning again right away (same as **Reset room** in openhouse-overlay) |
 | `hostframe.json` | Where your play area is anchored. Delete it to re-anchor |
 | `settings.json` | openhouse's settings, see below |
-| `tracker_roles.json` | Each tracker's body role, see [tracker roles](#tracker-roles) |
+| `tracker_roles.json` | Manual overrides by tracker serial, see [tracker roles](#tracker-roles) |
 | `language.txt` | The language the apps use (`en`, `tr`, `ja`, `zh-Hans`, `ru`, `ko`). Delete it to go back to your system's language |
 | `preinit/` | Optional device configs, see [preinit](#devices-at-startup-preinit) |
 
@@ -64,7 +64,7 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 | `moveCoveredArms` | **Move covered arms** in openhouse-overlay, with `holdCoveredTrackers` or `holdCoveredControllers` (each device needs its own group's: trackers **Keep covered trackers**, controllers **Keep covered controllers**): a covered elbow tracker swings around a shoulder hung off your neck, sized by **Your height** (below) (on the chest tracker, turning with it, when there is one in use; else on the head), and a covered wrist tracker or controller around the elbow tracker on that side. A controller with no elbow tracker swings around an elbow estimated about 39 cm behind it (for someone 175 cm tall, scaled by **Your height**), carried like the shoulder. The shoulder and the estimated elbow need a headset (one that isn't lighthouse-tracked under SteamVR only, as for `moveCoveredBody`); a wrist tracker needs an elbow tracker. A controller's hand comes from its role. Off by default |
 | `bodyHeightCm`, `bodyHeightMeasuredCm` | **Your height** in openhouse-overlay (`bodyHeightCm`, 120 to 220 cm), which sizes the neck, shoulders and arms that **Move covered body** and **Move covered arms** use. The height is taken from the first of these that has one: this slider, then the height measured standing (`bodyHeightMeasuredCm`), and otherwise 175 cm. The measured height is taken the first time you stand up straight in SteamVR with either setting on, while openhouse-overlay runs and Room Setup is done. After that it is only raised, by 2 cm or more, so a reading taken sitting is corrected by the first real stand, and one that came out too high (on tiptoe, on a step) stays until you set the slider. Remove `bodyHeightCm` to go back to the measured height |
 | `holdCoveredExcept` | **Keep when covered** in a device's Actions in openhouse-overlay, off: these devices are lost when covered, as if their group's hold were off. A Doorman one still gets the Doorman wait above (no rejoin while it's held, no dongle restart), since a restart would drop the dongle's other devices. Only written once a device is in it |
-| `vrchatCalibration` | **Roles from VRChat** in openhouse-overlay: when you confirm your FBT calibration in VRChat, openhouse reads VRChat's log and takes the tracker roles it gave, for this session only (manual roles are the saved ones and come back when it's off) (waist and feet so far; other slots are logged and keep their role), your height from VRChat's real height setting, and measures your legs from that pose. Needs IK debug logging on in VRChat's debug settings. Unset, it's on when VRChat's logs are found. The driver logs each step ("VRChat calibration: ...") |
+| `vrchatCalibration` | **Roles from VRChat** uses confirmed FBT roles for the waist, chest, feet, knees and elbows, VRChat's real height setting and the calibration pose for leg measurement. Enable **Settings > Tracking & IK > IK Debug Logging** in VRChat. By default this option is on when the driver finds VRChat logs. |
 | Body calibration | Not a setting: with the waist and both feet lit, standing still and straight for 2 s, openhouse measures where your hip joints sit on the waist tracker, which way each shin runs through its foot tracker, and your leg length, and logs "body calibrated". It's kept until the driver stops, so it's there when you lie down later, and never saved, since the trackers sit differently each session. **Measure my legs** in openhouse-overlay asks for it at once. A covered foot without a knee tracker then hangs off its hip on a two-bone leg: its shin points where the tracker points it and the knee bends to fit, so rolling over and drawing up a knee move the foot. While both are lit, openhouse also remembers where each foot sits against the waist for every way it's turned, and a covered foot turned a way it remembers goes there |
 | `slideCoveredDevices` | Experimental, not in the overlay: a covered device listed here, with nothing to swing around and no accelerometer estimate (one started only during the hold), also moves on its accelerometer for up to 1.5 s, flat, after it lay still for 4 s or more (at most 0.3 m at a time and 0.5 m from where it was covered). Empty by default |
 | `useSteamVRRooms` | See [below](#use-steamvrs-rooms). On by default |
@@ -74,9 +74,17 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 | `mixedLight` | Mixed 1.0 and 2.0 base stations, off by default. `"mixedLight": true` is enough to turn it on. See [Base stations](basestations.md#mixed-10-and-20-base-stations-experimental) |
 
 ## Tracker roles
-`tracker_roles.json` holds the body role of each tracker for **Move covered body** and **Move covered arms**, set on the overlay's Tracker estimation page: `{"LHR-XXXXXXXX": "left foot"}`. The roles are `chest`, `waist`, `left elbow`, `right elbow`, `left hand`, `right hand`, `left knee`, `right knee`, `left foot` and `right foot`; an unknown one is ignored. It's kept by serial, so a role follows its tracker when you swap one. It works under SteamVR, Monado and WiVRn.
+For each connected tracker, openhouse uses the first available assignment in this order.
 
-If two connected trackers have the same role, the one connected first keeps it (both at once: the lower serial) and the other is held without swinging (the overlay says which tracker has it).
+1. A manual override in `tracker_roles.json`
+2. The latest confirmed VRChat calibration this session, if enabled
+3. SteamVR's **Manage Trackers** assignment, refreshed every second under SteamVR
+4. Standable's saved `saves/dm_devices.json` profile, read at driver startup even if Standable is closed
+5. A standing pose detected this session
+
+SteamVR wrist and ankle assignments map to hands and feet. Standable role numbers follow 3.1.0 Beta 3. Unknown roles are ignored. If two trackers claim the same role, the higher source in this list wins. For equal sources the connected owner keeps the role, with the lower serial winning a simultaneous tie. The overlay identifies the owner and leaves the other tracker without a role.
+
+Only manual choices are saved. Existing entries such as `{"LHR-XXXXXXXX": "left foot"}` work on SteamVR, Monado and WiVRn. Valid names are `chest`, `waist`, `left elbow`, `right elbow`, `left hand`, `right hand`, `left knee`, `right knee`, `left foot` and `right foot`. **No role** stores `none` to exclude a tracker. **Automatic** removes its override.
 
 ## Use SteamVR's rooms
 `useSteamVRRooms` (**Use SteamVR's rooms** in openhouse-overlay, SteamVR only) keeps openhouse in step with SteamVR's own room files, so Room Setup isn't asked for on every start.

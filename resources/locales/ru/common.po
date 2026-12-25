@@ -156,6 +156,11 @@ msgstr "Выключено"
 msgid "Slot %d"
 msgstr "Слот %d"
 
+#: apps/doorman-dongle-manager/ui.cpp:990
+#: apps/openhouse-overlay/ui.cpp:95
+msgid "Disabled"
+msgstr "Отключено"
+
 #: apps/doorman-dongle-manager/ui.cpp:981
 #: apps/doorman-dongle-manager/ui.cpp:1204
 #: apps/doorman-dongle-manager/ui.cpp:1314

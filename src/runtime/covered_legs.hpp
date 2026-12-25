@@ -149,29 +149,42 @@ inline BodyRole BodyRoleFromName(const std::string& name) {
   return BodyRole::None;
 }
 
-// Two connected trackers with one role (from earlier assignments): one of them gets it. The role's owner keeps it
-// while it's connected with it; else, run every second, the first one connected (ties: the lower serial).
-// owners (role -> serial) carries over between calls. Each loser gets None and is listed with the winner.
+// A saved "none" is a manual opt-out. An absent serial can still take an automatic role.
+using BodyRoles = std::map<std::string, BodyRole>;
+enum class RoleSource { Manual, VRChat, SteamVR, Standable, Detected };
+using RoleSources = std::map<std::string, RoleSource>;
+inline const char* RoleSourceName(RoleSource source) {
+  static const char* const names[] = {"Manual", "VRChat", "SteamVR", "Standable", "Detected"};
+  return names[int(source)];
+}
 struct ResolvedBodyRoles {
-  std::map<std::string, BodyRole> roles;          // serial -> role, the winners only
-  std::map<std::string, std::string> unusedBy;    // a loser's serial -> the winner's
+  BodyRoles roles;  // winners only
+  RoleSources sources;
+  std::map<std::string, std::string> unusedBy;  // a loser's serial -> the winner's
 };
-inline ResolvedBodyRoles ResolveBodyRoles(const std::map<std::string, BodyRole>& present,
-                                          std::map<BodyRole, std::string>& owners) {
-  std::map<BodyRole, std::set<std::string>> contenders;
-  for (const auto& [serial, role] : present)
-    if (role != BodyRole::None) contenders[role].insert(serial);
+// First claim per serial wins. Within one source keep the connected owner, breaking new ties by serial.
+inline ResolvedBodyRoles ResolveBodyRoles(const std::set<std::string>& present, std::map<BodyRole, std::string>& owners,
+                                          const BodyRoles& manual, const BodyRoles& vrchat, const BodyRoles& steam,
+                                          const BodyRoles& standable, const BodyRoles& detected) {
   ResolvedBodyRoles out;
   std::map<BodyRole, std::string> kept;
-  for (auto& [role, serials] : contenders) {
-    const auto owner = owners.find(role);
-    const std::string winner = owner != owners.end() && serials.count(owner->second) ? owner->second : *serials.begin();
-    kept[role] = winner;
-    out.roles[winner] = role;
-  }
-  for (const auto& [serial, role] : present)
-    if (role != BodyRole::None && kept[role] != serial) out.unusedBy[serial] = kept[role];
-  owners = kept;
+  const auto assign = [&](RoleSource source, const BodyRoles& roles) {
+    for (const auto& [serial, role] : roles) {
+      if (!present.count(serial) || !out.sources.emplace(serial, source).second || role == BodyRole::None) continue;
+      out.roles[serial] = role;
+      auto& winner = kept[role];
+      if (winner.empty() || (out.sources.at(winner) == source && owners[role] == serial)) winner = serial;
+    }
+  };
+  assign(RoleSource::Manual, manual);
+  assign(RoleSource::VRChat, vrchat);
+  assign(RoleSource::SteamVR, steam);
+  assign(RoleSource::Standable, standable);
+  assign(RoleSource::Detected, detected);
+  for (const auto& [serial, role] : out.roles)
+    if (const auto& winner = kept.at(role); winner != serial) out.unusedBy[serial] = winner;
+  for (const auto& [serial, winner] : out.unusedBy) out.roles.erase(serial);
+  owners = std::move(kept);
   return out;
 }
 

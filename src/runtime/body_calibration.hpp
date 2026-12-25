@@ -6,6 +6,10 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include "covered_legs.hpp"
 
 namespace lh::runtime {
 
@@ -53,54 +57,167 @@ inline Eigen::Vector3d CalibratedFoot(const CalibratedLeg& leg, const Eigen::Iso
   return out;
 }
 
-}  // namespace lh::runtime
-
-#include <map>
-#include <vector>
-#include "lh/session.hpp"
-
-namespace lh::runtime {
-
-// Body roles from where trackers sit on a standing body, by height between the floor (the lowest tracker) and the
-// eyes, and by side from the head's facing (its +x is the right). Each role goes to the tracker that fits it best.
-inline std::map<std::string, BodyRole> GuessRoles(const std::optional<Eigen::Isometry3d>& head,
-                                                  const std::vector<std::pair<std::string, Eigen::Vector3d>>& trackers) {
-  std::map<std::string, BodyRole> out;
-  if (!head || trackers.empty()) return out;
-  double floor = trackers.front().second.y();
-  for (const auto& t : trackers) floor = std::min(floor, t.second.y());
-  const Eigen::Vector3d eyes = head->translation();
-  const double tall = eyes.y() - floor;
-  if (tall < 1.0) return out;  // not standing
+// Keep completed samples in the same upright frame even if the head moves before another tracker recovers.
+using TrackerPositions = std::vector<std::pair<std::string, Eigen::Vector3d>>;
+inline std::optional<Eigen::Isometry3d> StandingFrame(const std::optional<Eigen::Isometry3d>& head) {
+  if (!head || !head->matrix().allFinite()) return std::nullopt;
   Eigen::Vector3d right = head->linear().col(0);
   right.y() = 0;
-  if (right.norm() < 1e-6) return out;
-  right.normalize();
-  // where each role sits: height as a share of eye height, sideways (m, + right), and how far sideways may stray
-  struct Spot { BodyRole role; double height, side, sideSlack; };
-  const Spot spots[] = {{BodyRole::LeftFoot, 0.06, -0.12, 0.25},  {BodyRole::RightFoot, 0.06, 0.12, 0.25},
-                        {BodyRole::LeftKnee, 0.30, -0.11, 0.2},   {BodyRole::RightKnee, 0.30, 0.11, 0.2},
-                        {BodyRole::Waist, 0.57, 0, 0.15},         {BodyRole::Chest, 0.78, 0, 0.12},
-                        {BodyRole::LeftElbow, 0.68, -0.30, 0.25}, {BodyRole::RightElbow, 0.68, 0.30, 0.25}};
-  struct Fit { double cost; size_t tracker; size_t spot; };
+  if (right.norm() < 0.75) return std::nullopt;
+  Eigen::Isometry3d frame = Eigen::Isometry3d::Identity();
+  frame.linear().col(0) = right.normalized();
+  frame.linear().col(2) = frame.linear().col(0).cross(Eigen::Vector3d::UnitY());
+  frame.translation() = head->translation();
+  return frame.inverse();
+}
+
+// The session origin is arbitrary. Estimate the floor from standing eye height, even with no feet.
+inline BodyRoles GuessStandingRoles(const TrackerPositions& trackers, double height, const BodyRoles& known) {
+  BodyRoles out;
+  if (trackers.empty() || !(height >= 1.2 && height <= 2.2)) return out;
+  const double tall = height * 0.936;
+  // Height as a share of eye height, distance from the centerline (m), and how far sideways a tracker may stray.
+  struct Spot { BodyRole left, right; double height, side, sideSlack; };
+  const Spot spots[] = {{BodyRole::LeftFoot, BodyRole::RightFoot, 0.06, 0.12, 0.25},
+                        {BodyRole::LeftKnee, BodyRole::RightKnee, 0.30, 0.11, 0.2},
+                        {BodyRole::Waist, BodyRole::Waist, 0.57, 0, 0.15},
+                        {BodyRole::Chest, BodyRole::Chest, 0.78, 0, 0.12},
+                        {BodyRole::LeftElbow, BodyRole::RightElbow, 0.68, 0.30, 0.25}};
+  constexpr double kMaxCost = 1.35, kPairBonus = 0.25;
+  const auto costAt = [tall](const Eigen::Vector3d& p, const Spot& spot) -> std::optional<double> {
+    if (!p.allFinite() || std::abs(p.z()) > 0.45 || (spot.side != 0 && std::abs(p.x()) < 0.045)) return std::nullopt;
+    const double dh = std::abs((p.y() + tall) / tall - spot.height), ds = std::abs(std::abs(p.x()) - spot.side);
+    if (dh > 0.09 || ds > spot.sideSlack) return std::nullopt;
+    return dh / 0.09 + ds / spot.sideSlack;
+  };
+  std::set<BodyRole> taken;
+  for (const auto& [serial, role] : known) taken.insert(role);
+  struct Fit { double cost; size_t tracker; BodyRole role; };
   std::vector<Fit> fits;
   for (size_t t = 0; t < trackers.size(); ++t) {
-    const Eigen::Vector3d p = trackers[t].second;
-    const double h = (p.y() - floor) / tall, side = (p - eyes).dot(right);
-    for (size_t k = 0; k < std::size(spots); ++k) {
-      const double dh = std::abs(h - spots[k].height), ds = std::abs(side - spots[k].side);
-      if (dh > 0.09 || ds > spots[k].sideSlack) continue;
-      fits.push_back({dh / 0.09 + ds / spots[k].sideSlack, t, k});
+    const auto& [serial, p] = trackers[t];
+    if (known.count(serial)) continue;
+    for (const auto& spot : spots) {
+      const auto role = p.x() < 0 ? spot.left : spot.right;
+      auto cost = costAt(p, spot);
+      if (!cost || taken.count(role)) continue;
+      if (spot.side != 0) {
+        const auto opposite = p.x() < 0 ? spot.right : spot.left;
+        for (const auto& [other, q] : trackers) {
+          if (q.x() * p.x() >= 0 || std::abs(q.y() - p.y()) > 0.10 || std::abs(q.x() + p.x()) >= 0.10) continue;
+          const auto it = known.find(other);
+          if (it == known.end() ? taken.count(opposite) != 0 : it->second != opposite) continue;
+          const auto partner = costAt(q, spot);
+          if (!partner || *partner - kPairBonus > kMaxCost) continue;
+          *cost -= kPairBonus;
+          break;
+        }
+      }
+      if (*cost <= kMaxCost) fits.push_back({*cost, t, role});
     }
   }
-  std::sort(fits.begin(), fits.end(), [](const Fit& a, const Fit& b) { return a.cost < b.cost; });
-  std::vector<bool> trackerUsed(trackers.size()), spotUsed(std::size(spots));
+  // Require a clear best match in both directions. Never give a runner-up the other side by default.
   for (const auto& f : fits) {
-    if (trackerUsed[f.tracker] || spotUsed[f.spot]) continue;
-    trackerUsed[f.tracker] = spotUsed[f.spot] = true;
-    out[trackers[f.tracker].first] = spots[f.spot].role;
+    const bool uncertain = std::any_of(fits.begin(), fits.end(), [&](const Fit& other) {
+      return &other != &f && (other.tracker == f.tracker || other.role == f.role) && other.cost < f.cost + 0.25;
+    });
+    if (!uncertain) out[trackers[f.tracker].first] = f.role;
   }
   return out;
 }
+
+inline BodyRoles GuessRoles(const std::optional<Eigen::Isometry3d>& head, TrackerPositions trackers,
+                            double height = 1.75, const BodyRoles& known = {}) {
+  const auto frame = StandingFrame(head);
+  if (!frame) return {};
+  for (auto& [serial, p] : trackers) p = *frame * p;
+  return GuessStandingRoles(trackers, height, known);
+}
+
+inline bool BodyDevicePresent(const DeviceUpdate& d) {
+  return d.enabled && d.connected && d.pose.state != TrackingState::Disconnected;
+}
+
+// Sample at 20 Hz. Dropouts reset only unfinished samples.
+struct RoleDetection {
+  double start = 0, last = -1e9;
+  std::optional<Eigen::Isometry3d> head;
+  struct Sample {
+    double since;
+    Eigen::Vector3d first, mean;
+    int count;
+  };
+  std::map<std::string, Sample> samples;
+  std::map<std::string, Eigen::Vector3d> stable;
+  std::set<std::string> present;
+  bool finished = false;
+  std::string calibration;
+
+  // A confirmed pose can be brief. Other trackers may keep sampling once the legs are ready.
+  std::string RolesApplied(bool complete, const std::map<BodyRole, std::string>& owners) {
+    finished |= complete;
+    const bool ready = owners.count(BodyRole::Waist) && owners.count(BodyRole::LeftFoot) && owners.count(BodyRole::RightFoot);
+    return finished || ready ? std::exchange(calibration, {}) : std::string();
+  }
+
+  bool Update(double now, const std::vector<DeviceUpdate>& devices, std::optional<Eigen::Isometry3d> headset,
+              const RoleSources& known) {
+    if (finished) return false;
+    const bool timeout = now - start >= 5;
+    if (!timeout && now - last < 0.05) return false;
+    const auto lit = [now](const DeviceUpdate& d) {
+      const auto& p = d.pose;
+      return d.enabled && d.connected && p.valid && p.state == TrackingState::Tracking &&
+             p.result == TrackingResult::RunningOk && p.holdLeft == 0 && std::abs(now - p.hostTime) < 0.25 &&
+             Eigen::Map<const Eigen::Vector3d>(p.velocity.data()).norm() < 0.15 &&
+             Eigen::Map<const Eigen::Vector3d>(p.angularVelocity.data()).norm() < 0.6;
+    };
+    for (const auto& d : devices)
+      if (d.role == DeviceRole::Hmd && lit(d)) headset = IsometryFromPose(d.pose.worldFromHead);
+    const auto frame = StandingFrame(headset);
+    if (now - last > 0.2 || !head || !headset || (head->translation() - headset->translation()).norm() > 0.06 ||
+        head->linear().col(0).dot(headset->linear().col(0)) < 0.98) {
+      head = headset;
+      if (frame) samples.clear();  // A missing frame takes the same restart path as an interrupted tracker below.
+    }
+    last = now;
+    bool recovering = false;
+    present.clear();
+    for (const auto& d : devices) {
+      if (d.role != DeviceRole::Tracker || !BodyDevicePresent(d)) continue;
+      present.insert(d.serial);
+      if (stable.count(d.serial)) continue;
+      const Eigen::Vector3d p = Eigen::Map<const Eigen::Vector3d>(d.pose.worldFromImu.position.data());
+      const auto prior = samples.find(d.serial);
+      if (!frame || !lit(d) || !p.allFinite() || (prior != samples.end() && (p - prior->second.first).norm() > 0.05)) {
+        // Give an interrupted sample one more tick to restart before matching the others.
+        if (samples.erase(d.serial) && !known.count(d.serial)) recovering = true;
+        continue;
+      }
+      auto& sample = samples.try_emplace(d.serial, Sample{now, p, p, 0}).first->second;
+      sample.mean += (p - sample.mean) / ++sample.count;
+      if (now - sample.since < 0.95) {
+        if (!known.count(d.serial)) recovering = true;
+        continue;
+      }
+      stable.emplace(d.serial, *frame * sample.mean);
+      samples.erase(d.serial);
+    }
+    const auto gone = [&](const auto& entry) { return !present.count(entry.first); };
+    std::erase_if(samples, gone);
+    std::erase_if(stable, gone);
+    const bool candidate = std::any_of(stable.begin(), stable.end(), [&](const auto& t) { return !known.count(t.first); });
+    if (!timeout && (recovering || !candidate)) return false;
+    finished = true;
+    return true;
+  }
+
+  // Match only after the final settings refresh. Manual opt-outs and conflict losers also have a source.
+  BodyRoles Match(double height, const ResolvedBodyRoles& claims) const {
+    BodyRoles known = claims.roles;
+    for (const auto& [serial, source] : claims.sources) known.try_emplace(serial, BodyRole::None);
+    return GuessStandingRoles({stable.begin(), stable.end()}, height, known);
+  }
+};
 
 }  // namespace lh::runtime
