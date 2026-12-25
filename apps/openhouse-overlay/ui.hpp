@@ -103,7 +103,7 @@ class Ui {
   void IndexDiagnostics();
   void PollFingerDiag(double now);
   std::string selectedFingerDevice_;
-  bool fingerAdvanced_ = false;
+
   bool fingerDiagEnabled_ = false;
   double fingerMapLastChange_ = 0;
   uint64_t fingerMapFrames_ = 0;
@@ -114,6 +114,13 @@ class Ui {
   double fingerDiagNextLease_ = 0;
   std::string repairSerial_;
   lh::IndexWorkarounds repairDraft_;
+  struct RepairSave {
+    lh::IndexWorkarounds profile;
+    uint64_t id;
+    double deadline;
+    bool accepted = false;
+  };
+  std::map<std::string, RepairSave> repairSaves_;
   void SettingsPage();
   void Debug();
   void About();

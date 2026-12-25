@@ -11,15 +11,19 @@ namespace lh {
 // Input repairs only. Tracking profiles, smoothing and splay belong to the host.
 struct IndexWorkarounds {
   bool triggerTouchOnly = false, ignoreTriggerTouch = false;
+  bool preserveCurl = false, vrchatGestures = false;
+  std::array<bool, 4> snap{};
   bool ignoreStickTouch = false, ignorePadTouch = false;
   float gripForceMin = 0, gripForceMax = 1, stickDeadzone = -1;
   std::array<int, 4> startPct{}, fullPct{100, 100, 100, 100};
-  int gripTouchPct = 70;
+  int gripTouchPct = 70, stickMinPct = 0, stickMaxPct = 100;
   bool operator==(const IndexWorkarounds&) const = default;
   using Profiles = std::map<std::string, IndexWorkarounds>;
 
   nlohmann::json ToJson() const {
     return {{"startPct", startPct}, {"fullPct", fullPct}, {"gripTouchPct", gripTouchPct},
+            {"stickMinPct", stickMinPct}, {"stickMaxPct", stickMaxPct}, {"snap", snap},
+            {"preserveCurl", preserveCurl}, {"vrchatGestures", vrchatGestures},
             {"triggerTouchOnly",triggerTouchOnly},{"ignoreTriggerTouch",ignoreTriggerTouch},
             {"ignoreStickTouch",ignoreStickTouch},{"ignorePadTouch",ignorePadTouch},
             {"gripForceMin",gripForceMin},{"gripForceMax",gripForceMax},{"stickDeadzone",stickDeadzone}};
@@ -40,10 +44,20 @@ struct IndexWorkarounds {
       return std::isfinite(v) ? int(std::round(std::clamp(v, 0., 100.))) : fallback;
     };
     for (int i = 0; i < 4; ++i) {
-      c.startPct[i] = std::min(95, percent("startPct", i, 0));
-      c.fullPct[i] = std::max(c.startPct[i] + 5, percent("fullPct", i, 100));
+      const int open = percent("startPct", i, 0);
+      const int closed = percent("fullPct", i, 100);
+      if (open != closed) {
+        c.startPct[i] = open;
+        c.fullPct[i] = closed;
+      }
     }
     c.gripTouchPct = int(std::round(number("gripTouchPct", 70, 0, 99)));
+    c.stickMaxPct = int(std::round(number("stickMaxPct", 100, 10, 100)));
+    c.stickMinPct = int(std::round(number("stickMinPct", 0, 0, c.stickMaxPct - 1)));
+    c.preserveCurl = flag("preserveCurl");
+    c.vrchatGestures = flag("vrchatGestures");
+    if (auto a = j.find("snap"); a != j.end() && a->is_array() && a->size() == 4)
+      for (int i = 0; i < 4; ++i) c.snap[i] = (*a)[i] == true;
     c.triggerTouchOnly = flag("triggerTouchOnly");
     c.ignoreTriggerTouch = flag("ignoreTriggerTouch");
     c.ignoreStickTouch = flag("ignoreStickTouch");
@@ -69,27 +83,76 @@ struct IndexWorkarounds {
     return result;
   }
 
+  bool IgnoreProximity(int i) const { return snap[i] || (i == 0 && triggerTouchOnly); }
+
   void RepairTouches(ControllerInput& in) const {
     const bool pulled = in.triggerClick || in.trigger > .05;
     if (ignoreTriggerTouch) in.triggerTouch = pulled;
-    if (triggerTouchOnly) in.fingerIndex = (in.triggerTouch || pulled) ? 1.0 : 0.0;
+    if (IgnoreProximity(0)) in.fingerIndex = (in.triggerTouch || pulled) ? 1.0 : 0.0;
     if (ignoreStickTouch) in.thumbstickTouch = in.thumbstickClick;
     if (ignorePadTouch) {
-      in.trackpadTouch = in.trackpadClick;
-      if (!in.trackpadTouch) in.trackpadX = in.trackpadY = in.trackpadForce = 0;
+      // Index bindings derive clicks from analog force, without a click bit.
+      // Keep pressure and press location intact for the binding to threshold.
+      in.trackpadTouch = in.trackpadClick || in.trackpadForce > 0;
+      if (!in.trackpadTouch) in.trackpadX = in.trackpadY = 0;
     }
   }
-  void Apply(ControllerInput& in) const {
+  enum class Gesture { None, OpenHand, Fist, Point, ThumbsUp, Victory, HandGun, RockNRoll };
+
+  // Index hand poses per https://docs.vrchat.com/docs/valve-index .
+  // Use real thumb contact and trigger state. Never synthesize button presses.
+  static Gesture MatchGesture(const ControllerInput& in, bool middle, bool ring, bool pinky) {
+    const bool thumb = in.aTouch || in.bTouch || in.aClick || in.bClick ||
+                       in.thumbstickTouch || in.thumbstickClick || in.trackpadTouch || in.trackpadClick ||
+                       in.systemTouch || in.systemClick;
+    const bool index = in.triggerTouch || in.triggerClick || in.trigger > .05;
+    if (middle && ring && pinky) {
+      if (index) return thumb ? Gesture::Fist : Gesture::ThumbsUp;
+      return thumb ? Gesture::Point : Gesture::HandGun;
+    }
+    if (!index && thumb && ring && !middle && pinky) return Gesture::Victory;
+    if (!index && thumb && ring && middle && !pinky) return Gesture::RockNRoll;
+    if (!index && !thumb && !middle && !ring && !pinky) return Gesture::OpenHand;
+    return Gesture::None;
+  }
+
+  Gesture Apply(ControllerInput& in) const {
     // Scale once per report, before the binary trigger override and skeleton cache.
     double* fingers[] = {&in.fingerIndex, &in.fingerMiddle, &in.fingerRing, &in.fingerPinky};
+    bool down[4]{};
     for (int i = 0; i < 4; ++i) {
-      if (startPct[i] == 0 && fullPct[i] == 100) continue;
-      const double low = startPct[i] / 100., high = fullPct[i] / 100.;
-      *fingers[i] = std::clamp((*fingers[i] - low) / (high - low), 0., 1.);
+      const double raw = *fingers[i];
+      if (IgnoreProximity(i)) {
+        // Only the index has a contact bit. RepairTouches supplies it below.
+        down[i] = raw >= .5;
+        *fingers[i] = down[i] ? 1. : 0.;
+        continue;
+      }
+      const double open = startPct[i] / 100., closed = fullPct[i] / 100.;
+      const double position = open == closed ? raw : std::clamp((raw - open) / (closed - open), 0., 1.);
+      down[i] = position >= .5;
+      if (preserveCurl && position > 0 && position < 1)
+        *fingers[i] = open > closed ? 1. - raw : raw;
+      else *fingers[i] = position;
     }
     RepairTouches(in);
+    const auto pose = vrchatGestures ? MatchGesture(in, down[1], down[2], down[3]) : Gesture::None;
+    if (pose != Gesture::None) {
+      down[0] = pose == Gesture::Fist || pose == Gesture::ThumbsUp;
+      for (int i = 0; i < 4; ++i) *fingers[i] = down[i] ? 1. : 0.;
+    }
+    // Radial outer limit preserves direction. Leave stock axes untouched by default.
+    if (stickMinPct > 0 || stickMaxPct < 100) {
+      const double travel = std::hypot(in.thumbstickX, in.thumbstickY);
+      const double low = stickMinPct / 100., high = stickMaxPct / 100.;
+      const double scale = travel > low && high > low
+          ? std::min(1., (travel - low) / (high - low)) / travel : 0.;
+      in.thumbstickX *= scale;
+      in.thumbstickY *= scale;
+    }
     if (gripForceMin != 0 || gripForceMax != 1)
       in.gripForce = std::clamp((in.gripForce - gripForceMin) / (gripForceMax - gripForceMin), 0., 1.);
+    return pose;
   }
 };
 

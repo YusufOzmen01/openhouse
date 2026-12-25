@@ -279,6 +279,12 @@ void Ui::Poll(double now) {
   CheckBaseWaking(client_.Current());
   CheckUsbFailsafe(client_.Current());
   for (const auto& r : client_.TakeReplies()) {
+    for (auto it = repairSaves_.begin(); it != repairSaves_.end(); ++it) {
+      if (it->second.id != r.id) continue;
+      if (r.ok) it->second.accepted = true;
+      else repairSaves_.erase(it);
+      break;
+    }
     const auto it = pending_.find(r.id);
     const std::string what = it == pending_.end() ? "command" : it->second;
     if (it != pending_.end()) pending_.erase(it);

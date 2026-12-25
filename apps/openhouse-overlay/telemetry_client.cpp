@@ -1,3 +1,4 @@
+#include <cmath>
 #include "telemetry_client.hpp"
 
 #include "common/tracker_names.hpp"
@@ -127,6 +128,7 @@ void TelemetryClient::Handle(const std::string& line) {
       x.indexController = sensors.value("index", false);
       if (const auto in = sensors.find("input"); in != sensors.end() && in->is_object()) {
         x.input.present = true;
+        x.input.gesture = in->value("gesture", 0);
         x.input.rawFingers = Array<4>(in->value("rawFingers", json()), x.input.rawFingers);
         x.input.fingers = Array<4>(in->value("fingers", json()), x.input.fingers);
         x.input.trigger = in->value("trigger", 0.0);
@@ -136,6 +138,7 @@ void TelemetryClient::Handle(const std::string& line) {
         x.input.gripTouch = in->value("gripTouch", false);
         x.input.padForce = in->value("padForce", 0.0);
         x.input.stick = Array<2>(in->value("stick", json()), x.input.stick);
+        x.input.stickTravel = in->value("stickTravel", std::hypot(x.input.stick[0], x.input.stick[1]));
         x.input.pad = Array<2>(in->value("pad", json()), x.input.pad);
         x.input.rawTouches = in->value("rawTouches", 0);
         x.input.touches = in->value("touches", 0);

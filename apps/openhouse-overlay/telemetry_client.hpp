@@ -34,6 +34,8 @@ struct Device {
     std::array<double, 4> fingers{};     // after sensor workarounds
     double trigger = 0, rawGripForce = 0, gripForce = 0, gripValue = 0, padForce = 0;
     bool gripTouch = false;
+    int gesture = 0;
+    double stickTravel = 0;
     std::array<double, 2> stick{}, pad{};
     int rawTouches = 0, touches = 0, clicks = 0;  // bit0=trigger, 1=stick, 2=pad, 3=a, 4=b, 5=system
   } input;

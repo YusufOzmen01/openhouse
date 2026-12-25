@@ -1,3 +1,4 @@
+#include <cmath>
 #include "telemetry_server.hpp"
 
 #include <chrono>
@@ -146,7 +147,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
       ControllerInput c = raw;
       const auto profile = indexProfiles.find(d.info.serial);
       const auto repairs = profile == indexProfiles.end() ? lh::IndexWorkarounds{} : profile->second;
-      repairs.Apply(c);
+      const auto gesture = repairs.Apply(c);
       const double curl = (c.fingerMiddle + c.fingerRing + c.fingerPinky) / 3.0;
       const double gripThreshold = repairs.gripTouchPct / 100.;
       auto touchBits = [](const ControllerInput& in) {
@@ -156,6 +157,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
       const int clicks = int(c.triggerClick) | (int(c.thumbstickClick) << 1) | (int(c.trackpadClick) << 2) |
                          (int(c.aClick) << 3) | (int(c.bClick) << 4) | (int(c.systemClick) << 5);
       dev["input"] = {
+          {"gesture", int(gesture)},
           {"rawFingers", json::array({raw.fingerIndex, raw.fingerMiddle, raw.fingerRing, raw.fingerPinky})},
           {"fingers", json::array({c.fingerIndex, c.fingerMiddle, c.fingerRing, c.fingerPinky})},
           {"trigger", c.trigger},
@@ -164,6 +166,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
           {"gripValue", std::max(curl, c.gripForce)},
           {"gripTouch", curl > gripThreshold},
           {"padForce", c.trackpadForce},
+          {"stickTravel", std::hypot(raw.thumbstickX, raw.thumbstickY)},
           {"stick", json::array({c.thumbstickX, c.thumbstickY})},
           {"pad", json::array({c.trackpadX, c.trackpadY})},
           {"rawTouches", touchBits(raw)},
