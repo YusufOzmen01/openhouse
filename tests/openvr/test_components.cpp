@@ -782,6 +782,22 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   EXPECT_EQ(dj[1]["main"], "OHDG-A");
   EXPECT_EQ(dj[1]["heard"], nlohmann::json::parse(R"([{"slot":2,"perSec":100.0,"rssi":-62}])"));
   EXPECT_EQ(next[1]["level"], "DEBUG");
+  EXPECT_FALSE(next[0]["fingerTracking"].get<bool>());
+  lh::DeviceState index;
+  index.info.serial = "index";
+  index.info.role = lh::DeviceRole::Controller;
+  snapshot.devices.push_back(index);
+  index.info.controllerType = lh::ControllerType::ViveWand;
+  snapshot.devices.push_back(index);
+  server.PublishState(3, snapshot, {}, {}, {}, {}, [](const auto&) { return nlohmann::json{{"generation", 1}}; });
+  auto state = readLines(1);
+  ASSERT_EQ(state.size(), 1u);
+  EXPECT_TRUE(state[0]["devices"][0].contains("fingers"));
+  EXPECT_FALSE(state[0]["devices"][1].contains("fingers"));
+  // A viewer that stops reading is evicted by the existing bounded queue.
+  server.Reply(1, std::string(lh::openvr::TelemetryServer::kMaxQueued + 1, 'x'));
+  for (int i = 0; i < 100 && server.Connected(1); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_FALSE(server.Connected(1));
   lh::net::Close(s);
   server.Stop();
 }
@@ -1363,6 +1379,119 @@ TEST(HandSkeletonTest, ExperimentalFingersSplay) {
       const auto& q = b.orientation;
       EXPECT_NEAR(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z, 1, 1e-3);
     }
+}
+
+TEST(HandSkeletonTest, PointPeaceApproachAndThumbContact) {
+  const char* file = std::getenv("LH_HAND_POSES");
+  if (!file) GTEST_SKIP();
+  for (bool left : {false, true}) {
+    lh::openvr::HandSkeleton hand;
+    std::string error;
+    ASSERT_TRUE(hand.Load(file, left, &error)) << error;
+    hand.SetExperimental(true);
+    lh::ControllerInput in;
+    auto settle = [&] {
+      for (int i = 0; i < 100; ++i) hand.Update(in, .01);
+    };
+    Eigen::Vector3f axis[2];
+    for (int p = 0; p <= 31; ++p) {
+      in.fingerIndex = p / 255.;
+      settle();
+      for (bool held : {false, true}) {
+        auto b = hand.Current(held);
+        auto tip = [&](int i) { return Eigen::Vector3f(b[i].position.v); };
+        if (!p) axis[held] = (tip(30) - tip(27)).normalized();
+        for (int i = 27; i < 30; ++i) EXPECT_GT(axis[held].dot(tip(i+1) - tip(i)), 0);
+      }
+    }
+    in.fingerIndex = 0;
+    in.fingerRing = in.fingerPinky = 1;
+    settle();
+    EXPECT_LT(hand.Splay(0), -.12f); // peace
+    in.fingerMiddle = .65;
+    settle();
+    EXPECT_LT(hand.Splay(0), -.03f);
+    in.fingerMiddle = 1;
+    settle();
+    EXPECT_NEAR(hand.Splay(0), -.02007f, .001f);
+    for (int t = 0; t <= 100; ++t) {
+      in.trigger = t / 100.;
+      in.triggerTouch = t > 10;
+      in.gripForce = in.trigger;
+      hand.Update(in, .01);
+      EXPECT_NEAR(hand.FilteredCurl(0), 0, .001f);
+      for (bool held : {false, true})
+        for (const auto& b : hand.Current(held)) {
+          ASSERT_TRUE(Eigen::Vector3f(b.position.v).allFinite());
+          const auto& q = b.orientation;
+          ASSERT_NEAR(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z, 1, .001);
+        }
+    }
+    in = {};
+    in.thumbstickX = .8;
+    for (bool touch : {false, true}) {
+      in.thumbstickTouch = touch;
+      in.aTouch = false;
+      settle();
+      auto tip = [&](bool held) {
+        auto q = hand.Current(held)[4].orientation;
+        return Eigen::Quaternionf(q.w, q.x, q.y, q.z);
+      };
+      auto free = tip(false), grip = tip(true);
+      in.aTouch = true;
+      settle();
+      // Characterize deflection without a touch bit pending hardware measurements.
+      EXPECT_NEAR(free.angularDistance(tip(false)), touch ? 0 : .62, .03);
+      EXPECT_NEAR(grip.angularDistance(tip(true)), touch ? 0 : .78, .03);
+    }
+  }
+}
+
+// Check both hands against the SteamVR pose library, when LH_HAND_POSES is set.
+TEST(HandSkeletonTest, IndexSplayEstimationBothHandsAndFallback) {
+  const char* file = std::getenv("LH_HAND_POSES");
+  if (!file) GTEST_SKIP() << "set LH_HAND_POSES to the installed SteamVR glove pose GLB";
+  lh::openvr::HandSkeleton left, right, baseline;
+  std::string error;
+  ASSERT_TRUE(left.Load(file, true, &error)) << error;
+  ASSERT_TRUE(right.Load(file, false, &error)) << error;
+  ASSERT_TRUE(baseline.Load(file, false, &error)) << error;
+  left.SetExperimental(true);
+  right.SetExperimental(true);
+  lh::ControllerInput input;
+  for (int k = 0; k < 100; ++k) {
+    left.Update(input, 0.01); right.Update(input, 0.01); baseline.Update(input, 0.01);
+  }
+  EXPECT_LT(right.Splay(0), -0.1f);
+  EXPECT_GT(right.Splay(3), 0.1f);
+  for (bool with : {true,false}) {
+    const auto r = right.Current(with), l = left.Current(with);
+    const auto gr = Globals(r), gl = Globals(l);
+    for (int i = 0; i < 26; ++i) {
+      EXPECT_NEAR(gl[i].translation().x(), -gr[i].translation().x(), 1e-4) << i;
+      EXPECT_NEAR(gl[i].translation().y(), gr[i].translation().y(), 1e-4) << i;
+      EXPECT_NEAR(gl[i].translation().z(), gr[i].translation().z(), 1e-4) << i;
+    }
+    for (int f = 0; f < 5; ++f) {
+      const int tip = f == 0 ? 5 : 10 + (f-1)*5;
+      EXPECT_LT((Eigen::Vector3f(r[26+f].position.v)-gr[tip].translation()).norm(),1e-5);
+    }
+  }
+  right.SetSplayScale(0);
+  right.Update(input,0.01);
+  for (int f=0;f<4;++f) EXPECT_FLOAT_EQ(right.Splay(f),0);
+  right.SetExperimental(false);
+  right.Update(input,0.01); baseline.Update(input,0.01);
+  for (bool with : {true,false}) {
+    const auto r=right.Current(with), b=baseline.Current(with);
+    for (int i=0;i<31;++i) {
+      EXPECT_NEAR(r[i].orientation.w,b[i].orientation.w,1e-6);
+      EXPECT_NEAR(r[i].orientation.x,b[i].orientation.x,1e-6);
+      EXPECT_NEAR(r[i].orientation.y,b[i].orientation.y,1e-6);
+      EXPECT_NEAR(r[i].orientation.z,b[i].orientation.z,1e-6);
+      for (int k=0;k<4;++k) EXPECT_NEAR(r[i].position.v[k],b[i].position.v[k],1e-6);
+    }
+  }
 }
 
 // settings.json "lostGraceMs": a lost controller or tracker stays valid on SteamVR that long (a wand

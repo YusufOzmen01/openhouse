@@ -9,6 +9,7 @@ The installer adds a small update check, `openhouse-check`, that SteamVR starts 
 - To turn it off, set the environment variable `OPENHOUSE_NO_UPDATE_CHECK=1`, or uninstall openhouse.
 
 - Tracking data is used by the driver and saved on your computer (`roommap.json`, `settings.json`, `tracker_roles.json`, `hostframe.json` in openhouse's config folder). It also reads and updates SteamVR's own `lighthousedb.json`, keeping a backup of it
+- Index finger calibration stays in `index_fingers.json` on your computer, keyed by controller serial. Automatic bug reports exclude that file. Local telemetry viewers can see hand joints, curl, estimated spread and calibration status, plus raw proximity during setup. A recording you choose to make can include raw inputs and finger estimates. Compatible games receive the temporary skeleton when you select **Preview**.
 - The driver serves its live state to `openhouse-overlay` on `127.0.0.1` (your own computer only, port 36840), and takes commands from it (changing settings, recording, resetting the room etc). Nothing outside your computer can connect to it.
 - Bug reports and recordings are saved on your computer (`Documents/openhouse reports`). They are only sent if you send them yourself. A report contains your device and base station serial numbers, your height (if openhouse has it), your room map and SteamVR's logs, which can include your Windows user name in file paths. look through it first if that matters to you.
 

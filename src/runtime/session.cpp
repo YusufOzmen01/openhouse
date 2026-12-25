@@ -28,6 +28,7 @@
 #include "covered_pose_memory.hpp"
 #include "body_calibration.hpp"
 #include "index_input.hpp"
+#include "finger_reports.hpp"
 #include "lh/angles.hpp"
 #include "lh/input_sink.hpp"
 #include "runtime/air_experiment.hpp"
@@ -187,8 +188,36 @@ ControllerType ControllerTypeFromConfig(const std::string& configJson) {
   return IsMappedInput(j) ? ControllerType::Mapped : ControllerType::Index;
 }
 
-class SessionImpl final : public Session, public InputSinkBase {
+class SessionImpl final : public Session, public InputSinkBase,
+#ifdef LH_RUNTIME_USB
+                          public usb::InputDelivery,
+#endif
+                          public FingerSource {
  public:
+  FingerConnection Fingers(const std::string& serial) const override {
+    std::lock_guard lock(mutex_);
+    auto it = devices_.find(serial);
+    return it == devices_.end() ? FingerConnection{} : Connection(it->second);
+  }
+  bool SelectFingers(const std::string& serial, uint64_t epoch) override {
+    std::lock_guard lock(mutex_);
+    if (serial.empty()) { ClearSelection(); return true; }
+    auto it = devices_.find(serial);
+    if (it == devices_.end() || it->second.fingerEpoch != epoch || !Connection(it->second).ready) return false;
+    ClearSelection();
+    fingerSerial_ = serial;
+    return true;
+  }
+  bool TakeFingers(const std::string& serial, FingerBatch& out) override {
+    std::lock_guard lock(mutex_);
+    if (serial.empty() || serial != fingerSerial_ || !Enabled(serial)) return false;
+    out.count = fingers_.count;
+    out.overflow = fingers_.overflow;
+    std::copy_n(fingers_.reports.begin(), out.count, out.reports.begin());
+    fingers_.count = 0;
+    fingers_.overflow = false;
+    return true;
+  }
   void OnTransportLog(LogLevel level, const std::string& text) override {
     std::lock_guard lock(mutex_);
     Emit(SessionEventType::Log, "", text, level);
@@ -206,7 +235,8 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool Running() const override { return running_; }
   bool Finished() const override { return finished_; }
   SessionSnapshot Snapshot() const override;
-  std::vector<DeviceUpdate> Updates() const override;
+  std::vector<DeviceUpdate> Updates() const override { return UpdatesWithFingers(nullptr); }
+  std::vector<DeviceUpdate> UpdatesWithFingers(std::vector<FingerConnection>* connections) const override;
   double HostNow() const override {
     std::lock_guard lock(mutex_);
     if (options_.replayPath.empty() && running_) now_ = std::max(now_, SteadyNow());
@@ -287,6 +317,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   void HoldDoormanDongle(const std::string& serial, double seconds) override {
     if (usb_) usb_->HoldDoormanDongle(serial, seconds);
   }
+  std::optional<TouchMapSample> TouchMap(const std::string& serial, uint64_t owner, bool on, std::string* status) override {
+    return usb_ ? usb_->TouchMap(serial, owner, on, status) : std::nullopt;
+  }
   bool SetPairing(const std::string& receiver, double seconds) override {
     return usb_ && usb_->SetPairing(receiver, int(std::lround(seconds * 1000)));
   }
@@ -338,10 +371,22 @@ class SessionImpl final : public Session, public InputSinkBase {
   void OnLightPulse(const DeviceId&, const LightPulse&) override;
   void OnLh2BeamWord(const DeviceId&, const Lh2BeamWord&) override;
   void OnLh2SensorWord(const DeviceId&, const Lh2SensorWord&) override;
-  void OnInput(const DeviceId&, const InputReport&) override;
+  void OnInput(const DeviceId& id, const InputReport& report) override { ApplyInput(id, report, std::nullopt); }
+#ifdef LH_RUNTIME_USB
+  void OnUsbInput(const DeviceId& id, const InputReport& report, double readTime) override {
+    ApplyInput(id, report, readTime);
+  }
+  void OnRadioIdentity(const DeviceId& id, bool confirmed) override {
+    std::lock_guard lock(mutex_);
+    auto& d = devices_[id];
+    d.identityConfirmed = confirmed;
+    InvalidateFingers(d);
+  }
+#endif
   void OnBattery(const DeviceId&, const BatteryReport&) override;
 
  private:
+  void ApplyInput(const DeviceId&, const InputReport&, std::optional<double> readTime);
   struct Device {
     DeviceInfo info;
     std::unique_ptr<DeviceTracker> tracker;
@@ -350,6 +395,9 @@ class SessionImpl final : public Session, public InputSinkBase {
     double clockOffset = 0;
     bool haveClock = false;
     bool attached = false;
+    uint64_t fingerEpoch = 0;
+    FingerTrigger fingerTrigger;
+    bool indexFingers = false, identityConfirmed = true, haveFingers = false;
     // Preinitialized and never attached yet: reported connected (uninitialized) so hosts
     // that only take devices at startup (Monado) keep it. Cleared on the first attach.
     bool preinitConnected = false;
@@ -620,6 +668,29 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool lh2Placed_ = false;    // a 2.0 station in the room in use (UpdateMixedRoom)
   double lastScout_ = -1e300;
   std::deque<SessionEvent> events_;
+  bool Live(const Device& d) const { return d.attached && now_ - d.lastData < 1.0; }
+  FingerConnection Connection(const Device& d) const {
+    return Connection(d, Live(d) && Enabled(d.info.serial));
+  }
+  static FingerConnection Connection(const Device& d, bool live) {
+    if (!d.indexFingers) return {};
+    const bool attached = live && d.identityConfirmed;
+    return {d.fingerEpoch, attached, attached && d.haveFingers, live && !d.identityConfirmed};
+  }
+  void ClearSelection() {
+    fingerSerial_.clear();
+    fingers_.count = 0;
+    fingers_.overflow = false;
+  }
+  void InvalidateFingers(Device& d, bool linkLost = true) {
+    if (d.info.serial == fingerSerial_) ClearSelection();
+    ++d.fingerEpoch;
+    d.haveFingers = false;
+    // A change-only trigger report can be missed entirely while the link is down.
+    if (linkLost) d.fingerTrigger.travelUnknown = d.fingerTrigger.clickUnknown = true;
+  }
+  std::string fingerSerial_;
+  FingerBatch fingers_;
   mutable double now_ = 0;  // latest host time seen (live: steady clock)
   double lastSave_ = 0;
   std::atomic<bool> running_{false}, finished_{false}, stop_{false};
@@ -898,6 +969,7 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
   auto& d = devices_[id];
   const bool wasAttached = d.attached;
   const std::string config = configJson.empty() ? d.info.configJson : configJson;
+  if (!Live(d) || (!config.empty() && d.info.configJson != config)) InvalidateFingers(d);
   d.attached = true;
   d.preinitConnected = false;
   d.info.serial = id;
@@ -922,6 +994,7 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
 
 bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
   auto& d = devices_[id];
+  d.indexFingers = false;
   try {
     const json j = json::parse(config);
     TrackedObjectModel model;
@@ -1018,6 +1091,8 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     else if (d.info.role == DeviceRole::Tracker && (htc || d.info.IsTundraTracker()))
       d.input.emplace(ControllerType::ViveWand);
     else d.input.reset();
+    // A hand-assigned tracker also uses the fallback Index decoder.
+    d.indexFingers = d.info.role == DeviceRole::Controller && IsIndexHint(ModelHint(j));
     Emit(SessionEventType::DeviceActivated, id,
          id + " activated as " + ToString(d.info.role) + (d.info.model.empty() ? "" : " (" + d.info.model + ")") +
              (Enabled(id) ? "" : " [disabled]"));
@@ -1094,6 +1169,7 @@ void SessionImpl::OnDeviceDetached(const DeviceId& id) {
   if (usb_) usb_->OnDeviceGone(id);
   auto found = devices_.find(id);
   if (found == devices_.end()) return;
+  InvalidateFingers(found->second);
   found->second.attached = false;
   if (mixedActive_) found->second.lightMode = -1;  // a device starts in LH1 mode: choose again
   Emit(SessionEventType::DeviceDisconnected, id, id + " disconnected");
@@ -1109,7 +1185,12 @@ void SessionImpl::OnClockOffset(const DeviceId& id, double offset) {
 
 void SessionImpl::Touch(Device& d, double deviceTime) {
   const double host = d.haveClock ? HostTime(d, deviceTime) : now_;
-  if (host > d.lastData) d.lastData = std::min(host, now_ + 1.0);
+  if (host > d.lastData) {
+    // Reset can target an attached Index even before its first A1.
+    const bool wasOffline = d.indexFingers && !Live(d);
+    d.lastData = std::min(host, now_ + 1.0);
+    if (wasOffline && Live(d)) InvalidateFingers(d);
+  }
 }
 
 void SessionImpl::OnImu(const DeviceId& id, const ImuSample& sample) {
@@ -1411,14 +1492,34 @@ void SessionImpl::OnLh2SensorWord(const DeviceId& id, const Lh2SensorWord& word)
   found->second.tracker->OnLh2SensorWord(word);
 }
 
-void SessionImpl::OnInput(const DeviceId& id, const InputReport& report) {
+void SessionImpl::ApplyInput(const DeviceId& id, const InputReport& report, std::optional<double> readTime) {
   std::lock_guard lock(mutex_);
   Tick();
-  if (!Enabled(id)) return;
   auto found = devices_.find(id);
   if (found == devices_.end() || !found->second.input) return;  // no input decoder for this device
   auto& d = found->second;
+  if (d.indexFingers && d.attached && report.format != InputFormat::Raw) {
+    auto& trigger = d.fingerTrigger;
+    if (report.hasTrigger) {
+      trigger.travelUnknown = !d.identityConfirmed;
+      if (d.identityConfirmed) trigger.travel = report.trigger;
+    }
+    if (report.hasButtons) {
+      trigger.clickUnknown = !d.identityConfirmed;
+      if (d.identityConfirmed) trigger.click = report.buttons & 0x01;
+    }
+  }
+  if (!Enabled(id)) return;
+  const auto previous = d.input->FingerSequence();
   d.input->Apply(report, d.haveClock ? HostTime(d, report.time) : now_);
+  if (!d.indexFingers || !d.identityConfirmed) return;
+  const auto sequence = d.input->FingerSequence();
+  if (sequence != previous && d.attached) d.haveFingers = true;
+  if (!fingerSerial_.empty() && id == fingerSerial_) {
+    // Trigger-only changes can invalidate a hold, but never count as samples.
+    if (sequence != previous || report.hasTrigger || report.hasButtons)
+      fingers_.Push(d.input->State(), d.fingerTrigger, sequence != previous ? sequence : 0, readTime.value_or(now_));
+  }
 }
 
 void SessionImpl::OnBattery(const DeviceId& id, const BatteryReport& b) {
@@ -2353,7 +2454,7 @@ SessionSnapshot SessionImpl::Snapshot() const {
     if (!d.tracker) continue;  // receivers / devices without a usable tracking config
     DeviceState s;
     s.info = d.info;
-    s.info.connected = d.preinitConnected || (d.attached && now_ - d.lastData < 1.0);
+    s.info.connected = d.preinitConnected || Live(d);
     s.info.enabled = Enabled(id);
     s.info.imuDisabled = disableImuDevices_.count(id) > 0;
     s.info.holdCovered = !holdCoveredExcept_.count(id);
@@ -2405,19 +2506,22 @@ SessionSnapshot SessionImpl::Snapshot() const {
   return snap;
 }
 
-std::vector<DeviceUpdate> SessionImpl::Updates() const {
+std::vector<DeviceUpdate> SessionImpl::UpdatesWithFingers(std::vector<FingerConnection>* connections) const {
   std::lock_guard lock(mutex_);
   if (options_.replayPath.empty() && running_) now_ = std::max(now_, SteadyNow());
   std::vector<DeviceUpdate> out;
   out.reserve(devices_.size());
+  if (connections) connections->clear();
   for (const auto& [id, d] : devices_) {
     if (!d.tracker) continue;
     DeviceUpdate u;
     u.serial = id;
     u.role = d.info.role;
     // As Snapshot(): a preinitialized device shows connected (not tracking) before it attaches.
-    u.connected = d.preinitConnected || (d.attached && now_ - d.lastData < 1.0);
+    const bool live = Live(d);
+    u.connected = d.preinitConnected || live;
     u.enabled = Enabled(id);
+    if (connections) connections->push_back(Connection(d, live && u.enabled));
     u.batteryPercent = d.info.batteryPercent;
     u.charging = d.info.charging;
     u.pose = MakePose(d);
@@ -2772,6 +2876,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
   else disabled_.insert(serial);
   auto found = devices_.find(serial);
   if (found != devices_.end() && found->second.tracker) {
+    if (!enabled) InvalidateFingers(found->second, /*linkLost=*/false);
     // Start clean when re-enabled; stale filter state is worse than a fresh bootstrap.
     auto& d = found->second;
     TrackedObjectModel model;

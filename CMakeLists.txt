@@ -540,6 +540,16 @@ endif()
 if(LH_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
+  # Test the Index finger solver without a headset.
+  add_executable(lh_index_splay_estimation_test
+    tests/standalone/index_splay_estimation_test.cpp src/runtime/index_input.cpp
+    src/transport/usb/report_parser.cpp src/transport/usb/wireless_decoder.cpp
+    src/runtime/log_level.cpp)
+  target_include_directories(lh_index_splay_estimation_test PRIVATE include src)
+  add_test(NAME index_splay_estimation COMMAND lh_index_splay_estimation_test)
+  add_executable(lh_index_splay_estimation_biomech4_test tests/standalone/index_splay_estimation_biomech4_test.cpp)
+  target_include_directories(lh_index_splay_estimation_biomech4_test PRIVATE include src)
+  add_test(NAME index_splay_estimation_biomech4 COMMAND lh_index_splay_estimation_biomech4_test)
   add_executable(lh_unit_tests
     tests/unit/test_platform.cpp
     tests/unit/test_version.cpp
@@ -593,7 +603,7 @@ if(LH_BUILD_TESTS)
   add_test(NAME unit COMMAND lh_unit_tests)
   if(TARGET driver_lighthouse)
     add_library(lh_test_ble SHARED tests/openvr/fake_lighthouse_ble.cpp)
-    add_executable(lh_openvr_component_tests tests/openvr/test_components.cpp tests/openvr/test_base_channels.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/telemetry_server.cpp src/openvr/pairing_mailbox.cpp apps/openhouse-overlay/base_channels.cpp)
+    add_executable(lh_openvr_component_tests tests/openvr/test_fingers.cpp tests/openvr/test_components.cpp tests/openvr/test_base_channels.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/telemetry_server.cpp src/openvr/pairing_mailbox.cpp apps/openhouse-overlay/base_channels.cpp)
     target_include_directories(lh_openvr_component_tests PRIVATE src tests apps/openhouse-overlay ${OPENVR_INCLUDE_DIR})
     target_include_directories(lh_test_ble PRIVATE apps/openhouse-overlay)
     if(LIGHTHOUSE_INCLUDE_DIR)

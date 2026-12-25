@@ -27,6 +27,7 @@
 #include "runtime/covered_legs.hpp"
 #include "runtime/device_role.hpp"
 #include "runtime/device_tracker.hpp"
+#include "runtime/finger_reports.hpp"
 #include "runtime/index_input.hpp"
 #include "runtime/mapped_input.hpp"
 #include "runtime/model_scale.hpp"
@@ -35,7 +36,9 @@
 #include "runtime/sob_channels.hpp"
 #include "tracking/lighthouse_model.hpp"
 #ifdef LH_TEST_USB
+#include "openvr/finger_calibration.hpp"
 #include "transport/usb/raw_capture.hpp"
+#include "transport/usb/usb_transport.hpp"
 #endif
 
 namespace lh::runtime {
@@ -446,6 +449,460 @@ TEST(ModelScale, AppliesTheMatchingReference) {
   std::vector<ScaleReference> none;
   EXPECT_FALSE(lh::runtime::ParseScaleReferences("[1, 2]", &none, &error));
 }
+
+TEST(IndexInput, FingerAttachmentAndSelectionFollowTheController) {
+  namespace fs = std::filesystem;
+  auto dir = fs::temp_directory_path() / ("lh-preinit-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
+  const std::string a = "LHR-A", b = "LHR-B";
+  auto config = nlohmann::json::parse(kTestTrackerConfig);
+  config["device_class"] = "controller";
+  config["model_number"] = "Knuckles Right";
+  config["tracked_controller_role"] = "right_hand";
+  auto right = config.dump();
+  config["tracked_controller_role"] = "left_hand";
+  auto left = config.dump();
+  std::ofstream(dir / "LHR-A.json") << right;
+  std::ofstream(dir / "settings.json") << R"({"roles":{"LHR-0":"right_hand"}})";
+  SessionOptions options;
+  options.settingsPath = platform::PathUtf8(dir / "settings.json");
+  options.preinitDirectory = platform::PathUtf8(dir);
+  options.replayPath = platform::PathUtf8(dir / "missing.lhraw");  // load preinit without opening USB
+  auto session = Session::Create(options);
+  EXPECT_FALSE(session->Start());
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  auto* source = dynamic_cast<FingerSource*>(session.get());
+  ASSERT_TRUE(input && source);
+  std::vector<FingerConnection> connections;
+  auto updates = source->UpdatesWithFingers(&connections);
+  ASSERT_EQ(updates.size(), 1u);
+  EXPECT_TRUE(updates[0].connected);
+  EXPECT_FALSE(connections.at(0).attached);
+  EXPECT_FALSE(connections[0].identityUnconfirmed);
+  EXPECT_FALSE(source->SelectFingers(a, source->Fingers(a).epoch));
+  input->OnDeviceAttached(a, right);
+  input->OnDeviceAttached(b, left);
+  EXPECT_TRUE(source->Fingers(a).attached);
+  InputReport button, zero;
+  button.hasTrigger = true;
+  button.trigger = 10;
+  zero.hasExtended = true;
+  zero.extended[0] = 0xa1;
+  input->OnInput(a, button);
+  EXPECT_FALSE(source->Fingers(a).ready);
+  EXPECT_FALSE(source->SelectFingers(a, source->Fingers(a).epoch));
+  input->OnInput(a, zero);
+  ASSERT_TRUE(source->Fingers(a).ready);
+  EXPECT_FALSE(source->Fingers(b).ready);
+
+  // A button and successive A1s can arrive between IMU ticks, on separate driver iterations.
+  input->OnInput(b, button);
+  updates = source->UpdatesWithFingers(&connections);
+  ASSERT_EQ(updates.at(1).serial, b);
+  ASSERT_TRUE(updates[1].input);
+  const auto cached = *updates[1].input;
+  EXPECT_EQ(cached.fingerIndex, 0);
+  const auto attachment = connections.at(1).epoch;
+  for (int value : {255, 51}) {
+    auto sample = zero;
+    sample.extended[5] = value;
+    input->OnInput(b, sample);
+    updates = source->UpdatesWithFingers(&connections);
+    ASSERT_TRUE(updates[1].input);
+    ASSERT_EQ(updates[1].input->hostTime, cached.hostTime);
+    EXPECT_EQ(connections[1].epoch, attachment);
+    EXPECT_DOUBLE_EQ(connections[1].SkeletonInput(updates[1], cached, true).fingerIndex, value / 255.);
+    EXPECT_EQ(&connections[1].SkeletonInput(updates[1], cached, false), &cached);
+  }
+  ASSERT_TRUE(source->SelectFingers(a, source->Fingers(a).epoch));
+  FingerBatch batch;
+  input->OnInput(b, zero);
+  input->OnInput(a, zero);
+  session->Updates();
+  session->Snapshot();
+  input->OnInput(a, button);
+  input->OnInput(a, zero);
+  ASSERT_TRUE(source->TakeFingers(a, batch));
+  ASSERT_EQ(batch.count, 3u);
+  EXPECT_EQ(batch.reports[0].sequence, 2u);
+  EXPECT_EQ(batch.reports[0].proximity, (std::array<double, 4>{}));
+  EXPECT_EQ(batch.reports[1].sequence, 0u);
+  EXPECT_EQ(batch.reports[2].sequence, 3u);
+  ASSERT_TRUE(source->TakeFingers(a, batch));
+  EXPECT_EQ(batch.count, 0u);
+
+  const auto epoch = source->Fingers(a).epoch;
+  input->OnInput(a, zero);
+  session->SetDeviceEnabled(a, false);
+  session->SetDeviceEnabled(a, true);
+  EXPECT_NE(source->Fingers(a).epoch, epoch);
+  EXPECT_FALSE(source->Fingers(a).ready);
+  EXPECT_TRUE(source->Fingers(b).ready);
+  input->OnInput(a, zero);
+  EXPECT_FALSE(source->TakeFingers(a, batch));
+  EXPECT_FALSE(source->SelectFingers(a, epoch));
+  const auto beforeReconnect = source->Fingers(a).epoch;
+  ASSERT_TRUE(source->SelectFingers(a, beforeReconnect));
+  ASSERT_TRUE(source->TakeFingers(a, batch));
+  EXPECT_EQ(batch.count, 0u);
+
+  input->OnDeviceDetached(a);
+  EXPECT_FALSE(source->Fingers(a).attached);
+  input->OnDeviceAttached(a, left);
+  EXPECT_FALSE(source->Fingers(a).ready);
+  EXPECT_FALSE(source->TakeFingers(a, batch));
+  input->OnInput(a, zero);
+  EXPECT_FALSE(source->SelectFingers(a, beforeReconnect));
+  ASSERT_TRUE(source->SelectFingers(a, source->Fingers(a).epoch));
+  input->OnDeviceAttached(b, right);
+  EXPECT_TRUE(source->TakeFingers(a, batch));
+  EXPECT_FALSE(source->Fingers(b).ready);
+  input->OnInput(b, zero);
+  updates = source->UpdatesWithFingers(&connections);
+  ASSERT_EQ(updates.size(), 2u);
+  EXPECT_TRUE(connections.at(0).ready && connections.at(1).ready);
+  auto snapshot = session->Snapshot();
+  ASSERT_EQ(snapshot.devices.size(), 2u);
+  EXPECT_EQ(snapshot.devices[0].info.controllerRole, "left_hand");
+  EXPECT_EQ(snapshot.devices[1].info.controllerRole, "right_hand");
+  input->OnDeviceAttached(a, right);
+  EXPECT_FALSE(source->TakeFingers(a, batch));
+  EXPECT_FALSE(source->Fingers(a).ready);
+  EXPECT_TRUE(source->Fingers(b).ready);
+
+  // A tracker assigned to the same hand sorts first and retains its legacy decoder.
+  input->OnDeviceAttached("LHR-0", kTestTrackerConfig);
+  auto sample = zero;
+  sample.extended[5] = 255;
+  input->OnInput("LHR-0", sample);
+  updates = source->UpdatesWithFingers(&connections);
+  ASSERT_EQ(updates.at(0).serial, "LHR-0");
+  EXPECT_EQ(updates[0].role, DeviceRole::Controller);
+  ASSERT_TRUE(updates[0].input);
+  EXPECT_EQ(updates[0].input->fingerIndex, 1);
+  EXPECT_FALSE(connections.at(0).attached);
+  EXPECT_FALSE(connections[0].ready);
+  EXPECT_FALSE(source->SelectFingers("LHR-0", source->Fingers("LHR-0").epoch));
+  ASSERT_EQ(updates.at(2).serial, b);
+  EXPECT_TRUE(connections.at(2).ready);
+  EXPECT_TRUE(source->SelectFingers(b, connections[2].epoch));
+  fs::remove_all(dir);
+}
+
+TEST(IndexInput, DisabledTriggerChangesReachOnlyCalibrationAfterEnable) {
+  auto session = Session::Create();
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  auto* source = dynamic_cast<FingerSource*>(session.get());
+  ASSERT_TRUE(input && source);
+  auto config = nlohmann::json::parse(kTestTrackerConfig);
+  config["device_class"] = "controller";
+  config["model_number"] = "Knuckles Right";
+  for (auto id : {"A", "B"}) input->OnDeviceAttached(id, config.dump());
+  InputReport a1;
+  a1.hasExtended = true;
+  a1.extended[0] = 0xa1;
+  auto trigger = [&](const char* id, bool pulled, bool clicked) {
+    InputReport travel, buttons;
+    travel.hasTrigger = true;
+    travel.trigger = pulled ? 128 : 0;
+    buttons.hasButtons = true;
+    buttons.buttons = clicked ? 1 : 0;
+    input->OnInput(id, travel);
+    input->OnInput(id, buttons);
+  };
+  FingerBatch batch;
+  for (bool pulled : {true, false}) for (bool clicked : {true, false}) {
+    trigger("A", !pulled, !clicked);
+    input->OnInput("A", a1);
+    ASSERT_TRUE(source->SelectFingers("A", source->Fingers("A").epoch));
+    session->SetDeviceEnabled("A", false);
+    trigger("A", pulled, clicked);
+    trigger("B", !pulled, !clicked);
+    input->OnInput("A", a1);
+    EXPECT_FALSE(session->Updates().at(0).input);
+    EXPECT_FALSE(source->TakeFingers("A", batch));
+    session->SetDeviceEnabled("A", true);
+    EXPECT_FALSE(source->Fingers("A").ready);
+    input->OnInput("A", a1);
+    ASSERT_TRUE(source->SelectFingers("A", source->Fingers("A").epoch));
+    input->OnInput("A", a1);
+    ASSERT_TRUE(source->TakeFingers("A", batch));
+    ASSERT_EQ(batch.count, 1u);
+    EXPECT_FALSE(batch.reports[0].triggerUnknown);
+    EXPECT_DOUBLE_EQ(batch.reports[0].trigger, pulled ? 128 / 255. : 0);
+    EXPECT_EQ(batch.reports[0].click, clicked);
+    const auto raw = session->Updates().at(0).input;
+    ASSERT_TRUE(raw);
+    EXPECT_DOUBLE_EQ(raw->trigger, pulled ? 0 : 128 / 255.);
+    EXPECT_EQ(raw->triggerClick, !clicked);
+  }
+}
+
+TEST(IndexInput, SameConfigAttachAfterSilenceNeedsFreshFingers) {
+  auto session = Session::Create();
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  auto* source = dynamic_cast<FingerSource*>(session.get());
+  ASSERT_TRUE(input && source);
+  const std::string id = "LHR-INDEX";
+  auto model = nlohmann::json::parse(kTestTrackerConfig);
+  model["device_class"] = "controller";
+  model["model_number"] = "Knuckles Right";
+  const auto config = model.dump();
+  InputReport a1;
+  a1.hasExtended = true;
+  a1.extended[0] = 0xa1;
+  input->OnDeviceAttached(id, config);
+  InputReport released;
+  released.hasTrigger = released.hasButtons = true;
+  input->OnInput(id, released);
+  input->OnInput(id, a1);
+  const auto live = source->Fingers(id);
+  ASSERT_TRUE(source->SelectFingers(id, live.epoch));
+  input->OnInput(id, a1);
+  input->OnDeviceAttached(id, config);
+  EXPECT_EQ(source->Fingers(id), live);
+  FingerBatch batch;
+  ASSERT_TRUE(source->TakeFingers(id, batch));
+  EXPECT_EQ(batch.count, 1u);
+
+  // Reset is available on a second controller even before its first A1.
+  const std::string other = "LHR-OTHER";
+  input->OnDeviceAttached(other, config);
+  input->OnInput(other, released);
+  const auto reset = source->Fingers(other);
+  ASSERT_TRUE(reset.attached && !reset.ready);
+  input->OnClockOffset(other, session->HostNow() - 1);
+
+  // The radio goes quiet without a detach, then the same controller appears on USB.
+  input->OnInput(id, a1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1010));
+  input->OnDeviceAttached(id, config);
+  const auto wired = source->Fingers(id);
+  EXPECT_TRUE(wired.attached);
+  EXPECT_NE(wired.epoch, live.epoch);
+  EXPECT_FALSE(wired.ready);
+  EXPECT_FALSE(source->TakeFingers(id, batch));
+  EXPECT_FALSE(source->SelectFingers(id, wired.epoch));
+  InputReport button;
+  button.hasButtons = true;
+  input->OnInput(id, button);
+  EXPECT_FALSE(source->Fingers(id).ready);
+  input->OnInput(id, a1);
+  EXPECT_TRUE(source->Fingers(id).ready);
+  EXPECT_FALSE(source->SelectFingers(id, live.epoch));
+  EXPECT_TRUE(source->SelectFingers(id, wired.epoch));
+  input->OnInput(id, a1);
+
+  // Delayed IMU packets cannot restore liveness. Recovery invalidates the old Reset epoch once.
+  input->OnImu(other, {.1});
+  input->OnImu(other, {.2});
+  EXPECT_FALSE(source->Fingers(other).attached);
+  EXPECT_EQ(source->Fingers(other).epoch, reset.epoch);
+  input->OnClockOffset(other, session->HostNow() - 2);
+  input->OnImu(other, {2.});
+  const auto recovered = source->Fingers(other);
+  EXPECT_TRUE(recovered.attached && !recovered.ready);
+  EXPECT_NE(recovered.epoch, reset.epoch);
+  input->OnImu(other, {2.001});
+  EXPECT_EQ(source->Fingers(other), recovered);
+  ASSERT_TRUE(source->TakeFingers(id, batch));
+  ASSERT_EQ(batch.count, 1u);
+  EXPECT_TRUE(batch.reports[0].triggerUnknown);
+  input->OnInput(other, a1);
+  ASSERT_TRUE(source->SelectFingers(other, recovered.epoch));
+  input->OnInput(other, a1);
+  ASSERT_TRUE(source->TakeFingers(other, batch));
+  ASSERT_EQ(batch.count, 1u);
+  EXPECT_TRUE(batch.reports[0].triggerUnknown);
+}
+
+#ifdef LH_TEST_USB
+TEST(IndexInput, TriggerChangesNeedIndependentConfirmedUpdatesAcrossRadioGaps) {
+  auto session = Session::Create();
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  auto* delivery = dynamic_cast<usb::InputDelivery*>(session.get());
+  auto* source = dynamic_cast<FingerSource*>(session.get());
+  ASSERT_TRUE(input && delivery && source);
+  auto config = nlohmann::json::parse(kTestTrackerConfig);
+  config["device_class"] = "controller";
+  config["model_number"] = "Knuckles Right";
+  const std::string id = "LHR-INDEX";
+  input->OnDeviceAttached(id, config.dump());
+  InputReport a1, travel, buttons;
+  a1.hasExtended = true;
+  a1.extended[0] = 0xa1;
+  travel.hasTrigger = true;
+  buttons.hasButtons = true;
+  auto pull = travel, click = buttons;
+  pull.trigger = 128;
+  click.buttons = 1;
+  auto hold = [&](bool blocked) {
+    for (int i = 0; i < 5; ++i) delivery->OnUsbInput(id, a1, 1 + i * .125);
+    FingerBatch batch;
+    ASSERT_TRUE(source->TakeFingers(id, batch));
+    ASSERT_GE(batch.count, 5u);
+    openvr::FingerCalibration calibration;
+    calibration.Begin(.6);
+    for (size_t i = batch.count - 5; i < batch.count; ++i)
+      ASSERT_TRUE(calibration.Receive(batch.reports[i]));
+    EXPECT_STREQ(calibration.error, blocked ? "trigger" : "");
+    EXPECT_EQ(calibration.step, blocked ? 0 : 1);
+  };
+  auto select = [&] {
+    EXPECT_FALSE(source->Fingers(id).ready);
+    input->OnInput(id, a1);
+    ASSERT_TRUE(source->SelectFingers(id, source->Fingers(id).epoch));
+  };
+  select();
+  hold(true);
+  input->OnInput(id, travel);
+  hold(true);
+  input->OnInput(id, buttons);
+  hold(false);
+  input->OnDeviceAttached(id, config.dump());
+  hold(false);
+  session->SetDeviceEnabled(id, false);
+  session->SetDeviceEnabled(id, true);
+  select();
+  hold(false);
+
+  // Even a known release can change silently across a gap. Recheck both fields.
+  for (bool pulled : {false, true}) for (bool clicked : {false, true}) {
+    delivery->OnRadioIdentity(id, false);
+    if (pulled) input->OnInput(id, pull);
+    if (clicked) input->OnInput(id, click);
+    input->OnInput(id, a1);
+    const auto raw = session->Updates().at(0).input;
+    ASSERT_TRUE(raw);
+    EXPECT_DOUBLE_EQ(raw->trigger, pulled ? 128 / 255. : 0);
+    EXPECT_EQ(raw->triggerClick, clicked);
+    delivery->OnRadioIdentity(id, true);
+    select();
+    hold(true);
+    input->OnInput(id, clicked ? buttons : travel);
+    hold(true);
+    input->OnInput(id, clicked ? travel : buttons);
+    hold(false);
+  }
+
+  // The pull may have been missed entirely. A full press and release resolves both fields.
+  input->OnDeviceDetached(id);
+  input->OnDeviceAttached(id, config.dump());
+  select();
+  hold(true);
+  input->OnInput(id, pull);
+  input->OnInput(id, click);
+  hold(true);
+  input->OnInput(id, travel);
+  hold(true);
+  input->OnInput(id, buttons);
+  hold(false);
+
+  for (const auto& pressed : {pull, click}) {
+    input->OnInput(id, pressed);
+    delivery->OnRadioIdentity(id, false);
+    input->OnDeviceDetached(id);
+    input->OnDeviceAttached(id, config.dump());
+    delivery->OnRadioIdentity(id, true);
+    select();
+    hold(true);
+    const auto raw = session->Updates().at(0).input;
+    ASSERT_TRUE(raw);
+    EXPECT_EQ(raw->trigger, 0);
+    EXPECT_FALSE(raw->triggerClick);
+    input->OnInput(id, pressed.hasTrigger ? buttons : travel);
+    hold(true);
+    input->OnInput(id, pressed.hasTrigger ? travel : buttons);
+    hold(false);
+  }
+
+  // Even a release from an unconfirmed controller while disabled cannot prove release.
+  session->SetDeviceEnabled(id, false);
+  delivery->OnRadioIdentity(id, false);
+  input->OnInput(id, travel);
+  input->OnInput(id, buttons);
+  input->OnDeviceDetached(id);
+  input->OnDeviceAttached(id, config.dump());
+  delivery->OnRadioIdentity(id, true);
+  input->OnInput(id, buttons);
+  session->SetDeviceEnabled(id, true);
+  select();
+  hold(true);
+  input->OnInput(id, travel);
+  hold(false);
+}
+
+TEST(IndexInput, OnlyConfirmedReadsReachCalibrationAtTheirUsbTime) {
+  auto session = Session::Create();
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  auto* delivery = dynamic_cast<usb::InputDelivery*>(session.get());
+  auto* source = dynamic_cast<FingerSource*>(session.get());
+  ASSERT_TRUE(input && delivery && source);
+  usb::ReportDecoder decoder(input);
+  auto config = nlohmann::json::parse(kTestTrackerConfig);
+  config["device_class"] = "controller";
+  config["model_number"] = "Knuckles Right";
+  usb::EndpointInfo ep;
+  ep.serial = "LHR-INDEX";
+  ep.configJson = config.dump();
+  ep.ep = 1;
+  ep.kind = usb::EndpointKind::Wireless;
+  decoder.AddEndpoint(ep);
+  ep.ep = 2;
+  ep.kind = usb::EndpointKind::Buttons;
+  decoder.AddEndpoint(ep);
+  const auto& id = ep.serial;
+  const double read = session->HostNow() - .65;
+  uint8_t sample[30] = {0x23, 0, 10, 0, 0xf0, 0xa1};
+  uint8_t trigger[30] = {0x23, 0, 3, 0, 0xf4, 10};
+  decoder.OnReport(read, 1, true, sample, sizeof sample);
+  const auto first = source->Fingers(id);
+  ASSERT_TRUE(source->SelectFingers(id, first.epoch));
+  decoder.OnReport(read, 1, true, sample, sizeof sample);
+  delivery->OnRadioIdentity(id, false);
+  FingerBatch batch;
+  EXPECT_FALSE(source->TakeFingers(id, batch));
+  EXPECT_FALSE(source->Fingers(id).attached);
+  EXPECT_TRUE(source->Fingers(id).identityUnconfirmed);
+  EXPECT_NE(source->Fingers(id).epoch, first.epoch);
+  input->OnDeviceDetached(id);
+  EXPECT_FALSE(source->Fingers(id).identityUnconfirmed);
+  input->OnDeviceAttached(id, ep.configJson);
+  sample[10] = 255;
+  decoder.OnReport(read, 1, true, sample, sizeof sample);
+  std::vector<FingerConnection> connections;
+  auto updates = source->UpdatesWithFingers(&connections);
+  EXPECT_FALSE(connections.at(0).attached);
+  EXPECT_FALSE(connections[0].ready);
+  EXPECT_TRUE(connections[0].identityUnconfirmed);
+  EXPECT_FALSE(source->SelectFingers(id, source->Fingers(id).epoch));
+  ASSERT_TRUE(updates.at(0).connected && updates[0].input);
+  EXPECT_EQ(updates[0].input->fingerIndex, 1);
+  EXPECT_GT(updates[0].input->hostTime, read);  // Normal action time is unchanged.
+
+  delivery->OnRadioIdentity(id, true);
+  decoder.OnReport(read, 1, true, trigger, sizeof trigger);
+  EXPECT_TRUE(source->Fingers(id).attached);
+  EXPECT_FALSE(source->Fingers(id).identityUnconfirmed);
+  EXPECT_FALSE(source->Fingers(id).ready);
+  sample[10] = 0;
+  decoder.OnReport(read, 1, true, sample, sizeof sample);
+  EXPECT_FALSE(source->SelectFingers(id, first.epoch));
+  ASSERT_TRUE(source->SelectFingers(id, source->Fingers(id).epoch));
+  uint8_t wired[28] = {1, 0, 7};
+  wired[20] = 0xa1;
+  for (int i = 0; i < 4; ++i) decoder.OnReport(read + i*.02, 1, true, sample, sizeof sample);
+  decoder.OnReport(read + .08, 1, true, trigger, sizeof trigger);
+  decoder.OnReport(read + .1, 2, true, wired, sizeof wired);
+  ASSERT_TRUE(source->TakeFingers(id, batch));
+  ASSERT_EQ(batch.count, 6u);
+  for (size_t i = 0; i < batch.count; ++i) {
+    EXPECT_DOUBLE_EQ(batch.reports[i].time, read + i*.02);
+    EXPECT_EQ(batch.reports[i].sequence == 0, i == 4);
+    EXPECT_EQ(batch.reports[i].proximity, (std::array<double, 4>{}));
+  }
+}
+#endif
 
 TEST(IndexInput, DecodesButtonsAxesAndExtendedRecord) {
   ControllerInputDecoder d;

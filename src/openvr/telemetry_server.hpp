@@ -8,6 +8,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <functional>
+#include <nlohmann/json_fwd.hpp>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,9 +40,11 @@ class TelemetryServer {
   void Stop();
 
   void Log(double time, LogLevel level, const std::string& serial, const std::string& text);
+  bool Connected(uint64_t client);
+  using Fingers = std::function<nlohmann::json(const std::string&)>;
   void PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                     const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                    const std::vector<DoormanRepeaterStatus>& doormanDongles = {});
+                    const std::vector<DoormanRepeaterStatus>& doormanDongles = {}, const Fingers& fingers = {});
   // The driver's settings as the overlay shows them: a JSON object, sent in every state.
   void SetSettings(std::string json);
 

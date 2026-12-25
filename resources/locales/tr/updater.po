@@ -242,7 +242,3 @@ msgstr "Güncelleme var, güncellemek için buraya tak"
 #, c-format
 msgid "Repeater %s"
 msgstr "Repeater %s"
-
-#: apps/openhouse-updater/ui.cpp:1075
-msgid "Retry"
-msgstr "Tekrar dene"

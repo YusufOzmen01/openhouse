@@ -245,7 +245,3 @@ msgstr "Доступно обновление. Подключите устрой
 #, c-format
 msgid "Repeater %s"
 msgstr "Ретранслятор %s"
-
-#: apps/openhouse-updater/ui.cpp:1075
-msgid "Retry"
-msgstr "Повторить"

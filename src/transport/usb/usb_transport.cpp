@@ -3,6 +3,7 @@
 #include "usb_transport.hpp"
 #include "common/thread_priority.hpp"
 #include "hid_list.hpp"
+#include "common/touch_map.hpp"
 
 #include <mutex>
 #include "device_config.hpp"
@@ -50,6 +51,7 @@ constexpr double kSilentReopen = 5.0;  // s: a silent receiver with a device is 
 constexpr double kDeviceCheck = 3.0, kDeviceRecheck = 0.25;  // s
 
 constexpr uint16_t kValveVid = 0x28de;
+std::mutex g_hidOpenMutex;
 
 double HostNow() {
   using namespace std::chrono;
@@ -210,8 +212,7 @@ std::optional<uint32_t> UsbTransport::ConnectedSerial(hid_device_* receiver) {
 int UsbTransport::OtherDeviceConnected(const std::string& path, const std::string& serial, const std::string& receiver) {
   hid_device* h = nullptr;
   {
-    static std::mutex openMutex;  // hid_open_path's error string is process-wide
-    std::lock_guard openLock(openMutex);
+    std::lock_guard openLock(g_hidOpenMutex);
     h = hid_open_path(path.c_str());
   }
   if (!h) return -1;
@@ -282,10 +283,9 @@ UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open*
   const HidEntry* d = &entry;
   // One open at a time: hidapi's hid_open_path resets and sets a process-wide error string,
   // which parallel opens would free twice. The config read after it stays parallel.
-  static std::mutex openMutex;
   hid_device* h = nullptr;
   {
-    std::lock_guard openLock(openMutex);
+    std::lock_guard openLock(g_hidOpenMutex);
     h = hid_open_path(d->path.c_str());
   }
   if (!h) {
@@ -435,6 +435,7 @@ void UsbTransport::Enumerate(bool startup) {
       decoder_.AddEndpoint(o.info);
       if (o.wantVersion) RequestVersion(o);
       if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
+      NoteConsoleEndpoint(o, true);
       open_.push_back(o);
     } else {
       std::lock_guard lock(pendingMutex_);
@@ -490,6 +491,7 @@ void UsbTransport::SetCapture(const std::string& path) {
 }
 
 bool UsbTransport::Start() {
+  { std::lock_guard lock(touchMutex_); touchShuttingDown_ = false; }
   if (thread_.joinable() || !open_.empty()) return false;
   decoder_.Reset();  // no stale unwrap/protocol state after Stop/Start
   decoder_.Start();
@@ -1065,6 +1067,13 @@ void UsbTransport::ProbeMain() {
 }
 
 void UsbTransport::Stop() {
+  {
+    std::unique_lock lock(touchMutex_);
+    touchShuttingDown_ = true;
+    if (touchRun_) touchRun_->cancelled = true;
+    touchCv_.notify_all();
+    touchCv_.wait(lock, [&]{ return !touchRun_; });
+  }
   stop_ = true;
   if (probe_.joinable()) probe_.join();
   if (thread_.joinable()) thread_.join();
@@ -1086,8 +1095,13 @@ void UsbTransport::Stop() {
   for (auto& o : pending_) hid_close(o.dev);
   pending_.clear();
   std::set<DeviceId> detached;
-  for (auto& o : open_) { hid_close(o.dev); if (!o.disconnected) detached.insert(o.info.serial); }
+  for (auto& o : open_) {
+    hid_close(o.dev);
+    if (!o.disconnected) detached.insert(o.info.serial);
+    if (o.unverifiedData) SetUnverifiedData(o, false);
+  }
   open_.clear();
+  { std::lock_guard lock(touchMutex_); consoleEndpoints_.clear(); }
   {
     std::lock_guard lock(pathsMutex_);
     paths_.clear();
@@ -1181,6 +1195,16 @@ void UsbTransport::SetOpticalSubProtocol(const DeviceId& serial, int sub) {
   if (haptics_.size() < 64) haptics_.push_back({serial, OpticalSubProtocolReport(sub), HostNow() + 1.0, false, sub});
 }
 
+void UsbTransport::SetUnverifiedData(Open& receiver, bool active) {
+  receiver.unverifiedData = active;
+  // Receivers sharing a serial feed one input cache. Only the last one can clear the block.
+  for (const auto& other : open_)
+    if (&other != &receiver && other.unverifiedData && other.info.serial == receiver.info.serial) return;
+  decoder_.Call([serial = receiver.info.serial, active](IInputSink* sink) {
+    if (auto* delivery = dynamic_cast<InputDelivery*>(sink)) delivery->OnRadioIdentity(serial, !active);
+  });
+}
+
 void UsbTransport::Run() {
   // Mirrors CLighthouseUsbThread::Run: poll each endpoint for up to 10 reports
   // per pass; sleep 1 ms if a pass took < 0.5 ms.
@@ -1211,6 +1235,7 @@ void UsbTransport::Run() {
         decoder_.AddEndpoint(o.info);
         if (o.wantVersion) RequestVersion(o);
         if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
+        NoteConsoleEndpoint(o, true);
         open_.push_back(o);
       }
     }
@@ -1342,7 +1367,7 @@ void UsbTransport::Run() {
         if (o.info.kind == EndpointKind::Wireless) {
           // After a disconnect or a radio gap, the first data may be another device paired to this
           // receiver. Then it's reopened as one that has no device, as after pairing, and the new device
-          // set up when the probe picks it up; its data isn't decoded as the old one's meanwhile.
+          // set up when the probe picks it up. Raw data still flows during the check.
           const uint8_t id = reps[i].buf[0];
           const bool data = id == 0x23 || id == 0x24;
           // A receiver that doesn't answer is asked again, every kDeviceRecheck for kDeviceCheck: the
@@ -1359,6 +1384,7 @@ void UsbTransport::Run() {
               runningChecks_.erase(o.path);
             }
           }
+          if (data && !o.radioIdentityConfirmed && !o.unverifiedData) SetUnverifiedData(o, true);
           if (o.checkPending) {
             std::optional<int> other;
             {
@@ -1397,7 +1423,10 @@ void UsbTransport::Run() {
         }
         capture_.WriteReport(reps[i].t, o.info.ep, last, reps[i].buf, size_t(reps[i].n));
         decoder_.OnReport(reps[i].t, o.info.ep, last, reps[i].buf, size_t(reps[i].n));
+        if (o.unverifiedData && reps[i].buf[0] == 0x26) SetUnverifiedData(o, false);
       }
+      // Even the last read in this batch predates observing the check result.
+      if (o.unverifiedData && o.radioIdentityConfirmed) SetUnverifiedData(o, false);
       // The decoding thread's view, as of its last batch: a new radio epoch shows up a pass or so late.
       if (o.info.kind == EndpointKind::Wireless && !o.disconnected) {
         const uint64_t generation = decoder_.State(o.info.ep).generation;
@@ -1441,8 +1470,10 @@ void UsbTransport::Run() {
       Log(LogLevel::Info, "%s: unplugged (%s)\n", it->info.serial.c_str(), it->path.c_str());
       if (!it->receiver.empty()) DropReceiver(it->receiver);
       hid_close(it->dev);
+      if (it->unverifiedData) SetUnverifiedData(*it, false);
       decoder_.RemoveEndpoint(it->info.ep);
       if (it->info.kind == EndpointKind::Imu && it->receiver.empty()) doormanCarriers_.RemoveWired(it->info.serial);
+      NoteConsoleEndpoint(*it, false);
       {
         std::lock_guard lock(pathsMutex_);
         paths_.erase(it->path);
@@ -1450,6 +1481,210 @@ void UsbTransport::Run() {
       it = open_.erase(it);
     }
     if (HostNow() - passStart < 0.0005) platform::SleepFor(std::chrono::milliseconds(1));
+  }
+}
+
+void UsbTransport::NoteConsoleEndpoint(const Open& o, bool added) {
+  if (o.info.serial.empty()) return;
+  const bool wired = o.info.kind == EndpointKind::Imu && o.receiver.empty();
+  const bool wireless = o.info.kind == EndpointKind::Wireless;
+  if (!wired && !wireless) return;
+  std::lock_guard lock(touchMutex_);
+  auto& ep = consoleEndpoints_[o.info.serial];
+  if (added) {
+    if (wired) ep.wiredPath = o.path;
+    else if (wireless) ep.wirelessPath = o.path;
+  } else {
+    if (wired && ep.wiredPath == o.path) ep.wiredPath.clear();
+    if (wireless && ep.wirelessPath == o.path) ep.wirelessPath.clear();
+    if (ep.wiredPath.empty() && ep.wirelessPath.empty()) consoleEndpoints_.erase(o.info.serial);
+  }
+}
+
+// Normalized-only, leased diagnostic stream adapted from Godzilla (PR #297).
+// Godzilla endpoint selection and feature-report retries; no idle acquisition.
+std::optional<TouchMapSample> UsbTransport::TouchMap(const std::string& serial, uint64_t owner, bool on, std::string* status) {
+  std::lock_guard lock(touchMutex_);
+  if (!on) {
+    if (touchRun_ && touchRun_->owner == owner) {
+      touchRun_->cancelled = true;
+      touchRun_->sample = {};
+      touchCv_.notify_all();
+    }
+    return {};
+  }
+  if (stop_ || touchShuttingDown_ || serial.empty()) return {};
+  if (touchRun_) {
+    if (touchRun_->owner != owner) { if (status) *status = "Another overlay is viewing the touch map."; return {}; }
+    if (touchRun_->serial != serial) {
+      touchRun_->cancelled = true;
+      touchRun_->sample = {};
+      touchCv_.notify_all();
+    }
+    if (touchRun_->cancelled) { if (status) *status = "Stopping previous stream..."; return {}; }
+    touchRun_->until = HostNow() + 3.5;
+    if (status) *status = touchRun_->sample.frames && HostNow() - touchRun_->lastFrame >= 3.5 ? "No recent touch readings. Try USB." : touchRun_->status;
+    if (touchRun_->sample.frames && HostNow() - touchRun_->lastFrame < 3.5) return touchRun_->sample;
+    return {};
+  }
+  auto run = std::make_shared<TouchMapRun>();
+  run->serial = serial; run->owner = owner; run->until = HostNow() + 3.5;
+  if (status) *status = run->status;
+  touchRun_ = run;
+  try {
+    std::thread([this, run]{
+      try { RunTouchMap(run); }
+      catch (...) {
+        std::lock_guard lock(touchMutex_);
+        if (touchRun_ == run) touchRun_.reset();
+        touchCv_.notify_all();
+      }
+    }).detach();
+  } catch (...) {
+    touchRun_.reset();
+    throw;
+  }
+  return {};
+}
+
+void UsbTransport::RunTouchMap(std::shared_ptr<TouchMapRun> run) {
+  auto alive = [&] {
+    std::lock_guard lock(touchMutex_);
+    return !stop_ && !run->cancelled && HostNow() < run->until;
+  };
+  auto pause = [&](int ms) {
+    std::unique_lock lock(touchMutex_);
+    touchCv_.wait_for(lock, std::chrono::milliseconds(ms), [&]{ return stop_ || run->cancelled; });
+  };
+  std::shared_ptr<DoormanDongle> dongle;
+  hid_device* hid = nullptr;
+  bool watchman = false, started = false;
+  const auto& serial = run->serial;
+  // Same endpoint priority as #297: wired, Doorman, then Watchman.
+  // Bind to that endpoint for the lease so shutdown does not toggle another device.
+  auto openPath = [](const std::string& path) {
+    std::lock_guard lock(g_hidOpenMutex); return hid_open_path(path.c_str());
+  };
+  auto setStatus = [&](const char* msg) {
+    std::lock_guard lock(touchMutex_); if (!run->cancelled) run->status = msg;
+  };
+  std::string wired, wireless, receiver;
+  {
+    std::lock_guard lock(touchMutex_);
+    if (const auto it = consoleEndpoints_.find(serial); it != consoleEndpoints_.end()) {
+      wired = it->second.wiredPath; wireless = it->second.wirelessPath;
+    }
+  }
+  if (!wired.empty() && alive()) hid = openPath(wired);
+  if (!hid && alive()) for (const auto& d : DoormanDongles()) {
+    const auto connected = d->Connected();
+    if (std::find(connected.begin(), connected.end(), serial) != connected.end()) {
+      dongle = d; break;
+    }
+  }
+  if (!hid && !dongle && !wireless.empty() && alive()) {
+    for (const auto& r : Receivers())
+      if (r.kind == "watchman" && r.connected == serial) {
+        if (!receiver.empty()) { receiver.clear(); break; }
+        receiver = r.serial;
+      }
+    if (!receiver.empty()) { hid = openPath(wireless); watchman = hid != nullptr; }
+  }
+  auto sameReceiver = [&] {
+    if (!watchman) return true;
+    std::lock_guard lock(receiversMutex_);
+    auto it = receivers_.find(receiver);
+    return it != receivers_.end() && it->second.connected == serial;
+  };
+  auto send = [&] {
+    constexpr char cmd[] = "fingers debug_norm\r";
+    std::array<uint8_t,65> rep{};
+    rep[0] = 0x21; rep[2] = sizeof(cmd)-1;
+    std::memcpy(rep.data()+3, cmd, sizeof(cmd)-1);
+    if (dongle) {
+      std::array<uint8_t,64> data{}; std::copy_n(rep.begin(),64,data.begin());
+      const char* status = ""; return dongle->Command(serial,data,&status,3+rep[2]);
+    }
+    if (!hid || !sameReceiver()) return false;
+    for (int i=0;i<(watchman?25:5);++i) {
+      if (hid_send_feature_report(hid,rep.data(),rep.size()) >= 0 ||
+          hid_send_feature_report(hid,rep.data(),64) >= 0) return true;
+      platform::SleepFor(std::chrono::milliseconds(8));
+    }
+    return false;
+  };
+  auto drain = [&](int maxChunks, std::string& out, bool cleanup=false) {
+    if (!sameReceiver()) return false;
+    for(int i=0;i<maxChunks && (cleanup || alive());++i) {
+      uint8_t buf[65]{}; buf[0]=0x21;
+      int n = -1;
+      if (dongle) n = dongle->ReadDeviceFeature(serial,buf,64);
+      else if (hid) {
+        const int tries = watchman ? 15 : 3;
+        for (int t=0;t<tries && (cleanup || alive());++t) {
+          buf[0]=0x21;
+          n=hid_get_feature_report(hid,buf,sizeof(buf));
+          if (n>=3) break;
+          platform::SleepFor(std::chrono::milliseconds(6));
+        }
+      }
+      if(n<3 || !buf[2]) break;
+      out.append(reinterpret_cast<char*>(buf+3),std::min<int>(buf[2],n-3));
+    }
+    return true;
+  };
+  std::string buffer;
+  if ((hid || dongle) && alive()) {
+    setStatus(dongle ? "Starting Doorman normalized stream..." : watchman ? "Starting Watchman normalized stream..." : "Starting USB normalized stream...");
+    drain(20,buffer); buffer.clear();
+    if (alive()) started = send();
+    if (started) setStatus("Waiting for feature reports...");
+    else setStatus("Controller did not accept the stream command.");
+  } else setStatus("No controller console endpoint. Try USB.");
+  // Keep the failure status visible while leased, without repeatedly starting
+  // a toggle command or collecting anything on a failed endpoint.
+  if (!started) while (alive()) pause(150);
+
+  while (started && alive() && sameReceiver()) {
+    const size_t previous = buffer.size();
+    if (!drain(14,buffer)) break;
+    if (buffer.size() > previous) setStatus("Receiving feature reports; waiting for a complete 42-pad block...");
+    std::array<int,42> pads{};
+    const int frames = touch_map::ConsumePadBlocks(buffer,&pads);
+    if (frames) {
+      std::lock_guard lock(touchMutex_);
+      if (!run->cancelled && HostNow() < run->until) {
+        run->sample.pads = pads; run->sample.frames += frames; run->lastFrame = HostNow();
+        run->status = "Live touch readings";
+      }
+    }
+    pause(35);
+  }
+  // Do not serve or renew samples while shutting down the firmware stream.
+  {
+    std::lock_guard lock(touchMutex_);
+    run->cancelled = true;
+    run->sample = {};
+  }
+  // Toggle off the temporary firmware debug output; verify and retry as in #297.
+  if (started && sameReceiver()) {
+    send();
+    platform::SleepFor(std::chrono::milliseconds(55));
+    buffer.clear(); drain(20,buffer,true);
+    platform::SleepFor(std::chrono::milliseconds(40));
+    buffer.clear(); drain(8,buffer,true);
+    if (touch_map::ConsumePadBlocks(buffer,nullptr)>0) {
+      send(); platform::SleepFor(std::chrono::milliseconds(45));
+      buffer.clear(); drain(20,buffer,true);
+    }
+  }
+  if (hid) hid_close(hid);
+  // Release all sample/buffer state and the worker when no longer viewing.
+  {
+    std::lock_guard lock(touchMutex_);
+    run->sample = {};
+    touchRun_.reset();
+    touchCv_.notify_all();
   }
 }
 

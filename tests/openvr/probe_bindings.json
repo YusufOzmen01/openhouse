@@ -4,7 +4,10 @@
   "name": "liblh probe",
   "bindings": {
     "/actions/probe": {
-      "skeleton": [{"output": "/actions/probe/in/hand", "path": "/user/hand/right/input/skeleton/right"}],
+      "skeleton": [
+        {"output": "/actions/probe/in/hand", "path": "/user/hand/right/input/skeleton/right"},
+        {"output": "/actions/probe/in/left", "path": "/user/hand/left/input/skeleton/left"}
+      ],
       "haptics": [{"output": "/actions/probe/out/haptic", "path": "/user/hand/right/output/haptic"}]
     }
   }

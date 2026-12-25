@@ -251,7 +251,3 @@ msgstr "업데이트 있음: 여기에 연결해서 업데이트하세요"
 #, c-format
 msgid "Repeater %s"
 msgstr "리피터 %s"
-
-#: apps/openhouse-updater/ui.cpp:1075
-msgid "Retry"
-msgstr "다시 시도"

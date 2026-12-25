@@ -141,6 +141,7 @@ class DoormanDongle {
   // A feature report (SET) for a device on this dongle, report id first. [0xff][cmd][len]...
   // reports are sized by their len byte, others by `size`. False: not ours.
   bool Command(const DeviceId& serial, const std::array<uint8_t, 64>& report, const char** status, size_t size = 0);
+  int ReadDeviceFeature(const DeviceId& serial, uint8_t* data, size_t size);
   // Pairing mode; slot >= 0: into that slot (replacing what's paired there; dongle fw >= 4),
   // -1: the dongle's first free slot. False while the dongle isn't open.
   bool Pair(int milliseconds, int slot = -1);
@@ -358,11 +359,12 @@ class DoormanDongle {
   int idsSeq_[2] = {-1, -1};    // the slots (0x25) requests in flight
   double nextIds_ = 0;
   void ResetSlot(int slot);     // its device left or was replaced: identify what comes next afresh
+  void ResetStream(int slot) { frag_[slot].clear(); packSeq_[slot] = -1; }
   int liveSeq_[2] = {-1, -1};   // the live (0x29) requests in flight: slots 0-5 and 6-7
   uint8_t seq_ = 0;
   Slot slots_[kSlots];
   std::vector<uint8_t> frag_[kSlots];   // a frame split over several stream reports, per slot
-  int packSeq_[kSlots]{};
+  int packSeq_[kSlots]{};              // packed reports (0x82): the next seq expected, -1 = not in step
   std::atomic<int> firmware_{0};        // the dongle's firmware version (info), 0 until it says
   bool logBoot_ = false;                // its next info reply logs its uptime, reset reason and crash record
   std::array<int, 4> usbLogged_{};      // the USB counters last logged (0x02); -1: none since it opened
@@ -381,7 +383,7 @@ class DoormanDongle {
   int chLogSamples_ = 0;
   std::array<uint32_t, kDoormanChannels> chLogLossSum_{};
   std::array<uint16_t, kDoormanChannels> chLogOnCount_{};
-  int slotCount_ = 8;                   // the slots this dongle has (info byte 60, firmware 0x002A+); 8 until it says                 // packed reports (0x82): the next seq expected, -1 = not in step
+  int slotCount_ = 8;                   // the slots this dongle has (info byte 60, firmware 0x002A+); 8 until it says
 
   mutable std::mutex mutex_;          // featureWaits_, downlinks_, pairMs_, opened_, slot serials
   bool opened_ = false;

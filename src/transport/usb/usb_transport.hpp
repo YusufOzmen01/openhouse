@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "lh/input_sink.hpp"
+#include "lh/session.hpp"
 #include "radio_mode.hpp"
 #include "raw_capture.hpp"
 #include "report_parser.hpp"
@@ -258,6 +259,8 @@ class UsbTransport {
   // Whether its radio is in Bluetooth mode; nullopt if there is none or it didn't answer.
   std::optional<bool> BluetoothRadioOn();
 
+  std::optional<TouchMapSample> TouchMap(const std::string& serial, uint64_t owner, bool on, std::string* status = nullptr);
+
   // The radio serial of the device connected to an open receiver (dongle), 0 if none, or
   // nullopt if it didn't answer. A short query, for the watchdog (watchdog.cpp).
   static std::optional<uint32_t> ConnectedSerial(hid_device_* receiver);
@@ -290,6 +293,7 @@ class UsbTransport {
     // A disconnect or stream gap clears this until the serial is confirmed again.
     // Commands require confirmation only when multiple Watchman receivers match.
     bool radioIdentityConfirmed = true;
+    bool unverifiedData = false;  // forwarding data while the device identity is unknown
     double lastData = 0;
     uint64_t rxBytes = 0, rxReports = 0;      // link stats for Receivers(), rated each second
     double rateT = 0; uint64_t rateBytes = 0, rateReports = 0;
@@ -320,6 +324,7 @@ class UsbTransport {
   static constexpr int kOpenDeadlineMs = 5000;
   void CompleteSetup(Open& o, bool supportsVersioning);
   void RequestVersion(Open& o);
+  void SetUnverifiedData(Open& receiver, bool active);
   void Run();
   void ProbeMain();  // hotplug: new interfaces, and receivers with no device connected yet
   static bool FetchRangeModes(hid_device_* dev, int8_t& gyro, int8_t& accel);
@@ -438,6 +443,24 @@ class UsbTransport {
   std::map<std::string, Receiver> receivers_;
   void SetReceiver(const Open& o, const std::string& connected);
   void DropReceiver(const std::string& serial);
+  // No worker, allocated sample, or console traffic until a viewer leases it.
+  struct ConsoleEndpoint { std::string wiredPath, wirelessPath; };
+  std::map<std::string, ConsoleEndpoint> consoleEndpoints_;
+  void NoteConsoleEndpoint(const Open& o, bool added);
+  struct TouchMapRun {
+    std::string serial;
+    uint64_t owner = 0;
+    double until = 0, lastFrame = 0;
+    bool cancelled = false;
+    TouchMapSample sample;
+    std::string status = "Finding controller endpoint...";
+  };
+  std::mutex touchMutex_;
+  std::condition_variable touchCv_;
+  std::shared_ptr<TouchMapRun> touchRun_;
+  bool touchShuttingDown_ = false;
+  void RunTouchMap(std::shared_ptr<TouchMapRun> run);
+
 };
 
 }  // namespace lh::usb

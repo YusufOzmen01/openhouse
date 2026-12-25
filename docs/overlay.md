@@ -13,6 +13,7 @@
     - [Dongles](#dongles)
     - [Room map](#room-map)
     - [Settings](#settings)
+      - [Finger Tracking](#finger-tracking)
     - [Debug](#debug)
     - [About](#about)
   - [Left Panel Buttons](#left-panel-buttons)
@@ -90,6 +91,26 @@ When the view follows SteamVR's Room Setup (under SteamVR, or Monado/WiVRn with 
 
 They're saved to `settings.json` and apply while you play.
 
+#### Finger Tracking
+
+Under **Settings → Index controllers**, open **Finger Tracking** and enable experimental tracking. The hands show the free-hand skeleton sent to SteamVR. Games may adapt that pose to their avatars. The controller senses how close your fingers are. Sideways spread is an estimate.
+
+1. Check the hand and serial. Choose **Calibrate** or **Recalibrate**. Use the other controller or a keyboard for the controls. Fit the strap securely, tap each finger in turn, then hold naturally. The preparation readings can help distinguish a missed reference pose from a restricted sensor range; they never set the calibration endpoints.
+2. Wrap your fingers lightly around the controller. Avoid pulling the trigger or squeezing. The four meters show raw proximity. Rest helps check the fit and does not force a half-closed pose.
+3. Open and relax your hand with the strap supporting the controller. Lift all four fingers clear of the grip and trigger. This measured open hold is the starting position for finger verification.
+4. Relax your hand open, curl the highlighted finger naturally, then extend it and relax again. One verified excursion and return per finger is enough. The guide checks a stable, meaningful movement and return, not perfect isolation. The reference mapping remains unchanged. If a stable index return reveals a substantially lower open floor, the guide asks to remeasure the open reference rather than silently delaying the early splay cue. Neighbouring fingers can move naturally; a whole-fist curl does not identify a single finger.
+5. Select **Preview** to try the mapping. Compatible games see this temporary change. **Save** stores it for this controller. **Cancel**, leaving the page, losing the connection or turning tracking off restores the last saved mapping. **Start over** discards the draft. **Reset** removes only the confirmed controller's saved profile.
+
+Verification starts collecting as soon as the movement cue appears and waits for a stable window. A previously confirmed relaxed pose serves as the baseline; if a new baseline is needed, it must be confirmed by distinct stable readings. Transient pressure or trigger travel clears the verification window. If too few distinct readings arrive, choose **Retry** and repeat the highlighted movement; previously verified movements are retained. The progress animation shows collection rather than time until a failure. If a finger has too little range, adjust the strap and start over. Recalibrate after changing the fit. A dim hand means the frame is older than 250 ms. Check the controller connection and SteamVR hand assets if the skeleton is unavailable. For a file error, back up `index_fingers.json`, check file permissions and restore a valid version before restarting the driver.
+
+If the receiver cannot confirm the controller’s identity, buttons can still work while the hand preview and calibration controls are unavailable. Turn the controller off and back on to reconnect it. Check the serial before starting calibration.
+
+**Advanced sensor overrides** (per controller): leave these off unless a sensor is faulty. Ignore index proximity uses binary index curl (touch or pull); it also disables the proximity-based splay cue, while retaining trigger travel and contact. Ignore trigger, thumbstick or trackpad touch substitutes pull/click or click for the corresponding touch sensor; this deliberately affects the touch action and the hand, but not analog values or clicks. A custom thumb pose deadzone only affects the skeletal thumb, not joystick actions. Apply saves the overrides independently of calibration. Reset calibration keeps them; restore defaults in the Advanced section to remove them. They are inactive with experimental tracking off. The calibration guide still verifies all four raw finger channels; a broken proximity channel may prevent calibration, but the overrides do not require a saved calibration.
+
+Use matching driver and overlay builds for this calibration guide. Older versions can still display live tracking and use saved profiles, but the new workflow requires a matching guide.
+
+After connecting or reconnecting, press the trigger until it clicks and release it fully before calibrating. This confirms both trigger travel and click state. If the guide prompts you during setup, repeat this before choosing **Retry**.
+
 ### Debug
 Detailed information about the tracking and the driver's log. Mostly useful when something goes wrong.
 
@@ -120,3 +141,9 @@ These are in the package's `apps` folder too.
 - **`openhouse-viewer`** shows the running driver's status and log in a window
 - **`lhviz`** is a 3D viewer that runs its own tracking without SteamVR, mostly for development or testing. Needs `glfw` on Linux
 - **`lhcapture`** and **`lhtool`** are command line tools for recordings, see [Development](development.md#tools)
+
+
+### Live touch map (Index controllers)
+Optional **Show live touch map** displays Godzilla's normalized 42-channel electrode layout (#297) inside the existing Advanced sensor overrides dropdown for each hand. Only one hand can stream at a time. The setting is off on a fresh install and remembered by the overlay. Only while the Fingers page and that dropdown are open and visible, a temporary lease requests normalized debug output through feature 0x21; it pauses during calibration. Closing, hiding, switching hands or unchecking stops the stream and discards the sample. A disconnected overlay's lease expires after 3.5 seconds, followed by stream shutdown. Only normalized mode is requested; the compatible parser accepts the original console headers. No raw ADC modes, firmware writes, profile changes or recordings are added. Live acquisition has extra USB/radio and CPU cost only when enabled; the shutdown handshake may take a short time. Actual device support and successful stop on hardware must be verified.
+
+The original Biomech4 splay uses direct processed index proximity and fixed biomechanical curl inputs, independent of stored curl calibration. The one-cycle calibration and saved profiles continue to set joint curl.

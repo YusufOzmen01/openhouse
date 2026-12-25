@@ -243,7 +243,3 @@ msgstr "有可用更新：在此插入即可更新"
 #, c-format
 msgid "Repeater %s"
 msgstr "中继器 %s"
-
-#: apps/openhouse-updater/ui.cpp:1075
-msgid "Retry"
-msgstr "重试"

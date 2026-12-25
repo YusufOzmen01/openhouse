@@ -338,7 +338,7 @@ bool DoormanDongle::TakeOpened() {
     s.relayedPs = s.takenPs = -1; s.haveTaken = false;
     s.haveStats = s.logHave = false; s.lossN = s.lossAt = 0;   // a reopened dongle may have restarted: its link stats start over
   }
-  for (int i = 0; i < kSlots; ++i) { frag_[i].clear(); packSeq_[i] = -1; }
+  for (int i = 0; i < kSlots; ++i) ResetStream(i);
   const uint8_t on = 1;
   Send(kCmdPacked, &on, 1);   // full stream reports; a dongle without it ignores the command and sends whole frames
   slotCount_ = 8;
@@ -414,8 +414,7 @@ void DoormanDongle::Drop() {
     s.waiting = false;   // its wait for another dongle ends with this one
     s.lightOnLink = false;   // a reopened dongle's links restart: their light has to come again
     s.waitConfig.clear();
-    frag_[i].clear();
-    packSeq_[i] = -1;
+    ResetStream(i);
   }
   for (auto& d : devs_) if (d) { hid_close(d); d = nullptr; }
   dev_ = nullptr;
@@ -769,31 +768,37 @@ void DoormanDongle::Pump(double now) {
 }
 
 void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
-  if (n < 3) return;
-  if (r[0] == 0x82 && n >= 5) {
-    // Packed (cmd 0x37): the slot's [len][frame] items back to back across reports. A missing report
-    // (seq gap) loses what was being put together; reading starts again where an item begins.
-    const int slot = r[1], len = std::min<int>(r[2], n - 5), seq = r[3], first = r[4];
+  if (n >= 2 && r[0] == 0x82) {
+    // Packed (cmd 0x37): the slot's [len][frame] items back to back across reports.
+    const int slot = r[1];
     if (slot >= kSlots) return;
+    if (n < 5 || !r[2] || r[2] > n - 5) return ResetStream(slot);
+    const int len = r[2], seq = r[3], first = r[4], next = (seq + 1) & 0xff;
+    if (packSeq_[slot] == next) return;   // repeated report, including 255 before wrap
+    if (first != 0xff && first >= len) return ResetStream(slot);
     auto& buf = frag_[slot];
+    // The prefix must finish the buffered item exactly, or span the whole report (no new item).
+    const int remaining = buf.empty() ? 0 : 1 + buf.front() - int(buf.size());
+    const int expectedFirst = remaining < len ? remaining : 0xff;
     int from = 0;
-    if (packSeq_[slot] != seq) {
+    if (packSeq_[slot] != seq || first != expectedFirst) {
+      if (first == 0xff) return ResetStream(slot);
       buf.clear();
-      if (first == 0xFF || first > len) { packSeq_[slot] = -1; return; }
       from = first;
     }
-    packSeq_[slot] = (seq + 1) & 0xFF;
+    packSeq_[slot] = next;
     buf.insert(buf.end(), r + 5 + from, r + 5 + len);
     size_t i = 0;
     while (i < buf.size() && i + 1 + buf[i] <= buf.size()) {
       const int fl = buf[i];
-      if (!fl) { buf.clear(); packSeq_[slot] = -1; return; }   // never sent: out of step
+      if (!fl) return ResetStream(slot);   // never sent: out of step
       OnFrame(slot, t, buf.data() + i + 1, fl, last && i + 1 + fl >= buf.size());
       i += 1 + fl;
     }
     buf.erase(buf.begin(), buf.begin() + long(i));
     return;
   }
+  if (n < 3) return;
   if (r[0] == 0x80 || r[0] == 0x81) {
     const int slot = r[1], len = std::min<int>(r[2], n - 3);
     if (slot >= kSlots) return;
@@ -1400,10 +1405,11 @@ void DoormanDongle::OnFrame(int slot, double t, const uint8_t* f, int n, bool la
         rep[0x1a] = uint8_t(trigger);
         rep[0x1b] = uint8_t(trigger >> 8);
       } else if (f[0] == 'n') {
-        if (n < 2) return;
+        if (n < 21) return;  // Require all eight A1 bytes before padding the wired report.
         rep[1] = 0x00; rep[2] = 0x07;
         std::memcpy(rep + 8, f + 1, size_t(std::min(n - 1, 56)));
       } else {
+        if (n >= 2 && f[1] == 0x07 && n < 27) return;
         std::memcpy(rep + 2, f + 1, size_t(std::min(n - 1, 62)));
       }
       capture_->WriteReport(t, s.epBtn, last, rep, sizeof rep);
@@ -1516,6 +1522,17 @@ void DoormanDongle::StartConfigFetch(int slot) {
     }
     w.workerDone = true;
   });
+}
+
+int DoormanDongle::ReadDeviceFeature(const DeviceId& serial, uint8_t* data, size_t size) {
+  int slot = -1;
+  {
+    std::lock_guard lock(mutex_);
+    if (!opened_) return -1;
+    for (const auto& e : eps_)
+      if (e.serial == serial && e.kind == EndpointKind::Imu) { slot = e.iface; break; }
+  }
+  return slot < 0 ? -1 : FeatureRead(slot, data, size);
 }
 
 int DoormanDongle::FeatureRead(int slot, uint8_t* data, size_t size) {
@@ -1766,6 +1783,7 @@ void DoormanDongle::OnRadioStatus(int slot, const uint8_t* f, int n) {
 }
 
 void DoormanDongle::ResetSlot(int slot) {
+  ResetStream(slot);
   Slot& s = slots_[slot];
   s.radio = 0; s.radioTries = 0; s.radioAskT = -1e9;
   s.haveImuTicks = false;

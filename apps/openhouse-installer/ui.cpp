@@ -3027,7 +3027,7 @@ void Ui::DetectedSlimeVrReceivers() {
     if (pending) ImGui::TextColored(kMuted, "%s", TR("No response. Retrying..."));
     else ImGui::TextUnformatted(b ? b->display : sr.board.c_str());
     ImGui::TableNextColumn();
-    if (b) ImGui::TextColored(kMuted, "%s", std::strcmp(b->soc, "nrf52833") == 0 ? "nRF52833" : "nRF52840");
+    if (b) ImGui::TextColored(kMuted, "%s", std::strcmp(b->soc, NOTR("nrf52833")) == 0 ? NOTR("nRF52833") : NOTR("nRF52840"));
     ImGui::TableNextColumn();
     ImGui::TextUnformatted(sr.port.c_str());
     if (!sr.serial.empty()) {
