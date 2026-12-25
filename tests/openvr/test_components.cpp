@@ -481,8 +481,12 @@ TEST(RawAlignment, LevelsAfterAWaitWhenOurLevelNeverSettles) {
   snapshot.bases.push_back(base);
   for (int i = 0; i <= 1190; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
   EXPECT_LT(alignment.LevelTrimDegrees(), 0) << "still waiting at 119 s";
-  for (int i = 1191; i <= 1300; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_FALSE(alignment.LevelTrimApplied());
+  for (int i = 1191; i <= 1202; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
   EXPECT_GT(alignment.LevelTrimDegrees(), 1.9);
+  EXPECT_FALSE(alignment.LevelTrimApplied());  // decided but still turning
+  for (int i = 1203; i <= 1300; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_TRUE(alignment.LevelTrimApplied());
   EXPECT_NEAR((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), 1.0, 1e-9);
 }
 

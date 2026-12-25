@@ -134,6 +134,7 @@ bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("op
 #include "telemetry_server.hpp"
 #include "base_station_service.hpp"
 #include "tracker_names.hpp"
+#include "tracker_groups.hpp"
 #include "lh/angles.hpp"
 #include "lh/log_level.hpp"
 #include "lh/build_time.h"
@@ -632,8 +633,16 @@ class Device : public ITrackedDeviceServerDriver {
   }
 
   // Tracked devices: called from the driver thread with the latest liblh data.
-  void Update(const lh::DeviceUpdate& u, double now) {
+  void Update(const lh::DeviceUpdate& u, double now, bool sourceChanged, lh::runtime::TrackerGroup* fused,
+              bool recordPrimary = false) {
     if (!Active()) return;
+    if (wasFused_ && !fused) {
+      // A switch can coincide with a repeated or lost sample. Never hold a
+      // fused position or suppress the first physical update on that boundary.
+      haveHeld_ = false;
+      sourceChanged = true;
+    }
+    wasFused_ = fused != nullptr;
     DriverPose_t p{};
     const Eigen::Quaterniond rawRotation(rawFromWorld_.rotation());
     p.qWorldFromDriverRotation = {rawRotation.w(), rawRotation.x(), rawRotation.y(), rawRotation.z()};
@@ -678,6 +687,10 @@ class Device : public ITrackedDeviceServerDriver {
       p.result = TrackingResult_Running_OutOfRange;
       p.poseIsValid = lh::openvr::LostPoseValid(IsHmd(), hostHides && g_hideLost, now - *lostSince_, g_lostGrace);
       held = p.poseIsValid;
+      if (held && fused) {
+        const auto& r = p.qRotation;
+        fused->SetHeldPose({{p.vecPosition[0], p.vecPosition[1], p.vecPosition[2]}, {r.w, r.x, r.y, r.z}});
+      }
     } else if (!p.deviceIsConnected) {
       haveHeld_ = false;  // switched off: it comes back wherever it is
     }
@@ -685,7 +698,7 @@ class Device : public ITrackedDeviceServerDriver {
       connectedProps_ = p.deviceIsConnected;
       SetConnectedProperties(connectedProps_);
     }
-    const bool changed = pose.hostTime != lastPoseTime_ || p.poseIsValid != lastValid_ ||
+    const bool changed = sourceChanged || pose.hostTime != lastPoseTime_ || p.poseIsValid != lastValid_ ||
                          p.deviceIsConnected != lastConnected_ || p.result != lastResult_ ||
                          !rawFromWorld_.matrix().isApprox(publishedRaw_.matrix(), 1e-12);
     if (changed) {
@@ -700,7 +713,7 @@ class Device : public ITrackedDeviceServerDriver {
       }
       VRServerDriverHost()->TrackedDevicePoseUpdated(id_, p, sizeof(p));
       if (published_) published_->Publish(p);
-      Record(p, now, held);
+      Record(p, now, held, recordPrimary);
     }
     if (u.batteryPercent && (*u.batteryPercent != battery_ || u.charging != charging_)) {
       battery_ = *u.batteryPercent;
@@ -830,8 +843,23 @@ class Device : public ITrackedDeviceServerDriver {
 
 
   // At most 100 Hz per device, but every change of state.
-  void Record(const DriverPose_t& p, double now, bool held) {
+  void Record(const DriverPose_t& p, double now, bool held, bool primary) {
     if (!g_recorder.On()) return;
+    if (primary) {
+      const auto& r = p.qRotation;
+      const auto& w = p.qWorldFromDriverRotation;
+      const auto& h = p.qDriverFromHeadRotation;
+      const auto& t = p.vecWorldFromDriverTranslation;
+      nlohmann::json row = {{"t", now}, {"pose", info_.serial}, {"callback", true},
+          {"valid", p.poseIsValid}, {"held", held}, {"connected", p.deviceIsConnected}, {"result", int(p.result)},
+          {"p", p.vecPosition}, {"q", {r.w,r.x,r.y,r.z}}, {"v", p.vecVelocity}, {"w", p.vecAngularVelocity},
+          {"acceleration", p.vecAcceleration}, {"angularAcceleration", p.vecAngularAcceleration},
+          {"offset", p.poseTimeOffset}, {"world", {t[0],t[1],t[2],w.w,w.x,w.y,w.z}},
+          {"headP", p.vecDriverFromHeadTranslation}, {"headQ", {h.w,h.x,h.y,h.z}},
+          {"drift", p.willDriftInYaw}, {"headModel", p.shouldApplyHeadModel}};
+      g_recorder.Line(row.dump());
+      return;
+    }
     const bool stateChanged = p.poseIsValid != recValid_ || p.result != recResult_ || held != recHeld_ ||
                               p.deviceIsConnected != recConnected_;
     if (!stateChanged && now - recTime_ < 0.01) return;
@@ -1364,7 +1392,7 @@ class Device : public ITrackedDeviceServerDriver {
   bool recValid_ = false, recHeld_ = false, recConnected_ = false;
   ETrackingResult recResult_ = TrackingResult_Uninitialized;
   DriverPose_t held_{};    // the last valid pose: what a device that loses tracking keeps
-  bool haveHeld_ = false;
+  bool haveHeld_ = false, wasFused_ = false;
   std::optional<double> lostSince_;  // when the pose went invalid (now), while held
   double lastPoseTime_ = -1;
   bool lastValid_ = false, lastConnected_ = false;
@@ -1656,6 +1684,8 @@ class Provider : public IServerTrackedDeviceProvider {
     session_.reset();
     g_recorder.Close();
     devices_.clear();
+    groups_.Clear();
+    recordedRoom_ = {};
     snapshot_ = {};
     alignment_ = {};
     setUpAlignment_ = {};
@@ -1863,11 +1893,14 @@ class Provider : public IServerTrackedDeviceProvider {
         const bool queued = session_->PowerOff(serial);
         Log("power-off " + serial + (queued ? " queued" : " ignored (replay/offline/disabled)"));
       }
-      const auto updates = session_->Updates();
+      const bool recordGroups = recorderForRecording_ && groups_.HasGroups();
+      if (!recordGroups) recordedRoom_.revision.reset();
+      auto updates = recordGroups ? session_->RecordedUpdates(recordedRoom_) : session_->Updates();
       // Base stations, configs and the room only change slowly.
       if (now - lastSnapshot_ > 0.25 || devices_.empty()) {
         lastSnapshot_ = now;
         snapshot_ = session_->Snapshot();
+        groups_.CheckRoles(snapshot_.devices);
         RegisterNewDevices();
         for (const auto& d : snapshot_.devices)
           if (d.info.role == lh::DeviceRole::Hmd && d.info.enabled && d.info.connected) {
@@ -1886,10 +1919,12 @@ class Provider : public IServerTrackedDeviceProvider {
         }
         Eigen::Isometry3d rawFromWorld;
         uint64_t universe = 0;
+        bool trimApplied = false;
         if (steamRooms_) {
-          SteamRoomFrame(now, &rawFromWorld, &universe);
+          trimApplied = SteamRoomFrame(now, &rawFromWorld, &universe);
         } else {
           const bool aligned = steamFrame_ ? alignment_.Update(snapshot_) : !snapshot_.roomId.empty();
+          trimApplied = steamFrame_ && aligned && alignment_.LevelTrimApplied();
           rawFromWorld = steamFrame_ ? alignment_.RawFromWorld() : hostFrame_.Update(snapshot_, now);
           if (steamFrame_ && !aligned && !snapshot_.roomId.empty() && snapshot_.roomId != warnedRoom_) {
             warnedRoom_ = snapshot_.roomId;
@@ -1900,7 +1935,9 @@ class Provider : public IServerTrackedDeviceProvider {
         LogLevelTrim(alignment_);
         LogLevelTrim(setUpAlignment_);
         rawFromWorld = BlendFrame(rawFromWorld, universe, now);
-        roomPublisher_.Publish(snapshot_, rawFromWorld, now, session_->RoomResets());
+        const auto resets = session_->RoomResets();
+        roomPublisher_.Publish(snapshot_, rawFromWorld, now, resets);
+        if (groups_.HasGroups()) groups_.UpdateRoom(snapshot_, rawFromWorld, now, resets, trimApplied);
         if (const std::string line = roomPublisher_.TakeLog(); !line.empty()) Log(line);
         rawFromWorld_ = rawFromWorld;
         for (auto& [serial, d] : devices_) {
@@ -1988,9 +2025,27 @@ class Provider : public IServerTrackedDeviceProvider {
                                   session_->RoomResets()},
                                  session_->DoormanDongles());
       }
+      // Telemetry and raw capture keep both physical devices. Shadow samples
+      // go only to the sidecar. The ordinary pose record remains host output.
+      lh::openvr::TrackerGroups::Record record;
+      if (g_recorder.On() && groups_.HasGroups())
+        record = [](const auto& row) { g_recorder.Line(row.dump()); };
+      if (recordGroups) {
+        nlohmann::json poll = {{"t", now}, {"revision", recordedRoom_.revision.value_or(0)}, {"poll", true}};
+        if (recordedRoom_.stations) {
+          auto& stations = poll["stations"] = nlohmann::json::array();
+          for (const auto& [id, pose] : *recordedRoom_.stations)
+            stations.push_back({{"id", id}, {"p", pose.position}, {"q", pose.orientation}});
+        }
+        g_recorder.Line(poll.dump());
+      }
+      groups_.Publish(updates, now, record, roomPublisher_.Settled(), steamvrHost_ && g_hideLost,
+                      recordGroups);
       for (const auto& u : updates) {
         auto found = devices_.find(u.serial);
-        if (found != devices_.end()) found->second->Update(u, SteadyNowFor(now));
+        if (found != devices_.end())
+          found->second->Update(u, SteadyNowFor(now), groups_.Changed(u.serial), groups_.FusedFilter(u.serial),
+                                recordGroups && groups_.Primary(u.serial));
       }
       AssignWandHands(updates);
       UpdateHostHead(updates, now);
@@ -2035,6 +2090,7 @@ class Provider : public IServerTrackedDeviceProvider {
     std::stable_partition(order.begin(), order.end(), [&](auto* d) { return d->info.role == lh::DeviceRole::Controller; });
     for (const auto* dp : order) {
       const auto& d = *dp;
+      if (groups_.Hidden(d.info)) continue;
       if (devices_.count(d.info.serial) || !d.info.enabled || d.info.role == lh::DeviceRole::Hmd) continue;
       DeviceStatic info{d.info.serial, d.info.model, d.info.manufacturer, RenderModel(d.info.renderModel), d.info.controllerRole,
                         d.info.role, {}, d.info.controllerType};
@@ -2200,14 +2256,15 @@ class Provider : public IServerTrackedDeviceProvider {
   // that has Room Setup and shares a base with it (decided within the room's first 5 s,
   // then kept for the session: a frame never switches under the user); otherwise it is
   // its own universe, in our pinned host frame, written into lighthousedb.json.
-  void SteamRoomFrame(double now, Eigen::Isometry3d* rawFromWorld, uint64_t* universe) {
+  // Return whether the active Steam alignment has finished its level trim.
+  bool SteamRoomFrame(double now, Eigen::Isometry3d* rawFromWorld, uint64_t* universe) {
     auto& f = roomFrame_;
     if (snapshot_.roomId != f.room) f = {snapshot_.roomId, RoomFrame::Undecided, now, Eigen::Isometry3d::Identity(), 0};
     const bool imported = f.room.rfind("steamvr-", 0) == 0;
     if (f.room.empty()) {
       *rawFromWorld = hostFrame_.Update(snapshot_, now);
       *universe = 0;
-      return;
+      return false;
     }
     // Room Setup done in our room's own universe (as with 1.0.2, which had no SteamVR rooms):
     // that is the user's room. A SteamVR universe sharing a base would replace its floor and
@@ -2240,6 +2297,7 @@ class Provider : public IServerTrackedDeviceProvider {
       *rawFromWorld = hostFrame_.Update(snapshot_, now);
       *universe = 0;  // until decided: no universe to set up (SteamVR waits for one)
     }
+    return f.frame == RoomFrame::Steam && steam.LevelTrimApplied();
   }
 
   // Our room as a lighthousedb.json universe: its learned bases where the host frame has
@@ -2289,6 +2347,8 @@ class Provider : public IServerTrackedDeviceProvider {
   // openhouse-overlay: settings it set on a host with no settings page (by SteamVR key), and
   // what ApplyTuning last applied (published to it).
 
+  lh::openvr::TrackerGroups groups_{[](lh::LogLevel l, const std::string& text) { Log(l, text); }};
+  lh::RecordedRoom recordedRoom_;
   nlohmann::json applied_ = nlohmann::json::object();
   double lastSettings_ = -1e300;
   std::thread reportThread_;  // saving a bug report
@@ -2392,6 +2452,13 @@ class Provider : public IServerTrackedDeviceProvider {
 
   void PublishSettings() {
     nlohmann::json j = applied_;
+    j["trackerGroups"] = groups_.Status();
+    j["trackerGroupWarnings"] = groups_.Warnings();
+    if (groups_.HasGroups()) {
+      auto& eligible = j["trackerGroupPrimaries"] = nlohmann::json::array();
+      for (const auto& d : snapshot_.devices)
+        if (lh::openvr::TrackerGroups::Eligible(d)) eligible.push_back(d.info.serial);
+    }
     j["host"] = HostName();
     j["steamvr"] = HostName().rfind("vrserver", 0) == 0;
     j["live"] = !replay_;
@@ -2598,6 +2665,27 @@ class Provider : public IServerTrackedDeviceProvider {
     };
     if (!session_) { *error = "no session"; return false; }
     Log(lh::LogLevel::Debug, "overlay: " + cmd + (text("serial").empty() ? "" : " " + text("serial")));
+    if (cmd == "relearnTrackerGroup") {
+      if (groups_.Relearn(text("serial"))) return true;
+      *error = "Group is not active";
+      return false;
+    }
+    if (cmd == "editTrackerGroup") {
+      if (!lh::openvr::TrackerGroups::CanEnable(j.at("group"), session_->GroupSnapshot().devices, j.at("previous"))) {
+        *error = "Choose an enabled primary tracker in good light and visible to SteamVR";
+        return false;
+      }
+      bool edited = false;
+      if (!UpdateSettings([&](nlohmann::json& s) {
+            edited = lh::openvr::TrackerGroups::Edit(s, j, error);
+            return edited;
+          })) {
+        *error = "couldn't save " + SettingsPath();
+        return false;
+      }
+      if (edited) ApplyTuning(false);
+      return edited;
+    }
     if (cmd == "set") {
       const std::string key = text("key");
       const auto type = OverlaySetting(key);
@@ -3061,13 +3149,21 @@ class Provider : public IServerTrackedDeviceProvider {
   bool UpdateSettings(const std::string& settingsPath, const std::function<bool(nlohmann::json&)>& change) {
     try {
       const auto path = lh::platform::FsPath(settingsPath);
+      // Only settings.json holds the groups; other files (tracker_roles.json) may not exist yet.
+      const bool keepGroups = groups_.HasGroups() && settingsPath == SettingsPath();
       nlohmann::json j = nlohmann::json::object();
       {
         std::ifstream in(path);
         if (in) {
           j = nlohmann::json::parse(in, nullptr, false);
           // Never overwrite a file we can't read: its controllers and roles would be lost.
-          if (!j.is_object()) { Log("settings " + settingsPath + " isn't valid JSON: not changed"); return false; }
+          if ((keepGroups && in.bad()) || !j.is_object()) {
+            Log("settings " + settingsPath + " isn't valid JSON: not changed");
+            return false;
+          }
+        } else if (keepGroups) {
+          Log(lh::LogLevel::Warn, "Cannot read settings. Refusing to overwrite " + settingsPath);
+          return false;
         }
       }
       if (!change(j)) return true;
@@ -3156,7 +3252,18 @@ class Provider : public IServerTrackedDeviceProvider {
   void ApplyTuningOnce(bool first) {
     (void)first;
     if (!session_) return;
-    const nlohmann::json f = ReadSettings();
+    const bool hadGroups = groups_.HasGroups();
+    nlohmann::json f;
+    if (hadGroups) {
+      std::ifstream in(lh::platform::FsPath(SettingsPath()));
+      f = groups_.Reload(in);
+      if (!f.is_object()) return ApplyRecording();
+    } else {
+      f = ReadSettings();
+      groups_.Configure(f);
+    }
+    if (groups_.HasGroups() != hadGroups) session_->SetTrackerGroupsEnabled(groups_.HasGroups());
+    groups_.CheckRoles(snapshot_.devices);
     auto number = [&](const char* key, double fallback) {
       const auto it = f.find(key);
       return it != f.end() && it->is_number() ? it->get<double>() : fallback;
@@ -3219,6 +3326,7 @@ class Provider : public IServerTrackedDeviceProvider {
         // A name over the dongle's 59 bytes is kept cut there: the whole one here stays.
         if (!entry.is_string() || entry.get_ref<const std::string&>().rfind(r.name, 0) != 0) entry = r.name;
       }
+    groups_.SetNames(applied_);
     // 1.0 and 2.0 base stations together (ai/driver/mixed_stations.md): settings.json
     // "mixedLight", true/false or an object (session.cpp LoadSettings has the fields).
     lh::MixedLightOptions mixed = session_->MixedLight();
@@ -3248,6 +3356,11 @@ class Provider : public IServerTrackedDeviceProvider {
     // Doorman Dongle channel blacklist / whitelist (settings.json "doormanChannels"): picked up within a second.
     const lh::DoormanChannelPolicy channelPolicy = lh::doorman_channels::ParsePolicy(f);
     if (channelPolicy != session_->DoormanChannelPolicyCurrent()) session_->SetDoormanChannelPolicy(channelPolicy);
+    ApplyRecording();
+  }
+
+  // A partial settings save must not prevent stopping a recording.
+  void ApplyRecording() {
     // Record session (openhouse-overlay): raw device data to <data>/recordings while on
     // (replay with `lhtool session`); turning it off saves the bug report zip with it.
     if (recordWanted_ != !recording_.empty()) {
@@ -3259,6 +3372,7 @@ class Provider : public IServerTrackedDeviceProvider {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (!ec && session_->SetCapture(dir + "/" + name)) {
+          recordedRoom_ = {};
           recording_ = dir + "/" + name;
           Log("recording to " + recording_);
           // What SteamVR was given alongside (a replay shows what tracking does with the data, this what the user
@@ -3292,9 +3406,10 @@ class Provider : public IServerTrackedDeviceProvider {
     const nlohmann::json file = FromVrchat() ? vrchatRoles_ : ReadSettings(TrackerRolesPath());
     applied_["trackerRoles"] = file;
     // Present: connected, enabled, and not only from a preinit file (a preinit tracker in a drawer is "connected").
+    // The second tracker of a pair that is on is hidden from the host: its role would compete with the primary's.
     std::set<std::string> present;
     for (const auto& d : snapshot_.devices)
-      if (d.pose.state != lh::TrackingState::Disconnected) present.insert(d.info.serial);
+      if (d.pose.state != lh::TrackingState::Disconnected && !groups_.Hidden(d.info)) present.insert(d.info.serial);
     std::map<std::string, lh::BodyRole> hands;
     std::map<std::string, lh::BodyRole> candidates;
     std::set<std::string> listed;

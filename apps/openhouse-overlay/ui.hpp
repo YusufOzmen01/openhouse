@@ -100,6 +100,9 @@ class Ui {
   std::vector<std::string> alerts_;
   void Map();
   void SettingsPage();
+  void DoubleTrackers(const viewer::State& s);
+  std::array<std::string, 2> newPair_;
+  int newRole_ = 0, newMode_ = 0;
   void Debug();
   void About();
   void StatusBar();

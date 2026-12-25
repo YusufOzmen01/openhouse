@@ -81,6 +81,9 @@ struct DevicePose {
   std::array<double, 3> filterPosition{};
   double filterTime = 0;
   double holdLeft = 0;          // s left of a covered hold (SetHoldCovered), 0 when not held
+  double lightAge = 1e9;  // s since the last accepted optical update (device dark clock)
+  double positionVariance = 0;  // trace of filter position covariance, m^2
+  uint64_t trackingEpoch = 0;  // changes on filter reset even between host polls
 };
 
 // Decoded controller and tracker inputs. A tracker power button reports systemClick.
@@ -171,6 +174,19 @@ struct DeviceUpdate {
   bool charging = false;
   DevicePose pose;
   std::optional<ControllerInput> input;
+  // A timed-out physical update remains disconnected. Preserve the
+  // distinction from detach and the filter validity before masking it.
+  bool deliveryStalled = false, stalledPoseValid = false;
+  // Captured under the same session lock as the pose, including solver glides.
+  uint64_t roomRevision = 0;
+  // Cumulative accepted optical frames by station, populated for Record Session only.
+  std::vector<std::pair<uint32_t, uint64_t>> acceptedLight;
+};
+
+// Reuse across recorded polls. A populated stations value replaces the whole map.
+struct RecordedRoom {
+  std::optional<uint64_t> revision;
+  std::optional<std::map<uint32_t, Pose>> stations;
 };
 
 struct SessionSnapshot {
@@ -261,6 +277,7 @@ struct SessionOptions {
   // time, from the replay thread, however fast the replay runs.
   std::string replayTracePath;
   double replayTraceRate = 100;
+  bool replayTraceHealth = false;  // include light age, position variance and angular velocity
   // Room map persistence. Empty = $XDG_CONFIG_HOME/lh/roommap.json.
   std::string roomMapPath;
   bool saveRoomMap = true;
@@ -325,6 +342,10 @@ class Session {
 
   virtual SessionSnapshot Snapshot() const = 0;
   virtual std::vector<DeviceUpdate> Updates() const = 0;
+  // Opt in to optical health accounting only while pairs are configured.
+  virtual void SetTrackerGroupsEnabled(bool) {}
+  virtual SessionSnapshot GroupSnapshot() const { return Snapshot(); }
+  virtual std::vector<DeviceUpdate> RecordedUpdates(RecordedRoom& room) const { return Updates(); }
   // Monotonic host time the poses refer to (steady clock seconds for live sessions).
   virtual double HostNow() const = 0;
   virtual std::vector<SessionEvent> PollEvents() = 0;

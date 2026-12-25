@@ -136,6 +136,9 @@ class DeviceTracker {
   void OnLh2SensorWord(const Lh2SensorWord& w) { source_.OnLh2SensorWord(w); }
   // Runs queued IMU and optical work after the session has processed base identities.
   void Process();
+  void SetGroupHealth(bool enabled) { groupHealth_ = enabled; }
+  void FillPoseHealth(DevicePose& pose) const;
+  const auto& AcceptedLight() const { return acceptedLight_; }
 
   TrackerOutput Output() const;
   // TDM/disambiguator counters for diagnostics (no effect on tracking).
@@ -193,6 +196,9 @@ class DeviceTracker {
   uint64_t roomRevision_ = ~uint64_t{0};
   uint64_t altSyncRevision_ = 0;
   uint64_t updatesAtAcquire_ = 0;
+  bool groupHealth_ = false;
+  uint64_t trackingEpoch_ = 0;
+  std::map<uint32_t, uint64_t> acceptedLight_;
   // Acquisitions in a row that started from a carried calibration and lost the light again before
   // converging: the carried calibration may be why (CheckHealth drops it after kCarryStrikes).
   std::vector<std::pair<uint32_t, uint32_t>> contradictions_;
