@@ -104,6 +104,13 @@ class DeviceTracker {
     darkPose_->translation() = p;
     output_.worldFromImu.translation() = p + darkOffset_;  // the output holds darkPose_ while covered
   }
+  void SetCharging(bool on) { charging_ = on; }
+  // Worn or held: clearly moved in the last kInUseFor, or kChargingInUseFor while charging. The room choice goes by
+  // these devices' light only: a tracker left in another room lies still there.
+  bool InUse() const;
+  // Moved since the room's level was last sampled: the level comes from these devices (RoomMap::RefineOriginTilt).
+  // A tracker handled for 3 s counted as in use for two minutes, and levelled the room from where it was put down.
+  bool Moving() const;
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
@@ -160,6 +167,9 @@ class DeviceTracker {
  private:
   friend struct DeviceTrackerTestAccess;  // deterministic health/recovery fault injection
   void ResetFilter();
+  // Restarts the filter on base `to`, from the pose it has now carried there by toFromPrimary (and that relation's
+  // variances), with the calibration it has or last carried. False when it starts from nothing instead.
+  bool HandOver(uint32_t to, const std::optional<Eigen::Isometry3d>& toFromPrimary, double positionVariance, double rotationVariance);
   void HandleFrame(const OpticalFrame& frame);
   void OnAcquired();
   void SyncRoom();
@@ -232,6 +242,25 @@ class DeviceTracker {
   uint64_t sortedFrames_ = 0, referencedFrames_ = 0;
   std::map<uint32_t, double> lastFrame_;  // last sweep time per base
   std::optional<double> preferLocatedSince_;
+  std::optional<double> unplacedPrimarySince_;
+  double unplacedResetAt_ = -1e300;
+  // Reacquiring on a placed base can fail (too weakly lit after all): not again at once, and each time after twice
+  // as long. Back on the unplaced base every 3 s, the filter never holds an alternate base long enough to learn it.
+  static constexpr double kUnplacedRetryAfter = 3.0;
+  static constexpr double kUnplacedRetryMax = 48.0;
+  double unplacedRetryAfter_ = kUnplacedRetryAfter;
+  std::map<uint32_t, std::deque<double>> recentLit_;  // sync times of frames with 4+ sensors, 0.5 s
+  // A room still learning the base is given a moment; a room switched under the device doesn't learn it.
+  static constexpr double kUnplacedPrimaryFor = 1.0;
+  // Well-lit frames in 0.5 s from a base the room places: enough to bootstrap on.
+  static constexpr int kUnplacedPrimaryLitFrames = 4;
+  bool charging_ = false;
+  double lastMovedAt_ = -1e300;  // IMU time
+  // Long enough for a player standing still a while; a tracker put down stops counting after it.
+  static constexpr double kInUseFor = 120;
+  // A controller played with on its charging cable keeps moving; a device put on a charger stops counting this soon.
+  static constexpr double kChargingInUseFor = 10;
+  static constexpr double kMovingFor = 2;
   uint64_t framesHandled_ = 0;
   // Light diagnostics, logged as a summary (LogLightDiagnostics): what became of each light frame handed to
   // the filter, how far behind the IMU the light was, and how long a processing pass took. For tracking that
@@ -274,6 +303,12 @@ class DeviceTracker {
   double reacquireBlockedUntil_ = -1e300;  // Now() before which another is not even queued
   int reacquireBurst_ = 0;                 // reacquires since the tracker last settled
   std::map<uint32_t, std::deque<std::pair<double, int>>> recentUsed_;  // (sync time, sensors) of used frames, 0.5 s
+  // When the filter last took well-lit frames of both within kTogether of each other: their relation is a
+  // measurement then. Of an alternate base found while the primary was dark it is what the pose had drifted by,
+  // however sure the filter is of it.
+  std::map<std::pair<uint32_t, uint32_t>, double> usedTogether_;
+  static constexpr double kTogether = 0.1;
+  bool UsedTogether(uint32_t one, uint32_t other, double within) const;
   // Evidence for suppressing an alternate-base reset belongs to this filter and room placement.
   // Keep it separate from recentUsed_, whose coverage/handover history survives resets.
   // Each supporting base must supply repeated >= 3-row updates from both axes within 0.5 s.
@@ -312,6 +347,7 @@ class DeviceTracker {
   double holdDarkFor_ = 10;   // s
   std::optional<Eigen::Isometry3d> darkPose_;  // the covered device's held pose (SetHoldDark)
   const char* darkKind_ = "covered";          // StartHoldDark's kind, for the log
+  std::string darkRoom_;                      // the room the pose is held in
   Eigen::Isometry3d darkStart_ = Eigen::Isometry3d::Identity();  // the pose when the hold began
   double darkSince_ = 0, darkTurn_ = 0, darkRested_ = 0;  // Now() at its start, turn (rad), time at rest (s)
   Eigen::Vector3d darkBias0_ = Eigen::Vector3d::Zero(), darkBias_ = Eigen::Vector3d::Zero();  // carried gyro bias, and as learnt at rest
@@ -320,6 +356,7 @@ class DeviceTracker {
   // places a held device (the session may move it instead).
   std::unique_ptr<CoveredImu> coveredImu_;
   std::optional<Eigen::Isometry3d> lastLit_;
+  std::string lastLitRoom_;  // the room lastLit_ is in
   Eigen::Vector3d lastLitVelocity_ = Eigen::Vector3d::Zero();
   bool heldMovedBySession_ = false;
   Eigen::Vector3d darkOffset_ = Eigen::Vector3d::Zero();  // what the output still lags darkPose_ by (MoveHeld)

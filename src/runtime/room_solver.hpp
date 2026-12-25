@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,10 @@ struct SolvedBase {
   double rms = 0;  // radians
   int devices = 0;    // distinct devices behind those keyframes
   double span = 0;    // s: longest time one device's keyframes of this base cover
+  // Seen in one keyframe with a base of the room (`known`): the distinct devices, and the most whole seconds of one
+  // device's time with such keyframes. Through bases it's seen with in another room, a base can be in hundreds of
+  // keyframes and be tied to this room by a few doorway views only.
+  int linkedDevices = 0, linkedSeconds = 0;
   // Keyframes that saw this base, and how many of them the fit rejected. A moved base's
   // new keyframes are all rejected (they don't fit its old pose), the others' aren't.
   int seen = 0, rejected = 0;
@@ -69,6 +74,8 @@ struct SolvedBase {
 struct RoomSolveInput {
   std::vector<std::shared_ptr<const Keyframe>> keyframes;
   std::map<uint32_t, Eigen::Isometry3d> known;        // current room map
+  std::set<uint32_t> shared;                          // of known: another room claims it too; seen with it alone, a base isn't linked
+  std::set<uint32_t> relearning;                      // of known: knocked, placed anew from fresh keyframes (see TiedBases)
   std::map<uint32_t, std::array<double, 14>> calibration;
   std::map<uint32_t, int> baseModels;  // BaseConfig::model; absent = 1 (LH1)
   std::map<std::string, std::shared_ptr<const TrackedObjectModel>> models;  // IMU frame
@@ -89,7 +96,14 @@ struct RoomSolveOutput {
   std::string summary;
 };
 
+// While a base is being relearned, one that isn't tied to the origin (TiedBases) is left out of the result.
 RoomSolveOutput SolveRoom(const RoomSolveInput& input);
+
+// The bases a solve places against `origin`: seen in a keyframe with it, or with a tied base that isn't being
+// relearned. A base seen only with one being relearned turns with it while its place is found, so the solve
+// says nothing of where that base is in the room. `seenTogether` holds the bases of each keyframe.
+std::set<uint32_t> TiedBases(uint32_t origin, const std::set<uint32_t>& relearning,
+                             const std::vector<std::set<uint32_t>>& seenTogether);
 
 // Diagnostics: the device pose from one base's light of a keyframe alone (base frame),
 // as the bootstrap solver finds it; nullopt if it doesn't converge.
