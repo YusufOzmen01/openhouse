@@ -273,11 +273,18 @@ void Ui::Send(const std::string& text, const std::string& what) {
 void Ui::Poll(double now) {
   now_ = now;
   client_.Poll(now);
+  PollFingerDiag(now);
   PollBaseChannels();
   CheckInterference(client_.Current());
   CheckBaseWaking(client_.Current());
   CheckUsbFailsafe(client_.Current());
   for (const auto& r : client_.TakeReplies()) {
+    for (auto it = repairSaves_.begin(); it != repairSaves_.end(); ++it) {
+      if (it->second.id != r.id) continue;
+      if (r.ok) it->second.accepted = true;
+      else repairSaves_.erase(it);
+      break;
+    }
     const auto it = pending_.find(r.id);
     const std::string what = it == pending_.end() ? "command" : it->second;
     if (it != pending_.end()) pending_.erase(it);
@@ -324,6 +331,7 @@ void Ui::Draw(float width, float height) {
     case Page::Bases: Bases(); break;
     case Page::Dongles: Dongles(); break;
     case Page::Map: Map(); break;
+    case Page::IndexDiagnostics: IndexDiagnostics(); break;
     case Page::Settings: SettingsPage(); break;
     case Page::Debug: Debug(); break;
     case Page::About: About(); break;
@@ -1815,6 +1823,7 @@ void Ui::SettingsPage() {
   toggle("showRepeatersInSteamVR", TR("Show repeaters in SteamVR"), TR("Restart SteamVR after changing it"));
   ImGui::EndDisabled();
   ImGui::SeparatorText(TR("Index controllers"));
+  if (BigButton(TR("Sensor diagnostics and workarounds"))) { page_ = Page::IndexDiagnostics; ImGui::SetScrollY(0); }
   toggle("experimentalIndexFingers", TR("Experimental Index finger tracking"), TR("Smoother fingers that spread apart"));
   ImGui::SeparatorText(TR("Mixed basestations (experimental)"));
   toggle("mixedLight", TR("Enabled"));

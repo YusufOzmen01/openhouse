@@ -141,6 +141,8 @@ class DoormanDongle {
   // A feature report (SET) for a device on this dongle, report id first. [0xff][cmd][len]...
   // reports are sized by their len byte, others by `size`. False: not ours.
   bool Command(const DeviceId& serial, const std::array<uint8_t, 64>& report, const char** status, size_t size = 0);
+  // Reads a feature report (data[0] = id) from `serial`'s main MCU over the air; returns bytes read or -1.
+  int ReadDeviceFeature(const DeviceId& serial, uint8_t* data, size_t size);
   // Pairing mode; slot >= 0: into that slot (replacing what's paired there; dongle fw >= 4),
   // -1: the dongle's first free slot. False while the dongle isn't open.
   bool Pair(int milliseconds, int slot = -1);

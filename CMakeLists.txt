@@ -426,6 +426,7 @@ if(LH_BUILD_VIEWER)
     # OpenVR client library is loaded from the SteamVR install at run time (not linked/shipped).
     if(OPENVR_INCLUDE_DIR)
       add_executable(openhouse-overlay WIN32 apps/openhouse-overlay/main.cpp apps/openhouse-overlay/ui.cpp
+                     apps/openhouse-overlay/fingers_page.cpp
                      apps/openhouse-overlay/base_channels.cpp
                      apps/openhouse-overlay/openvr_runtime.cpp apps/openhouse-overlay/update_check.cpp
                      apps/openhouse-overlay/driver_check.cpp
@@ -557,6 +558,7 @@ if(LH_BUILD_TESTS)
     tests/unit/test_dongle_manager_board.cpp
     tests/unit/test_slimevr_flash.cpp
     tests/unit/test_base_auto_on_chase.cpp
+    tests/unit/test_index_workarounds.cpp
     tests/unit/test_standing_height.cpp
     tests/unit/test_locales.cpp
     src/runtime/mixed_light.cpp)

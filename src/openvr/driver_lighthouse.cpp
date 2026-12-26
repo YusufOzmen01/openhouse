@@ -123,6 +123,7 @@ bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("op
 }  // namespace
 #include "common/doorman_channel_settings.hpp"
 #include "lh/session.hpp"
+#include "common/index_workarounds.hpp"
 #include "hand_skeleton.hpp"
 #include "runtime/mapped_input.hpp"
 #include "runtime/covered_legs.hpp"
@@ -575,6 +576,10 @@ class Device : public ITrackedDeviceServerDriver {
   }
   // The thumbstick deadzone the hand skeleton's thumb honours (SteamVR's, ApplyThumbDeadzone):
   // set by the provider, read wherever the skeleton is updated.
+  lh::IndexWorkarounds indexRepairs;
+  bool IsIndexController() const {
+    return info_.role == lh::DeviceRole::Controller && info_.controllerType == lh::ControllerType::Index;
+  }
   void SetStickDeadzone(float radius) { stickDeadzone_.store(radius); }
   bool MatchesHaptic(const VREvent_t& event) const {
     return active_ && lh::openvr::MatchesHaptic(event, id_, container_, haptic_);
@@ -1257,10 +1262,13 @@ class Device : public ITrackedDeviceServerDriver {
       in.fingerMiddle = in.fingerRing = in.fingerPinky = in.gripClick ? 1.f : 0.f;
       in.gripForce = in.gripClick ? 0.3f : 0.f;
     }
+    // The experimental tracking path can refresh input between controller reports.
+    if (IsIndexController()) indexRepairs.RepairTouches(in);
     for (auto [skeleton, handle] : {std::pair{&skeleton_, skeletonHandle_}, std::pair{&skeletonOther_, skeletonOtherHandle_}}) {
       if (!handle) continue;
       if (const auto q = HeadOrientation()) skeleton->SetOrientation(*q);
-      skeleton->SetStickDeadzone(stickDeadzone_.load());
+      skeleton->SetStickDeadzone(IsIndexController() && indexRepairs.stickDeadzone >= 0
+                                     ? indexRepairs.stickDeadzone : stickDeadzone_.load());
       // A wand has no finger sensors: always the stock hand.
       skeleton->SetExperimental(g_experimentalFingers && info_.controllerType == lh::ControllerType::Index);
       skeleton->Update(in, dt);
@@ -1280,6 +1288,7 @@ class Device : public ITrackedDeviceServerDriver {
     lh::ControllerInput named = raw;
     if (info_.controllerType == lh::ControllerType::Mapped)
       lh::runtime::MappedToControllerInput(mapped_, raw.mapped, &named);
+    if (IsIndexController()) indexRepairs.Apply(named);
     const lh::ControllerInput& s = named;
     if (active_ && info_.role == lh::DeviceRole::Controller &&
         (s.systemClick || s.aClick || s.bClick || s.triggerClick || s.thumbstickClick || s.trackpadClick ||
@@ -1298,7 +1307,7 @@ class Device : public ITrackedDeviceServerDriver {
     const double grip = std::max(curl, s.gripForce);
     const double values[InputCount] = {
         double(s.systemClick), double(s.systemTouch), double(s.aClick), double(s.aTouch), double(s.bClick),
-        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > 0.7),
+        double(s.bTouch), double(s.triggerClick), double(s.triggerTouch), s.trigger, double(curl > (IsIndexController() ? indexRepairs.gripTouchPct / 100. : 0.7)),
         grip, s.gripForce, double(s.thumbstickClick), double(s.thumbstickTouch), s.thumbstickX, s.thumbstickY,
         double(s.trackpadTouch), s.trackpadX, s.trackpadY, s.trackpadForce, s.fingerIndex, s.fingerMiddle,
         s.fingerRing, s.fingerPinky, double(s.trackpadClick), double(s.gripClick), double(s.menuClick)};
@@ -1988,6 +1997,10 @@ class Provider : public IServerTrackedDeviceProvider {
           if (!d->IsRepeater()) d->SetUpdateWarning(old.count(serial) > 0);   // (a repeater sets its own)
         }
       }
+      if (now - lastIndexRead_ >= .05) {
+        lastIndexRead_ = now;
+        g_telemetry.indexDiagnostics = session_->FingerDiagnostics();
+      }
       if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
         lastTuning_ = now;
         ApplyTuning(false);
@@ -2089,6 +2102,7 @@ class Provider : public IServerTrackedDeviceProvider {
   void Add(DeviceStatic info, ETrackedDeviceClass cls) {
     if (info.hostSerial.empty()) info.hostSerial = info.serial;
     auto device = std::make_unique<Device>(info);
+    if (auto it = indexProfiles_.find(info.serial); it != indexProfiles_.end()) device->indexRepairs = it->second;
     device->SetStickDeadzone(thumbDeadzone_);
     Device* raw = device.get();
     devices_[info.serial] = std::move(device);
@@ -2812,6 +2826,33 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "updateRadio") {
       return session_->StartRadioUpdate(text("receiver")) || (*error = "no receiver " + text("receiver"), false);
     }
+    if (cmd == "fingerDiag" || cmd == "setIndexWorkarounds") {
+      const auto it = devices_.find(serial);
+      if (serial.empty() || it == devices_.end() || !it->second->IsIndexController() || replay_) {
+        *error = "select a live Index controller";
+        return false;
+      }
+      if (cmd == "fingerDiag") return session_->SetFingerDiagnosticMode(serial, text("mode"), error);
+      if (!j.contains("profile") || !j["profile"].is_object()) {
+        *error = "missing Index workarounds";
+        return false;
+      }
+      const auto profile = lh::IndexWorkarounds::FromJson(j["profile"]);
+      if (!UpdateSettings([&](nlohmann::json& settings) {
+        auto& all = settings["indexWorkarounds"];
+        if (!all.is_object()) all = nlohmann::json::object();
+        if (profile == lh::IndexWorkarounds{}) {
+          all.erase(serial);
+          if (settings.contains("fingerCalibration") && settings["fingerCalibration"].contains(serial))
+            all[serial] = nlohmann::json::object();
+          if (all.empty()) settings.erase("indexWorkarounds");
+        } else all[serial] = profile.ToJson();
+        return true;
+      })) { *error = "couldn't save " + SettingsPath(); return false; }
+      ApplyTuning(false);
+      PublishSettings();
+      return true;
+    }
     *error = "unknown command " + cmd;
     return false;
   }
@@ -3272,6 +3313,14 @@ class Provider : public IServerTrackedDeviceProvider {
     applied_["mixedLightScout"] = mixed.scout;
     applied_["mixedLightPreferLh2"] = mixed.preferLh2;
     applied_["mixedLightRotorReference"] = mixed.rotorReference;
+    indexProfiles_ = lh::IndexWorkarounds::ParseAll(f);
+    auto& profiles = applied_["indexWorkarounds"] = nlohmann::json::object();
+    for (const auto& [id, profile] : indexProfiles_) profiles[id] = profile.ToJson();
+    for (auto& [id, device] : devices_) {
+      const auto it = indexProfiles_.find(id);
+      device->indexRepairs = it == indexProfiles_.end() ? lh::IndexWorkarounds{} : it->second;
+    }
+    g_telemetry.indexProfiles = indexProfiles_;
     ApplyThumbDeadzone();
     // Doorman Dongle channel blacklist / whitelist (settings.json "doormanChannels"): picked up within a second.
     const lh::DoormanChannelPolicy channelPolicy = lh::doorman_channels::ParsePolicy(f);
@@ -3500,6 +3549,8 @@ class Provider : public IServerTrackedDeviceProvider {
       hostHeadSent_ = false;
     }
   }
+  lh::IndexWorkarounds::Profiles indexProfiles_;
+  double lastIndexRead_ = -1e300;
   float thumbDeadzone_ = 0;
   void ApplyThumbDeadzone() {
     float dz = 0;

@@ -27,6 +27,26 @@ struct Coverage { std::string base; int frames = 0; double sensors = 0; };
 struct Device {
   std::string serial, role, model, hand, state, primary, name;
   bool connected = false, enabled = true, charging = false, valid = false, imuDisabled = false, holdCovered = true;
+  bool indexController = false;
+  struct Input {
+    bool present = false;
+    std::array<double, 4> rawFingers{};  // index, middle, ring, pinky (0..1 from hardware)
+    std::array<double, 4> fingers{};     // after sensor workarounds
+    double trigger = 0, rawGripForce = 0, gripForce = 0, gripValue = 0, padForce = 0;
+    bool gripTouch = false;
+    int gesture = 0;
+    double stickTravel = 0;
+    std::array<double, 2> stick{}, pad{};
+    int rawTouches = 0, touches = 0, clicks = 0;  // bit0=trigger, 1=stick, 2=pad, 3=a, 4=b, 5=system
+  } input;
+  struct FingerDiag {
+    bool present = false, active = false, haveAdc = false;
+    std::string mode = "off";
+    double age = -1.0;
+    uint64_t frames = 0;
+    std::array<int, 42> pads{};
+    int triggerAdc = 0, fsrTopAdc = 0, fsrGripAdc = 0, stickRawX = 0, stickRawY = 0;
+  } fingerDiag;
   std::optional<int> battery;
   double holdLeft = 0;  // s left of a covered hold
   std::array<double, 3> p{}, v{};

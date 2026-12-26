@@ -3,6 +3,7 @@
 // and log it streams, and commands for settings and actions.
 #pragma once
 #include <set>
+#include "common/index_workarounds.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -49,7 +50,7 @@ class Ui {
   void SaveSettings() const;
 
  private:
-  enum class Page { Overview, Devices, Estimation, Bases, Dongles, Map, Settings, Debug, About };
+  enum class Page { IndexDiagnostics, Overview, Devices, Estimation, Bases, Dongles, Map, Settings, Debug, About };
   void Sidebar(float height);
   void Overview();
   void Devices();
@@ -99,6 +100,27 @@ class Ui {
   double interferenceTold_ = -1e9, interferenceT_ = -1;
   std::vector<std::string> alerts_;
   void Map();
+  void IndexDiagnostics();
+  void PollFingerDiag(double now);
+  std::string selectedFingerDevice_;
+
+  bool fingerDiagEnabled_ = false;
+  double fingerMapLastChange_ = 0;
+  uint64_t fingerMapFrames_ = 0;
+  bool fingerMapReceived_ = false;
+  std::string fingerDiagMode_ = "norm";
+  bool fingerFlipGrip_ = false;
+  std::string fingerDiagLeasedSerial_, fingerDiagLeasedMode_ = "off";
+  double fingerDiagNextLease_ = 0;
+  std::string repairSerial_;
+  lh::IndexWorkarounds repairDraft_;
+  struct RepairSave {
+    lh::IndexWorkarounds profile;
+    uint64_t id;
+    double deadline;
+    bool accepted = false;
+  };
+  std::map<std::string, RepairSave> repairSaves_;
   void SettingsPage();
   void Debug();
   void About();

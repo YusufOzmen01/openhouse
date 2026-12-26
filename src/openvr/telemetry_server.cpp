@@ -1,3 +1,4 @@
+#include <cmath>
 #include "telemetry_server.hpp"
 
 #include <chrono>
@@ -138,7 +139,62 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     json inFilter = json::array();
     for (uint32_t b : pose.bases) inFilter.push_back(BaseName(b));
     const auto battery = u ? u->batteryPercent : d.info.batteryPercent;
-    devices.push_back({{"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
+    json dev = json::object();
+    if (d.info.role == DeviceRole::Controller && d.info.controllerType == ControllerType::Index) dev["index"] = true;
+    const auto& optInput = (u && u->input) ? u->input : d.input;
+    if (d.info.role == DeviceRole::Controller && d.info.controllerType == ControllerType::Index && optInput) {
+      const ControllerInput& raw = *optInput;
+      ControllerInput c = raw;
+      const auto profile = indexProfiles.find(d.info.serial);
+      const auto repairs = profile == indexProfiles.end() ? lh::IndexWorkarounds{} : profile->second;
+      const auto gesture = repairs.Apply(c);
+      const double curl = (c.fingerMiddle + c.fingerRing + c.fingerPinky) / 3.0;
+      const double gripThreshold = repairs.gripTouchPct / 100.;
+      auto touchBits = [](const ControllerInput& in) {
+        return int(in.triggerTouch) | (int(in.thumbstickTouch) << 1) | (int(in.trackpadTouch) << 2) |
+               (int(in.aTouch) << 3) | (int(in.bTouch) << 4) | (int(in.systemTouch) << 5);
+      };
+      const int clicks = int(c.triggerClick) | (int(c.thumbstickClick) << 1) | (int(c.trackpadClick) << 2) |
+                         (int(c.aClick) << 3) | (int(c.bClick) << 4) | (int(c.systemClick) << 5);
+      dev["input"] = {
+          {"gesture", int(gesture)},
+          {"rawFingers", json::array({raw.fingerIndex, raw.fingerMiddle, raw.fingerRing, raw.fingerPinky})},
+          {"fingers", json::array({c.fingerIndex, c.fingerMiddle, c.fingerRing, c.fingerPinky})},
+          {"trigger", c.trigger},
+          {"rawGripForce", raw.gripForce},
+          {"gripForce", c.gripForce},
+          {"gripValue", std::max(curl, c.gripForce)},
+          {"gripTouch", curl > gripThreshold},
+          {"padForce", c.trackpadForce},
+          {"stickTravel", std::hypot(raw.thumbstickX, raw.thumbstickY)},
+          {"stick", json::array({c.thumbstickX, c.thumbstickY})},
+          {"pad", json::array({c.trackpadX, c.trackpadY})},
+          {"rawTouches", touchBits(raw)},
+          {"touches", touchBits(c)},
+          {"clicks", clicks},
+      };
+    }
+    if (const auto diagIt = indexDiagnostics.find(d.info.serial); diagIt != indexDiagnostics.end()) {
+      const FingerDiagState& fg = diagIt->second;
+      if (fg.mode != "off" || fg.active || fg.frames > 0) {
+        json pads = json::array();
+        for (int v : fg.pads) pads.push_back(v);
+        dev["fingerDiag"] = {
+            {"mode", fg.mode},
+            {"active", fg.active},
+            {"age", fg.updatedAt > 0.0 && time >= fg.updatedAt ? time - fg.updatedAt : -1.0},
+            {"frames", fg.frames},
+            {"pads", std::move(pads)},
+            {"haveAdc", fg.haveControllerAdc},
+            {"triggerAdc", fg.triggerAdc},
+            {"fsrTopAdc", fg.fsrTopAdc},
+            {"fsrGripAdc", fg.fsrGripAdc},
+            {"stickRaw", json::array({fg.stickRawX, fg.stickRawY})},
+
+        };
+      }
+    }
+    devices.push_back({{"indexSensors", std::move(dev)}, {"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
                        {"hand", d.info.controllerRole}, {"connected", u ? u->connected : d.info.connected},
                        {"enabled", d.info.enabled}, {"imuDisabled", d.info.imuDisabled}, {"holdCovered", d.info.holdCovered}, {"battery", battery ? json(*battery) : json(nullptr)},
                        {"charging", u ? u->charging : d.info.charging}, {"state", StateName(pose.state)},

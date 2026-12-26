@@ -104,6 +104,20 @@ struct ControllerInput {
   std::vector<uint8_t> mapped;
 };
 
+// Live hardware capacitive & ADC diagnostic snapshot polled over feature 0x21 when requested.
+struct FingerDiagState {
+  std::string mode = "off";   // "off", "norm", "cal", "raw"
+  bool active = false;        // true while receiving 0x21 data from the controller
+  double updatedAt = 0.0;     // host monotonic time of the newest 42-pad frame
+  uint64_t frames = 0;        // total 42-pad frames parsed in this session
+  std::array<int, 42> pads{}; // latest 42 channel readings in `mode`
+  bool haveControllerAdc = false;
+  int triggerAdc = 0;
+  int fsrTopAdc = 0;
+  int fsrGripAdc = 0;
+  int stickRawX = 0, stickRawY = 0;
+};
+
 // Which controller a Controller is (from its config); decides its inputs and profile.
 // Mapped: any other maker's controller whose firmware sends "mapped input" (config
 // firmware_config.mapped_input), e.g. Shiftall's FlipVR: its own input profile names
@@ -472,6 +486,15 @@ class Session {
   virtual void SetBaseBluetooth(const std::string& serial, const std::string& name, const std::string& id) {
     (void)serial; (void)name; (void)id;
   }
+
+  // Live Index controller 42-pad capacitive & ADC diagnostics over feature 0x21 (opt-in lease:
+  // expires automatically after a few seconds without refresh, toggling debug output back off).
+  virtual bool SetFingerDiagnosticMode(const std::string& serial, const std::string& mode, std::string* error = nullptr) {
+    (void)serial; (void)mode;
+    if (error) *error = "finger diagnostics unavailable";
+    return false;
+  }
+  virtual std::map<std::string, FingerDiagState> FingerDiagnostics() const { return {}; }
 };
 
 }  // namespace lh
