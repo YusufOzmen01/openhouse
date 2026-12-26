@@ -77,7 +77,7 @@ Source of truth: `doorman/common/doorman_link.h` (air format, constants) and
 POLL  [01][slot][flags: ack 0-2, dseq 3, down 4][cycle][mask lo][mask hi][period/50us][max resp][frames]
 RESP  [02][slot][flags: seq 0-2, dack 3][rssi -dBm][missed u8][crc_err u8][frames]
 JOIN  [03][net base x4][flags: pairing 0][assign id x8][assign slot]
-JREQ  [04][device id x8][flags]
+JREQ  [04][device id x8][flags: pairing 0, CRC-8 1, batches 2, wide batches 3, standby 4]
 NEED  [06][sat id][next cycle][mask lo][mask hi][period/50us][us to next start u16][listen u16][wanted u16][max len][flags][seqs]
 SREP  [07][sat id][cycle][heard u16][-dBm per heard slot][records: [slot | 0x80 if older][n][RESP]...]
 frames = repeated [len][frame]
@@ -313,6 +313,7 @@ and `doorman_link.py`. Older two-interface firmware isn't supported.
 | 0x4C | converter per slot (0x0058+) `[slot][0 the 0x10 switch / 1 off / 2 on, 0xFF keeps]` or `[0xFF]` reads -> `[each slot's setting]`; status 2 for a bad slot or value. RAM only. The dongle sends each radio the switches with its slot's own converter setting, again at every rejoin or reboot of the radio. The setting moves with its device to another slot and is cleared when a device is forgotten or another device takes the slot. A radio's own change through air 'W' [6] is put back to the dongle's setting |
 | 0x4D | keep LED always on (0x0059+) `[0 auto-dim / 1 always on / 0xFF reads]` -> `[always_on]`. Off by default (60 s auto-dim when idle). On: disables the 60 s LED auto-dim. Kept in flash with the pairings (role page flags byte, `ROLE_F_LED_ALWAYS`) |
 | 0x4E | compatibility mode (0x005A+) `[0 off / 1 on / 0xFF reads]` -> `[stored][USB mode now: 0 full, 1 compatibility, 2 fail-safe][slots live][fail-safe reason: 0 none, 1 reset after being configured, 2 never configured]`. On: 4 slots and 2 USB interfaces (3 endpoints) for hubs shared by several radios; slots 5-10 keep their pairings but take no device. A change is stored (`ROLE_F_COMPAT`) and restarts the dongle. The fail-safe (interface 0 only) comes on by itself after the host tried 3 times within 2 min (a bus reset after being configured, or two without), only while a host sent a command in the last 5 min; it's in RAM and lasts until a restart |
+| 0x4F | standby (0x005E+, below) `[slot][1 sleep / 2 wake / else reads]` -> `[0 off / 1 on / 2 standby][waking]`; status 2: nothing paired on that slot. `dongle.py standby SLOT [sleep\|wake]` |
 
 Pairing list (dongle 0x003B+): up to 64 devices paired, the 10 slots each bound to one. A device keeps its slot. A
 paired device without one (a spare) takes a free slot, else the slot whose device has been off longest (3 s at
@@ -439,6 +440,26 @@ cmd 0x43 (0x0035): a command for repeater [id] `[id][n][n bytes: cmd seq args]` 
 seqs as `[seq][n][bytes]`; the repeater runs it in its main loop (only 0x01 and the bank commands 0x40-0x42) and
 answers in an SREP record `[0x7E][n+1][seq][reply]`. Used for wireless repeater updates; a repeater also on USB is
 updated over USB.
+
+## Standby (dongle 0x005E, radio 0x0A00002F)
+
+A device sleeps until its own dongle, its button or USB power wakes it. Only for a Tracker 1.0 whose main MCU runs our
+own firmware (not in this repo). HTC's main firmware ignores the question, so nothing happens there; the Index
+family's radio doesn't have it yet.
+
+* Sleep (cmd 0x4F 1): the dongle sends air op `s`, the radio asks the main MCU with the SPI frame `z`. It answers
+  `z` 1 as its last frame and both sleep, or `z` 0 if it can't (on USB power, a radio update open).
+* Asleep, the radio listens for up to 30 ms every 2 s for a JOIN of its own dongle (by net base) and answers it with a
+  JREQ carrying `DML_JF_STANDBY` (0x10). The dongle shows the slot in standby for 7 s after each, and assigns nothing.
+  A restarted dongle knows it again after the next one.
+* Wake (cmd 0x4F 2): the dongle's JOINs without an assignment carry `DML_JF_STANDBY` and the slots to wake as a u16
+  mask in [6..7], until the device joins as usual. It's kept in RAM and only sent for slots heard in standby.
+* Nothing here is signed: the net base keeps other dongles out, not someone imitating the dongle.
+* Not done: the host side (cmd 0x25 gives a slot in standby as not active, like one that's off). Not tested with repeaters
+  or several dongles in step.
+
+Measured on a Tracker 1.0 (2026-12-26): 0.8-0.9 mA in standby against 58-60 mA tracking one station; on again
+2.0-2.4 s after the command (13 of 13, two trackers). Waking by radio and by button tested, by USB and after hours asleep not yet.
 
 ## Low latency (dongle 0x0051, radios 0x6A000035 / 0x0A000028)
 

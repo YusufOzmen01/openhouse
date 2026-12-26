@@ -365,6 +365,9 @@ static void load_reply_and_release(void)
 static void link_from_lpc(const uint8_t *f, uint8_t n);   /* below */
 static void addr_check(void);
 static int link_safe_request, link_sleep;
+#ifndef DML_IDX
+static uint8_t standby;
+#endif
 /* survives resets (not power-off): what the main MCU sent around the last boots, read with air 'X' */
 #ifdef DML_DIAG
 static void dg_boot(void)
@@ -637,6 +640,9 @@ static void handle_lpc_frame(const uint8_t *f, uint32_t n)
 #endif
     if (n >= 6 && memcmp(f, "\\RESET", 6) == 0) reset_now();
     return;
+#ifndef DML_IDX
+  case 'z': standby = n >= 2 && f[1] == 1 && !stg_open; return;   /* its answer to our 'z': it goes to standby */
+#endif
   case 'O':                                                /* ours: 'O' 'S' = stay in safe mode */
     if (n >= 2 && f[1] == 'S') link_safe_request = 1;
     reply2('O', (uint8_t)(safe_mode | link_safe_request << 1));
@@ -1604,7 +1610,8 @@ static void auth_air(const uint8_t *f, uint8_t n)          /* the exchange's fra
 }
 __attribute__((noipa)) static void auth_tick(void)
 {
-  if (!nonce_pool_ok) { rng_bytes(nonce_pool, 8); nonce_pool_ok = 1; }
+  /* not while joined: it takes ~5 ms on an nRF51, which missed the first POLL and lost the hops */
+  if (!nonce_pool_ok && !joined) { rng_bytes(nonce_pool, 8); nonce_pool_ok = 1; }
   if (AU->commit_due) { AU->commit_due = 0; key_store(); AU->pair_joined = 0; AU->n_due = 1; }
   if (AU->confirm_due) { AU->confirm_due = 0; if (AU->keyed && !AU->confirmed) { key_confirm(); AU->confirmed = 1; } }
   if (AU->rejected && joined && now_us() - AU->rej_us > 1000000u) { AU->rej_us = now_us(); AU->n_due = 1; }
@@ -1991,6 +1998,9 @@ __attribute__((noipa)) static void air_update(const uint8_t *f, uint8_t n)   /* 
     else r[2] = (!stg_air && stg_air_done && memcmp(f + 2, stg_air_sig, 16) == 0 &&   /* the resend of one that */
                  *(volatile uint32_t *)(STAGE_BASE + HDR_MARK) == MARK_INSTALL) ? 0 : 1;   /* committed: still is */
     stg_air = 0; air_reply(r, 3); return;
+#ifndef DML_IDX
+  case 's': { const uint8_t z = 'z'; reply_push(&z, 1); return; }   /* standby: ask the main MCU, stock ignores it */
+#endif
   case 'R': r[2] = 0; air_reply(r, 3); air_reset_at = now_us() + 300000u; if (!air_reset_at) air_reset_at = 1; return;
   }
 }
@@ -2436,6 +2446,71 @@ static void idle_setup(void) {}
 static void idle_wait(void) {}
 #endif
 
+#ifndef DML_IDX
+/* ---------------- standby (Tracker 1.0) ---------------- */
+/* Asked by the dongle (air 's') and agreed by the main MCU ('z' 1), both sleep. Every 2 s the radio listens for one
+   JOIN of its own dongle and answers it with DML_JF_STANDBY. Woken by that JOIN, or by the main MCU (CSN low): it
+   pulls MISO low to wake the main MCU and restarts. */
+#define STBY_LISTEN_US 30000u
+static int standby_listen(void)                            /* 1: wake up */
+{
+  int wake = 0;
+  timer_init(); radio_setup();
+  set_addr(DML_JOIN_BASE, DML_JOIN_PREFIX);
+  cur_ch = DML_JOIN_CHANNEL;
+  jreq[0] = DML_JREQ_LEN; jreq[1] = DML_JREQ; jreq[10] = DML_JF_MINE | DML_JF_STANDBY;
+  const uint32_t t = now_us();
+  arm_rx(1);
+  while (now_us() - t < STBY_LISTEN_US) {
+    addr_check();
+    if (!NRF_RADIO->EVENTS_DISABLED) continue;
+    NRF_RADIO->EVENTS_DISABLED = 0;
+    NRF_RADIO->SHORTS = RADIO_SHORTS_READY_START_Msk | RADIO_SHORTS_END_DISABLE_Msk;
+    const uint8_t *p = pkt_rx + 1;
+    uint32_t base; memcpy(&base, p + 1, 4);
+    const int mine = NRF_RADIO->CRCSTATUS && pkt_rx[0] >= DML_JOIN_LEN && p[0] == DML_JOIN && base == net_base;
+    if (mine && (p[5] & DML_JF_STANDBY)) wake = ((p[6] | p[7] << 8) >> my_slot) & 1;
+    const uint32_t tx = now_us();
+    while (!NRF_RADIO->EVENTS_DISABLED && now_us() - tx < 1000u) {}   /* our answer */
+    if (mine) break;
+    arm_rx(1);
+  }
+  radio_stop();
+  NRF_TIMER0->TASKS_STOP = 1; NRF_TIMER0->TASKS_SHUTDOWN = 1;
+  NRF_CLOCK->TASKS_HFCLKSTOP = 1;
+  return wake;
+}
+static __attribute__((noinline)) void standby_run(void)
+{
+  uint32_t t = now_us();
+  while (now_us() - t < 50000u) {}                         /* the main MCU gets quiet */
+  radio_stop();
+  joined = 0;
+  NRF_SPIS1->ENABLE = 0;
+  for (int i = 0; i < 3; i++) NRF_GPIO->PIN_CNF[i] = 2;
+  NRF_GPIO->PIN_CNF[3] = 3u << 2 | 3u << 16;               /* CSN: pull-up, sense low */
+  NVIC->ICER[0] = 0xFFFFFFFFu;                             /* no handlers: pending interrupts only end the WFE */
+  SCB->SCR |= SCB_SCR_SEVONPEND_Msk;
+  NRF_GPIOTE->EVENTS_PORT = 0; NRF_GPIOTE->INTENSET = GPIOTE_INTENSET_PORT_Msk;
+  NRF_CLOCK->TASKS_LFCLKSTART = 1;                         /* (the watchdog runs on it already) */
+  NRF_RTC1->PRESCALER = 0; NRF_RTC1->CC[0] = 2u * 32768u; NRF_RTC1->INTENSET = RTC_INTENSET_COMPARE0_Msk;
+  for (;;) {
+    wdt_feed();
+    if (standby_listen()) break;
+    NRF_RTC1->EVENTS_COMPARE[0] = 0; NRF_RTC1->TASKS_CLEAR = 1; NRF_RTC1->TASKS_START = 1;
+    NVIC_ClearPendingIRQ(RTC1_IRQn); NVIC_ClearPendingIRQ(GPIOTE_IRQn);
+    while (!NRF_RTC1->EVENTS_COMPARE[0] && !NRF_GPIOTE->EVENTS_PORT) __WFE();
+    NRF_RTC1->TASKS_STOP = 1;
+    if (NRF_GPIOTE->EVENTS_PORT) break;
+  }
+  NRF_GPIO->OUTCLR = 1u << 1; NRF_GPIO->PIN_CNF[1] = 3;    /* MISO low */
+  timer_init();
+  t = now_us(); while (now_us() - t < 5000u) {}
+  boot_stable();
+  reset_now();
+}
+#endif
+
 int main(void)
 {
 #ifdef DML_IDX
@@ -2518,6 +2593,9 @@ int main(void)
 #endif
 #endif
     if (air_reset_at && (int32_t)(now_us() - air_reset_at) > 0) reset_now();
+#ifndef DML_IDX
+    if (standby) standby_run();
+#endif
     if (boot_rec.quick_boots && now_us() - t0 > 5000000) boot_stable();
 #if defined(DML_IDX) && !defined(DML_FAKE)
     if (now_us() - t0 > 10000000) staging_scrub();

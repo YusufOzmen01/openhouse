@@ -46,7 +46,7 @@ updates.
 Over the air (downlink op `0xF0`, handled by the radio itself): `T` link timing (running totals: ADDRESS events,
 seen >100 / >200 us late, answers skipped, codec frames and us, max lateness, max encode; the ADDRESS time is
 captured by PPI channel 26 into TIMER0 CC[1]), `X` info, `Y` open, `Z [off u32][block]`,
-`[ sig`, `R` radio reset, `D` trace (DIAG). Used by `tools/air_update.py`.
+`[ sig`, `R` radio reset, `s` standby (Tracker 1.0, below), `D` trace (DIAG). Used by `tools/air_update.py`.
 `Z` answers `[status][staging offset u32]`: 0 taken, 2 nothing open (the radio restarted), 3 not its offset.
 
 A restart of the radio alone (air `R`, a watchdog or lockup) isn't seen by Valve's main firmware: it sets the radio up
@@ -74,6 +74,8 @@ radio with staging closed and empty means it hadn't committed. A 1.0 device fail
 * The SPI slave and updater are serviced first in every loop iteration.
 * The radio link starts 1 s after boot; **safe mode** (no link at all) after 3 quick watchdog/lockup
   resets in a row, or when the main MCU sends `O S`. A pin reset clears the count.
+  The nRF51 build counts every restart, so three air `R` within 5 s of each other do it too (a test script did):
+  turn the tracker off and on. Waking from standby doesn't count.
 * Watchdog 8 s, fed right before every deliberate reset so the bootloader gets the full period.
 * **Staging pre-clear** (Index): 10 s after boot, while idle, staging is erased one page per pass, and
   `Z` skips the erase when a page is already blank. Valve's main fw only waits ~120 ms per step; erasing
@@ -115,6 +117,14 @@ later). It's polled (`addr_check`), so nothing may block longer than that: the c
 (= `addr_check`) before every coded field. Before that, a coded frame took ~400 us (max 1.15 ms) on the
 Tracker 1.0's nRF51 and its loss was 16-25 % (83 % alone on a 2.15 ms cycle); after, 1.5-9 % and the
 worst lateness is ~70 us. The bit writer also writes a byte at a time (output unchanged, checked bit for bit).
+
+### Slow work right after a join (fixed in 0x0A00002F)
+The nonce for the next session (`link-keys.md`) was made in the main loop right after a join: ~5 ms on the nRF51's
+RNG, just when the first POLL came. The auto-TX shortcut then sent the POLL itself back, again and again, and each
+one overwrote the ADDRESS time in CC[1]. The radio took the POLL as two cycles later than it was, hopped two channels
+behind and heard nothing until it gave up after 1 s and joined again: 3.5-9 s to reconnect, now 1.4 s (4 of 4). The
+nonce is made only while unjoined now. A join that hears one POLL and then none is this kind of problem: look for
+something that holds up the loop. (Index family: same code, its RNG is faster; not measured.)
 
 ### Test load ('L', 0x6A000020 / 0x0A000011)
 Air op `'L' [kB/s]` (reply `[F0]['L'][kB/s]`): the radio sends filler `'Z'` frames up at that rate, as if
@@ -172,3 +182,12 @@ controller rebooted.
   good. The gap is now measured across missed polls too (`doorman/test/poll_gap_check.py`), and the receiver wakes no
   later than the cycle each POLL announces; try it again with air `W` before turning it back on.
 * `doorman/tools/wm3_power.py` samples the current, `wm3_console.py` runs console lines; both `--via doorman|watchman`.
+
+## Standby (Tracker 1.0, radio 0x0A00002F)
+The exchange with the dongle is in `protocol.md`. `standby_run()` never returns, it ends in a restart:
+* SPI slave, radio, TIMER0 and the crystal off; RTC1 (on the LFCLK the watchdog already uses) wakes it every 2 s to feed
+  the watchdog and listen (`standby_listen()`).
+* No interrupts here either: the NVIC stays off and SEVONPEND lets a pending RTC1 or GPIOTE event end the WFE.
+* The main MCU wakes it by pulling CSN low (GPIO sense). It wakes the main MCU by holding MISO low for 5 ms.
+* `boot_stable()` before the restart, so sleeping often doesn't end in safe mode.
+* The updater doesn't run in standby. The button, or turning the tracker off and on, gets it back.

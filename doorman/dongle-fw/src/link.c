@@ -1522,6 +1522,11 @@ static void sy_decide(int n, int sat)
   (void)n;
 }
 
+/* Standby (cmd 0x4F): when each slot's device last said it is in standby, and the slots to wake. */
+static uint32_t stby_ms[DML_SLOTS];
+static uint16_t stby_wake;
+static int stby_on(int k) { return stby_ms[k] && ms_ticks - stby_ms[k] < 7000u; }
+
 static void join_request(const uint8_t *r, int n);
 static void join_beacon(int timed)
 {
@@ -1537,7 +1542,12 @@ static void join_beacon(int timed)
       if (sl[assign_slot].batch == 2) p[5] |= DML_JF_BATCH32;
     }
   }
-  else { memset(p + 6, 0, 8); p[14] = 0xFF; }
+  else {
+    memset(p + 6, 0, 8); p[14] = 0xFF;
+    uint16_t w = 0;
+    for (int k = 0; k < DML_SLOTS; k++) if ((stby_wake >> k) & 1 && stby_on(k)) w |= (uint16_t)(1u << k);
+    if (w) { p[5] |= DML_JF_STANDBY; p[6] = (uint8_t)w; p[7] = (uint8_t)(w >> 8); }
+  }
   p[15] = (uint8_t)next_mask; p[16] = (uint8_t)(next_mask >> 8); p[17] = cycle; p[18] = (uint8_t)(period_us >= PERIOD_MAX_US ? 255 : period_us / 50);
   uint32_t since = 0, slot_start = 0;
   if (p[14] < DML_SLOTS) {                                  /* the assigned slot's place in this cycle */
@@ -1609,6 +1619,8 @@ static void join_request(const uint8_t *r, int n)
   view_push();
   int e = ent_find(id);
   int slot = e >= 0 && plist.e[e].slot < DML_SLOTS ? plist.e[e].slot : -1;
+  if (r[9] & DML_JF_STANDBY) { if (slot >= 0) stby_ms[slot] = ms_ticks | 1u; return; }
+  if (slot >= 0) { stby_ms[slot] = 0; stby_wake &= (uint16_t)~(1u << slot); }
   if (!pairing && pair_any && e < 0 && pair_target < DML_SLOTS && ms_ticks < pairing_until_ms) {
     pairing = 1; pair_any = 0;
   }
@@ -3338,6 +3350,14 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     }
     d[0] = (pairs.r.flags & ROLE_F_LED_ALWAYS) ? 1 : 0;
     return 1;
+  case 0x4F: {                                              /* (0x005E+) standby: [slot][1 sleep / 2 wake / else read] -> [0 off / 1 on / 2 standby][waking] */
+    static const uint8_t sleep[2] = { DML_AIR_UPD, 's' };
+    if (in[2] >= DML_SLOTS || !((pairs.used >> in[2]) & 1)) { *st = 2; return 1; }
+    if (in[3] == 1 && s->active) { stby_wake &= (uint16_t)~(1u << i); down_push(s, sleep, sizeof sleep); }
+    if (in[3] == 2 && !s->active) stby_wake |= (uint16_t)(1u << i);
+    d[0] = s->active ? 1 : stby_on(i) ? 2 : 0; d[1] = (stby_wake >> i) & 1;
+    return 1;
+  }
   case 0x4A:                                                /* low latency: [0 off / 1 on, 0xFF keeps] -> state, per slot state */
     if (in[2] != 0xFF) {
       if (in[2] > 1) { *st = 2; return 1; }

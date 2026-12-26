@@ -122,6 +122,7 @@ enum { DML_POLL = 0x01, DML_RESP = 0x02, DML_JOIN = 0x03, DML_JREQ = 0x04 };
 #define DML_JF_CHECK       0x02               /* JREQ: can add the codec CRC-8; JOIN: do (for the assigned id) */
 #define DML_JF_BATCH       0x04               /* JREQ: can send batches (doorman_lh2p.h); JOIN: do (for the assigned id) */
 #define DML_JF_BATCH32      0x08               /* with BATCH: wide batches, up to 32 frames (doorman_lh2p.h DMC_BATCH_W) */
+#define DML_JF_STANDBY     0x10               /* JREQ: in standby; JOIN: wake the slots in [6..7] (u16 mask, no assignment) */
 /* Repeater dongles: NEED / SREP (see above). */
 enum { DML_NEED = 0x06, DML_SREP = 0x07, DML_SREQ = 0x08, DML_SBYE = 0x09 };
 /* SBYE [type][repeater net base x4][main net base x4][sat id | 0x80 if set by hand, else 0]: a repeater leaving its
