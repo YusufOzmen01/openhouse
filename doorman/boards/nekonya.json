@@ -7,7 +7,7 @@
   "bootloader": "uf2",
   "led": {
     "pin": "P0.28",
-    "active_low": true,
+    "active_low": false,
     "rgb": [
       "P0.28",
       "P0.30",
