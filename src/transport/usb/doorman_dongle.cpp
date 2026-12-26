@@ -342,6 +342,7 @@ bool DoormanDongle::TakeOpened() {
   const uint8_t on = 1;
   Send(kCmdPacked, &on, 1);   // full stream reports; a dongle without it ignores the command and sends whole frames
   slotCount_ = 8;
+  sharesChannels_ = false;
   sentHome_ = -1;               // it may still have a home from before (until it's unplugged): told again
   haveSentTuning_ = false;
   chLogLastMask_ = 0; chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
@@ -1019,6 +1020,8 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     }
     std::lock_guard lock(channelsMutex_);
     channels_ = c;
+  } else if (r[0] == kCmdHome && r[2] == 0) {
+    sharesChannels_ = (r[9] | r[10]) != 0;   // the home in use: only firmware that shares says it
   } else if (r[0] == kCmdHome && r[2] != 0) {
     log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": home channels refused (status " + std::to_string(r[2]) + ")");
   } else if (r[0] == kCmdHopTuning && r[2] != 0) {

@@ -6,12 +6,7 @@
 namespace lh::usb {
 namespace {
 
-bool IsDefaultPolicy(const DoormanChannelPolicy& p) {
-  if (p.globalBlacklist != 0) return false;
-  for (const auto& [serial, rule] : p.dongles)
-    if (rule.mode != DoormanChannelPolicy::Mode::Auto) return false;
-  return true;
-}
+bool IsDefaultPolicy(const DoormanChannelPolicy& p) { return DoormanChannelsAutomatic(p); }
 
 // Split the set bits of `pool` (must have >= minHome bits) into `count` contiguous blocks. Disjoint
 // when `count * minHome <= popcount(pool)`; otherwise staggered overlapping blocks of size minHome

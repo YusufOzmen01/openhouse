@@ -839,12 +839,18 @@ void UsbTransport::PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDon
     DoormanDongle::ChannelReport report;
     if (d->TakeChannels(&report)) homePlanner_.Observe(d->Serial(), report.mask, report.loss, now);
   }
-  const std::vector<uint16_t> homes = homePlanner_.Homes(serials, now);
-  if (!homePlanner_.Change().empty()) Log(LogLevel::Info, "Doorman channels: %s\n", homePlanner_.Change().c_str());
+  // Dongles that share the channels out over the air do it better: they know those of other PCs too. Homes set here
+  // would take them out of it.
+  const bool shared = DoormanChannelsAutomatic(policy) &&
+                      std::all_of(open.begin(), open.end(), [](const DoormanDongle* d) { return d->SharesChannels(); });
+  const std::vector<uint16_t> homes = shared ? std::vector<uint16_t>(open.size(), 0xFFFF) : homePlanner_.Homes(serials, now);
+  if (!shared && !homePlanner_.Change().empty()) Log(LogLevel::Info, "Doorman channels: %s\n", homePlanner_.Change().c_str());
   for (size_t i = 0; i < open.size(); ++i) open[i]->SetHome(homes[i]);
   if (int(open.size()) != homesPlannedFor_) {
     homesPlannedFor_ = int(open.size());
-    if (open.size() > size_t(homePlanner_.HomesMax()))
+    if (shared) {
+      if (open.size() > 1) Log(LogLevel::Info, "%d Doorman Dongles: they share the radio channels out themselves\n", int(open.size()));
+    } else if (open.size() > size_t(homePlanner_.HomesMax()))
       Log(LogLevel::Warn, "%d Doorman Dongles: more than %d share radio channels, expect more lost packets\n",
           int(open.size()), homePlanner_.HomesMax());
     else if (open.size() > 1)

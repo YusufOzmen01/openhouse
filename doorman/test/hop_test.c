@@ -18,6 +18,7 @@
  *   9. Boot import from both legacy pairing pages keeps the slot data and repeater settings.
  *  10. A follower that missed a change of period, with the leader back on the old one: which phases its tail
  *      listens find without the retry scan (spare tails, sibling turns, probe turns), also while relaying.
+ *  12. A follower that stops hearing its leader keeps polling every device while it looks for it.
  *  11. In step with more devices than the shared count: no restart storm, every device polled in turn.
  *   hop_test            exit status 0 when every check passed */
 #include <stdio.h>
@@ -144,7 +145,9 @@ static void ref_eval(void)
 static void reset_all(uint32_t ms)
 {
   memset(chs, 0, sizeof chs); memset(rc, 0, sizeof rc);
-  mask = next_mask = 0xFFFF; home = 0xFFFF; home_set = 0; ch_eval_ms = 0; cycle = 0;
+  mask = next_mask = 0xFFFF; home = home_host = 0xFFFF; home_set = 0; ch_eval_ms = 0; cycle = 0;
+  sp_n = sp_cand = 0; sp_since_ms = sp_seen_ms = 0;
+  sy_on_ms = ms - 60000u; sy_near_ms = 0;                   /* on for a while */
   ch_cfg.bad = CH_BAD_PCT; ch_cfg.min_on = 0; ch_cfg.everywhere = CH_EVERYWHERE_PCT; ch_cfg.flags = 0;
   ref_mask = ref_next = 0xFFFF; ref_eval_ms = 0;
   ms_ticks = ms;
@@ -810,7 +813,7 @@ static void test_repeater_target(void)
 static void test_sync_cycle(void)
 {
   uint8_t beacon[DML_JOIN_LEN_S] = { DML_JOIN };
-  ms_ticks = 1000; link_on = 1; net_base = 1;
+  ms_ticks = 1000; link_on = 1; net_base = 1; sy_on_ms = ms_ticks - 60000u;
   sy_peer[0].base = 2; sy_peer[0].ms = ms_ticks;
   sy_need_slot = 799; sy_need_r8 = 0;
   sy_decide(5, 0);
@@ -841,6 +844,7 @@ static void test_sync_cycle(void)
         "rank-2 follower takes the beacon's tuple regardless of its own needs");
 }
 
+/* The long listen on its own (no short listens in this model: link_poll runs those, see test_sync_drought). */
 static uint32_t sync_missed_period(uint8_t slot8, uint8_t slots, uint8_t from, uint8_t to, unsigned *scans)
 {
   const uint32_t last_tail = 1000000;
@@ -895,7 +899,7 @@ static void test_sync_missed_period(void)
 {
   unsigned scans;
   const uint32_t legacy = sync_missed_period(250, 5, 100, 150, &scans);
-  CHECK(legacy && legacy <= 600000u && scans == 1,
+  CHECK(legacy && legacy <= (SYNC_BLOCK_MS + 100u) * 1000u && scans == 1,
         "single missed period change: recovered at %u us with %u scan(s)", legacy, scans);
   printf("  missed period change: reacquired after %u us with %u scan(s)\n", legacy, scans);
   sy_r8 = 100;
@@ -929,11 +933,13 @@ static void test_sync_missed_period(void)
   ms_ticks = 5092;
   CHECK(!sy_discover_due(5), "isolated missed beacon stays on the ordinary grid");
   ms_ticks = 5500;
-  CHECK(sy_discover_due(5), "500 ms without a beacon starts a recovery scan");
+  CHECK(!sy_discover_due(5), "500 ms without a beacon: only the short listens, no POLL held up");
+  ms_ticks = 5000 + SYNC_BLOCK_MS;
+  CHECK(sy_discover_due(5), "still none after SYNC_BLOCK_MS starts a recovery scan");
   sy_disc_ms = ms_ticks;
-  ms_ticks = 5999;
+  ms_ticks = 5499 + SYNC_BLOCK_MS;
   CHECK(!sy_discover_due(5), "a recovery scan waits 500 ms before retry");
-  ms_ticks = 6000;
+  ms_ticks = 5500 + SYNC_BLOCK_MS;
   CHECK(sy_discover_due(5) && !sy_discover_due(0), "retry only with active devices");
   sy_r8 = 255;
   CHECK(sy_discover_us() == 103000u, "recovery is capped at the largest legal beacon interval plus RX guard");
@@ -1174,6 +1180,8 @@ static void air_need(const uint8_t *p, int len, uint32_t start, uint32_t end)
   stub_ppi = ppi;
 }
 
+static uint32_t air_takes, air_jitter;                     /* a 187-byte exchange ends this long after its start (0: as short as it is), +- jitter;
+                                                              7 us less a byte asked for less: on the air and decoded */
 static int (*air_tracker_poll)(uint32_t, uint8_t, const uint8_t *);
 static void (*observe_air_join)(uint32_t, const uint8_t *);
 static unsigned air_join_compares;
@@ -1253,6 +1261,8 @@ static void repeater_air(void)
       memcpy(air_reply, reply, sizeof reply);
       air_reply_addr = end + 175u;
       air_reply_end = air_reply_addr + 4u * (3u + DML_RESP_HDR);
+      if (air_takes) air_reply_end = start + air_takes - 7u * (p[7] < 187 ? 187u - p[7] : 0u) +
+                                     (air_jitter ? (uint32_t)rand() % (2u * air_jitter) - air_jitter : 0u);
     }
   }
   if (!air_reply_end || (int32_t)(now - air_reply_addr) < 0) return;
@@ -1367,7 +1377,7 @@ static int follower_restart_resume(uint8_t from, uint8_t to, unsigned shift_beac
   const uint32_t start_ms = ms_ticks, heard_before = sy_hits0(), relayed = sats[0].sreps;
   const uint32_t period = shift_beacons ? old_period : new_period;
   uint32_t previous_poll = 0, max_gap = 0;
-  while (ms_ticks - start_ms < 700u) {
+  while (ms_ticks - start_ms < SYNC_LOST_MS - 100u) {       /* (the short listens, then the long one) */
     link_poll();
     uint32_t gap = air_launch - previous_poll;
     if (previous_poll && gap > max_gap) max_gap = gap;
@@ -1414,7 +1424,7 @@ static void test_follower_restart_phases(void)
       char *list = found ? tails : scan;
       sprintf(list + strlen(list), " %u", k);
     }
-    printf("  rank 2, slot %u -> %u us and back after k JOINs: tail listens find k =%s; the retry scan k =%s\n",
+    printf("  rank 2, slot %u -> %u us and back after k JOINs: short listens find k =%s; the long one k =%s\n",
            sweep[i].from * 8u, sweep[i].to * 8u, tails, scan);
   }
 
@@ -1480,6 +1490,391 @@ static void test_sibling_turn_recovery(void)
           open[i].misses, open[i].age, lead_us, open[i].lead_us);
   }
   air_sibling_tx = 0;
+}
+
+/* A follower that stops hearing its leader keeps polling (issue 305). It used to listen for the leader's JOIN in one
+   blocking piece after 500 ms, ~50 ms without a POLL to anyone, then restarted its cycle ("fell behind").
+   quiet_ms: the leader's JOINs don't arrive for this long. shift_us: its grid moved by this meanwhile. */
+static uint32_t drought_last[DML_SLOTS], drought_gap[DML_SLOTS];
+static int drought_answer(uint32_t start, uint8_t ch, const uint8_t *p)
+{
+  (void)ch;
+  const unsigned i = p[1];
+  if (i < DML_SLOTS) {
+    if (drought_last[i] && start - drought_last[i] > drought_gap[i]) drought_gap[i] = start - drought_last[i];
+    drought_last[i] = start;
+  }
+  return 1;
+}
+typedef struct { uint32_t gap, period, found_ms; unsigned behind, lost, blocked; int follows; } drought_t;
+static drought_t drought_run(int slots, unsigned quiet_ms, uint32_t shift_us)
+{
+  repeater_main(0, 0, slots);
+  const uint32_t root = 1, period = (uint32_t)slots * 59u * 8u + 700u;
+  uint8_t *join = air_sibling + 1;
+  memset(air_sibling, 0, sizeof air_sibling);
+  air_sibling[0] = DML_JOIN_LEN_S;
+  join[0] = DML_JOIN;
+  memcpy(join + 1, &root, sizeof root);
+  join[30] = DML_SYNC_F_LEAD; join[31] = 59; join[32] = (uint8_t)slots;
+  net_base = 2;
+  const uint32_t last = t_c - 700u;
+  sy_heard(join, DML_JOIN_LEN_S, last + TX_ADDR_US);
+  t_c -= period; cycle_len = period;
+  follower_beacon_interval = follower_steady_interval = SYNC_EVERY * period;
+  follower_steady_slot = 59; follower_revert_at = 0;
+  follower_beacon = last + shift_us + follower_beacon_interval;
+  while (follower_beacon - last < quiet_ms * 1000u) follower_beacon += follower_beacon_interval;
+  air_sibling_tx = follower_beacon;
+  radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+  memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+  sy_disc_ms = ms_ticks; sy_behind = sy_lost = 0;
+  const uint32_t start = ms_ticks, heard = sy_hits0();
+  uint32_t disc = sy_disc_ms;
+  drought_t r = { .period = period };
+  while (ms_ticks - start < 2300u) {
+    link_poll();
+    if (sy_disc_ms != disc) { disc = sy_disc_ms; r.blocked++; }
+    if (!r.found_ms && sy_hits0() != heard) r.found_ms = ms_ticks - start;
+    if (r.found_ms && ms_ticks - start > r.found_ms + 100u) break;
+  }
+  for (int i = 0; i < slots; i++) if (drought_gap[i] > r.gap) r.gap = drought_gap[i];
+  r.behind = sy_behind; r.lost = sy_lost; r.follows = sy_mode == SY_FOLLOW;
+  air_tracker_poll = NULL; air_sibling_tx = 0;
+  return r;
+}
+static void test_sync_drought(void)
+{
+  static const uint8_t counts[] = { 1, 2, 3, 4, 5, 8, 10 };
+  uint32_t worst = 0;
+  for (unsigned i = 0; i < sizeof counts; i++)
+    for (unsigned quiet = 600; quiet <= 1200; quiet += 300) {
+      const drought_t r = drought_run(counts[i], quiet, 0);
+      CHECK(r.follows && r.found_ms && !r.lost, "%u devices, leader quiet %u ms: found again", counts[i], quiet);
+      CHECK(!r.behind && !r.blocked && r.gap <= 4u * r.period,
+            "%u devices, leader quiet %u ms: keeps polling (longest gap %u us, cycle %u us, restarts %u, blocking listens %u)",
+            counts[i], quiet, r.gap, r.period, r.behind, r.blocked);
+      if (r.gap / r.period > worst) worst = r.gap / r.period;
+    }
+  /* The leader's grid moved: its JOINs fall anywhere in the follower's cycle. Short listens find most of them; the
+     blocking one is left for the rest, and nobody is lost. */
+  unsigned runs = 0, sliced = 0, found = 0;
+  for (unsigned i = 2; i < sizeof counts; i += 2) {
+    const uint32_t span = SYNC_EVERY * (counts[i] * 59u * 8u + 700u);
+    for (unsigned k = 1; k < 40; k++) {
+      const drought_t r = drought_run(counts[i], 0, span / 40u * k);
+      runs++; found += r.found_ms && r.follows && !r.lost; sliced += r.found_ms && !r.blocked && !r.behind;
+    }
+  }
+  CHECK(found == runs, "leader's grid moved: found again %u of %u times", found, runs);
+  CHECK(sliced * 100u >= runs * 85u, "leader's grid moved: without a blocking listen %u of %u times", sliced, runs);
+  printf("  leader quiet or moved: longest gap for a device %u cycles; moved grid found %u of %u, %u without a blocking listen\n",
+         worst, found, runs, sliced);
+}
+
+/* Back on the leader's grid once a JOIN of it was heard, also when the shared cycle is nearly as long as a POLL can
+   say (10 x 1200 us + 700, PERIOD_MAX_US 12750: two dongles with 8 and 10 trackers). The cycle was only ever made
+   longer, there by 50 us at a time: up to 3 s off the grid, missing every JOIN, until it was on its own again.
+   Returns the ms from the JOIN heard to the next one heard in the count-0 window (0: never). */
+static uint32_t realign_run(int slots, uint8_t slot8, uint32_t shift_us, uint32_t *gap)
+{
+  repeater_main(0, 0, slots);
+  const uint32_t root = 1, period = (uint32_t)slots * slot8 * 8u + 700u;
+  uint8_t *join = air_sibling + 1;
+  memset(air_sibling, 0, sizeof air_sibling);
+  air_sibling[0] = DML_JOIN_LEN_S;
+  join[0] = DML_JOIN;
+  memcpy(join + 1, &root, sizeof root);
+  join[30] = DML_SYNC_F_LEAD; join[31] = slot8; join[32] = (uint8_t)slots;
+  net_base = 2;
+  const uint32_t last = t_c - 700u;
+  sy_heard(join, DML_JOIN_LEN_S, last + shift_us + TX_ADDR_US);   /* the JOIN heard: shift_us off this one's grid */
+  t_c -= period; cycle_len = period;
+  follower_beacon_interval = follower_steady_interval = SYNC_EVERY * period;
+  follower_steady_slot = slot8; follower_revert_at = 0;
+  follower_beacon = last + shift_us + follower_beacon_interval;
+  air_sibling_tx = follower_beacon;
+  radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+  memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+  sy_disc_ms = ms_ticks; sy_behind = sy_lost = sy_win_ok = 0;
+  const uint32_t start = ms_ticks;
+  uint32_t at = 0;
+  while (!at && ms_ticks - start < 3000u) {
+    link_poll();
+    CHECK(period_us <= PERIOD_MAX_US, "realigning: a cycle of %u us, longer than a POLL can say", period_us);
+    if (sy_win_ok) at = ms_ticks - start;
+  }
+  *gap = 0;
+  for (int i = 0; i < slots; i++) if (drought_gap[i] > *gap) *gap = drought_gap[i];
+  air_tracker_poll = NULL; air_sibling_tx = 0;
+  return at;
+}
+static void test_sync_realign(void)
+{
+  static const struct { uint8_t slots, slot8; } grid[] = { { 3, 59 }, { 8, 59 }, { 8, 150 }, { 10, 118 }, { 10, 150 }, { 1, 150 }, { 2, 255 } };
+  for (unsigned g = 0; g < sizeof grid / sizeof *grid; g++) {
+    const uint32_t period = (uint32_t)grid[g].slots * grid[g].slot8 * 8u + 700u;
+    unsigned ok = 0; uint32_t worst = 0, gap, longest = 0;
+    for (unsigned k = 0; k < 50; k++) {
+      const uint32_t at = realign_run(grid[g].slots, grid[g].slot8, period * k / 50u, &gap);
+      ok += at && at <= 2u * SYNC_EVERY * period / 1000u + 5u;
+      if (!at) worst = 3000; else if (at > worst) worst = at;
+      if (gap > longest) longest = gap;
+    }
+    CHECK(ok == 50 && longest <= 4u * period, "%u x %u us: back on the leader's grid by its second JOIN %u of 50 times (worst %u ms, longest gap %u us)",
+          grid[g].slots, grid[g].slot8 * 8u, ok, worst, longest);
+    printf("  realign %2u x %4u us (cycle %5u): %u of 50 by the second JOIN, worst %u ms, longest gap %u us\n",
+           grid[g].slots, grid[g].slot8 * 8u, period, ok, worst, longest);
+  }
+}
+
+/* Dongles in step share the channels out over the air. count dongles, bases 1..count, each seen from its own side:
+   what the leader announces is taken from its real beacon byte. no_split: a bit per dongle that doesn't share. */
+static uint8_t split_flags(void)                          /* p[30], as join_beacon sends it */
+{
+  uint8_t f = sy_mode == SY_FOLLOW ? DML_SYNC_F_FOLLOW : sy_mode == SY_LEAD ? DML_SYNC_F_LEAD : 0;
+  pkt_tx[1 + 30] = 0;
+  run_radio_clock = 1; radio_step = repeater_air; sy_tail = stub_timer3.CC[0];
+  join_beacon(0);
+  CHECK((pkt_tx[1 + 30] & (DML_SYNC_F_FOLLOW | DML_SYNC_F_LEAD)) == f, "the beacon still says how it's in step");
+  return pkt_tx[1 + 30];
+}
+static void split_view(int me, int count, unsigned no_split, uint8_t lead_flags)
+{
+  repeater_main(0, 0, 3);
+  net_base = (uint32_t)me + 1u; sy_need_n = 3;
+  sy_root = 1; sy_mode = me ? SY_FOLLOW : SY_LEAD;
+  int k = 0;
+  for (int i = 0; i < count; i++) {
+    if (i == me || (me && i > me)) continue;               /* a follower doesn't hear those above it */
+    sy_peer[k].base = (uint32_t)i + 1u; sy_peer[k].ms = ms_ticks;
+    sy_peer[k].flags = i ? (uint8_t)(DML_SYNC_F_FOLLOW | ((no_split >> i) & 1 ? 0 : DML_SYNC_F_SPLIT)) : lead_flags;
+    k++;
+  }
+}
+static void test_home_split(void)
+{
+  for (int count = 2; count <= 8; count++)
+    for (unsigned no_split = 0; no_split < 1u << count; no_split++) {
+      if (no_split & 1) continue;                           /* (the leader not sharing: below) */
+      const int sharing = count - popc(no_split);
+      split_view(0, count, no_split, 0);
+      home_split(3);
+      const uint8_t lead = split_flags();
+      uint16_t all = 0; int took = 0, use[DML_NHOP] = { 0 };
+      for (int me = 0; me < count; me++) {
+        split_view(me, count, no_split, lead);
+        if ((no_split >> me) & 1) home_host = home = 0x0FF0;   /* its host set its channels */
+        home_split(3); ms_ticks += SPLIT_ON_MS - 1; home_split(3);
+        CHECK(home == ((no_split >> me) & 1 ? 0x0FF0 : 0xFFFF), "not before SPLIT_ON_MS");
+        ms_ticks += 1; home_split(3);
+        if ((no_split >> me) & 1) { CHECK(home == 0x0FF0, "channels set by the host stay"); continue; }
+        if (sharing < 2) { CHECK(home == 0xFFFF, "%d sharing: all 16", sharing); continue; }
+        CHECK(home_set && popc(home) >= HOME_MIN_SIZE && (sharing > DML_SPLIT_MAX || !(home & all)), "dongle %d of %d (%d share): %04x, its own channels", me, count, sharing, home);
+        all |= home; took++;
+        for (int c = 0; c < DML_NHOP; c++) use[c] += (home >> c) & 1;
+      }
+      if (sharing < 2) continue;
+      CHECK(took == sharing && all == 0xFFFF, "%d dongles take all 16 between them (%04x)", took, all);
+      for (int c = 0; c < DML_NHOP; c++) CHECK(use[c] <= (sharing > DML_SPLIT_MAX ? 2 : 1), "%d dongles: %d of them on one channel", sharing, use[c]);
+    }
+  /* an older leader, or one whose host set its channels: nobody shares */
+  split_view(1, 2, 0, DML_SYNC_F_LEAD);
+  home_split(3); ms_ticks += SPLIT_ON_MS; home_split(3);
+  CHECK(home == 0xFFFF, "a leader that doesn't share: all 16");
+  /* kept while sync drops out, given back when the other dongle is gone */
+  split_view(1, 2, 0, DML_SYNC_F_LEAD | DML_SYNC_F_SPLIT | 1u << DML_SYNC_N_SHIFT);
+  home_split(3); ms_ticks += SPLIT_ON_MS; home_split(3);
+  CHECK(home == 0xAAAA, "the follower of two: the odd channels (%04x)", home);
+  uint16_t h, m; cmd_home(0, &h, &m);
+  CHECK(h == 0xFFFF, "cmd 0x36 still answers what the host set");
+  home_set = 0; cmd_home(0xFFFF, NULL, NULL);
+  CHECK(home == 0xAAAA && !home_set, "all 16 set again (the driver, on every open): the share stays");
+  sy_mode = SY_ALONE; home_split(3); ms_ticks += SPLIT_HOLD_MS - 1; home_split(3);
+  CHECK(home == 0xAAAA, "the share is kept through a loss of sync");
+  ms_ticks += 1; home_split(3);
+  CHECK(home == 0xFFFF && home_set, "and given back after SPLIT_HOLD_MS");
+  cmd_home(0x00FF, NULL, NULL);
+  CHECK(home == 0x00FF, "the host's channels at once");
+  run_radio_clock = 0; radio_step = NULL; reset_all(100000);
+  printf("  channels shared between 2-8 dongles in step: apart up to 4, two on a channel at most up to 8, host settings kept\n");
+}
+
+/* A dongle behind its schedule still does its work while an exchange is on the air (USB here; decoding goes by the
+   same limit). It only did with time left before the next POLL, so once late it waited each answer out idle and
+   decoded after it: with ten busy devices 1583 us an exchange in 1200 us slots, never caught up again. */
+static unsigned late_calls; static uint32_t late_last;
+static void late_hook(void) { late_calls++; late_last = stub_timer3.CC[0]; }
+static void test_late_service(void)
+{
+  for (int late = 0; late < 2; late++) {
+    repeater_main(0, 0, 1);
+    air_slots = 0;                                          /* (every POLL answered) */
+    sl[0].ans_len = 187;                                    /* a busy device: its last answer was a full one */
+    idle_hook = late_hook; late_calls = 0;
+    const uint32_t t = stub_timer3.CC[0];
+    poll_one(0, cur_ch, t, 1, late ? t - 300u : t + 1200u); /* the next POLL: already due, or a slot away */
+    CHECK(late_calls > 10, "%s: USB served %u times while the exchange was on the air", late ? "late" : "in time", late_calls);
+  }
+  /* near the end of what the last answer took, no more: the next exchange isn't held up */
+  repeater_main(0, 0, 1);
+  air_slots = 1; pairs.used = 1;                            /* (this one gets no answer: the longest wait) */
+  sl[0].ans_len = 0; late_last = 0;
+  const uint32_t t = stub_timer3.CC[0];
+  poll_one(0, cur_ch, t, 1, t - 300u);
+  CHECK(!late_last || late_last - t < 400u, "late, a short answer expected: work stops in time (%u us)", late_last - t);
+  idle_hook = NULL;
+}
+
+/* Ten busy devices whose exchanges take a little longer than the shared slot can be (PERIOD_MAX_US): the lateness adds
+   up from cycle to cycle. The leader's beacons then went out too late for its followers' listen (600 us from the tail,
+   a JOIN takes 220), and a whole cycle was dropped at a time. Now the answers get shorter until the cycle fits. */
+static uint32_t full_us; static unsigned full_beacons, full_late; static uint32_t full_lag;
+static void full_join(uint32_t t, const uint8_t *pkt)
+{
+  if (pkt[1] != DML_JOIN) return;
+  const int32_t lag = (int32_t)(t - sy_tail);
+  full_beacons++;
+  if (lag > 350) full_late++;
+  if (lag > (int32_t)full_lag) full_lag = (uint32_t)lag;
+}
+static void test_full_cycle(void)
+{
+  static const uint16_t takes[] = { 1150, 1210, 1250, 1350, 1500 };
+  for (unsigned c = 0; c < sizeof takes / sizeof *takes; c++) {
+    repeater_main(0, 0, 10);
+    net_base = 1; air_slots = 0;
+    sy_peer[0].base = 2; sy_peer[0].flags = DML_SYNC_F_FOLLOW; sy_peer[0].slot8 = 150; sy_peer[0].n = 10;
+    for (int i = 0; i < 10; i++) sl[i].ans_len = 187;
+    full_us = air_takes = takes[c]; air_jitter = 200; resp_trim = trim_ok = 0; srand(1); full_beacons = full_late = 0; full_lag = 0;
+    air_tracker_poll = drought_answer; observe_air_join = full_join;
+    memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+    sy_behind = 0;
+    uint32_t before[10], least = ~0u, most = 0, gap = 0;
+    for (int i = 0; i < 10; i++) before[i] = sl[i].polls;
+    uint32_t t0 = stub_timer3.CC[0]; int settled = 0;
+    while (stub_timer3.CC[0] - t0 < 3000000u) {
+      if (!settled && stub_timer3.CC[0] - t0 > 1000000u) {   /* the first second: finding the size */
+        settled = 1; t0 = stub_timer3.CC[0]; full_beacons = full_late = 0; full_lag = 0; sy_behind = 0;
+        memset(drought_last, 0, sizeof drought_last); memset(drought_gap, 0, sizeof drought_gap);
+        for (int i = 0; i < 10; i++) before[i] = sl[i].polls;
+      }
+      ms_ticks = stub_timer3.CC[0] / 1000u; sy_peer[0].ms = ms_ticks;
+      for (int i = 0; i < 10; i++) sl[i].last_resp_ms = ms_ticks;
+      link_poll();
+    }
+    for (int i = 0; i < 10; i++) {
+      const uint32_t n = sl[i].polls - before[i];
+      if (n < least) least = n;
+      if (n > most) most = n;
+      if (drought_gap[i] > gap) gap = drought_gap[i];
+    }
+    CHECK(sy_mode == SY_LEAD && full_beacons > 20 && full_late * 10u <= full_beacons, "%u us an exchange: %u of %u beacons too late to be heard (worst %u us)", full_us, full_late, full_beacons, full_lag);
+    CHECK(!sy_behind, "%u us an exchange: %u cycles dropped whole", full_us, sy_behind);
+    CHECK(least * 100u >= most * 98u && least >= 3u * 76u && gap < 2u * 12750u, "%u us an exchange: every device polled every cycle (%u-%u POLLs, longest gap %u us)", full_us, least, most, gap);
+    printf("  10 devices, %u us an exchange in 1200 us slots: beacon at most %u us late (%u of %u too late), %u-%u polls/s each, %u cycles dropped, answers %u B\n",
+           full_us, full_lag, full_late, full_beacons, least / 3u, most / 3u, sy_behind, max_resp);
+  }
+  air_takes = air_jitter = 0; resp_trim = 0; air_tracker_poll = NULL; observe_air_join = NULL;
+}
+
+/* How long a dongle on its own takes to join a leader it has heard of. A leader's JOIN comes every 8 cycles (~100 ms
+   with ten devices), so a 22 ms listen catches about one in five: at one every 5 s that took ~25 s. */
+static void test_join_time(void)
+{
+  const uint32_t P = 10u * 150u * 8u + 700u;
+  uint32_t worst = 0, sum = 0; unsigned joined = 0;
+  for (unsigned k = 0; k < 30; k++) {
+    repeater_main(0, 0, 10);
+    const uint32_t root = 1; net_base = 2;
+    uint8_t *join = air_sibling + 1;
+    memset(air_sibling, 0, sizeof air_sibling);
+    air_sibling[0] = DML_JOIN_LEN_S; join[0] = DML_JOIN; memcpy(join + 1, &root, sizeof root);
+    sy_near_ms = 0; sy_lost = 0; sy_disc_ms = ms_ticks;
+    sy_heard(join, DML_JOIN_LEN_S, t_c);                    /* heard while it was on its own too: no leader yet */
+    CHECK(sy_mode == SY_ALONE, "a dongle on its own isn't followed");
+    join[30] = DML_SYNC_F_LEAD; join[31] = 150; join[32] = 10;
+    follower_steady_slot = 150; follower_revert_at = 0;
+    follower_beacon_interval = follower_steady_interval = SYNC_EVERY * P;
+    follower_beacon = t_c + 3000u + k * (SYNC_EVERY * P / 30u);
+    air_sibling_tx = follower_beacon;
+    radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+    const uint32_t start = ms_ticks;
+    while (sy_mode != SY_FOLLOW && ms_ticks - start < 30000u) link_poll();
+    const uint32_t took = ms_ticks - start;
+    joined += sy_mode == SY_FOLLOW; sum += took; if (took > worst) worst = took;
+    air_tracker_poll = NULL; air_sibling_tx = 0;
+  }
+  CHECK(joined == 30 && worst < 12000u && sum / 30u < 5000u, "joined %u of 30, on average after %u ms, at worst %u ms", joined, sum / 30u, worst);
+  printf("  joining a leader heard of: %u of 30, on average after %u ms, at worst %u ms\n", joined, sum / 30u, worst);
+  /* A dongle just started next to a leader it never heard: looks often too. */
+  sum = worst = 0; joined = 0;
+  for (unsigned k = 0; k < 30; k++) {
+    repeater_main(0, 0, 10);
+    const uint32_t root = 1; net_base = 2; sy_on_ms = 0; sy_lost = 0; sy_disc_ms = ms_ticks;
+    uint8_t *join = air_sibling + 1;
+    memset(air_sibling, 0, sizeof air_sibling);
+    air_sibling[0] = DML_JOIN_LEN_S; join[0] = DML_JOIN; memcpy(join + 1, &root, sizeof root);
+    join[30] = DML_SYNC_F_LEAD; join[31] = 150; join[32] = 10;
+    follower_steady_slot = 150; follower_revert_at = 0;
+    follower_beacon_interval = follower_steady_interval = SYNC_EVERY * P;
+    follower_beacon = t_c + 3000u + k * (SYNC_EVERY * P / 30u);
+    air_sibling_tx = follower_beacon;
+    radio_step = follower_recovery_air; air_tracker_poll = drought_answer;
+    const uint32_t start = ms_ticks;
+    while (sy_mode != SY_FOLLOW && ms_ticks - start < 30000u) link_poll();
+    const uint32_t took = ms_ticks - start;
+    joined += sy_mode == SY_FOLLOW; sum += took; if (took > worst) worst = took;
+    air_tracker_poll = NULL; air_sibling_tx = 0;
+  }
+  CHECK(joined == 30 && worst < 12000u && sum / 30u < 5000u, "just started: joined %u of 30, on average after %u ms, at worst %u ms", joined, sum / 30u, worst);
+  printf("  just started next to a leader: %u of 30, on average after %u ms, at worst %u ms\n", joined, sum / 30u, worst);
+  /* the lowest base just started: heard others, but says hello first */
+  repeater_main(0, 0, 3); net_base = 1; sy_on_ms = 0;
+  sy_peer[0].base = 2; sy_peer[0].ms = ms_ticks;
+  sy_decide(3, 0);
+  CHECK(sy_mode == SY_ALONE, "a dongle that just started doesn't lead yet");
+  ms_ticks += SYNC_HELLO_MS; sy_peer[0].ms = ms_ticks;
+  sy_decide(3, 0);
+  CHECK(sy_mode == SY_LEAD, "after SYNC_HELLO_MS it does");
+  ms_ticks += 100; sy_peer[0].ms = ms_ticks; sy_on_ms = ms_ticks;
+  sy_decide(3, 0);
+  CHECK(sy_mode == SY_LEAD, "and goes on leading");
+  /* nobody around: a listen every 5 s as before */
+  repeater_main(0, 0, 3); sy_lost = 0; sy_disc_ms = ms_ticks;
+  ms_ticks += SYNC_RETRY_MS;
+  CHECK(!sy_discover_due(3), "nobody heard: no extra listens");
+  ms_ticks += SYNC_DISCOVER_MS;
+  CHECK(sy_discover_due(3), "but still one every SYNC_DISCOVER_MS");
+}
+
+/* On the fewest channels it may use (HOME_MIN), one of them jammed: it takes another in its place. It kept the jammed
+   one, a third of every device's answers lost, until a channel's time-out ended (seen live: 15 s at 20-34 %). */
+static void test_floor_swap(void)
+{
+  for (int good = 0; good < 2; good++) {                    /* 0: every other channel is bad too; 1: one of them is fine */
+    reset_all(100000); run_radio_clock = 0; radio_step = NULL;
+    home = 0xAAAA;
+    const uint16_t on3 = 1u << 7 | 1u << 11 | 1u << 13;
+    mask = next_mask = on3; ch_eval_ms = ms_ticks;
+    for (int c = 0; c < DML_NHOP; c++) { chs[c].strikes = 4; chs[c].off_until_ms = ms_ticks + 280000u; }
+    int rounds = 0, fewest = 16; unsigned lost = 0, polls = 0;
+    const int jammed = 11, fine = 5;
+    while (rounds < 15) {
+      for (int c = 0; c < DML_NHOP; c++) if ((mask >> c) & 1) {
+        const int bad = c == jammed || (c != 7 && c != 13 && !(good && c == fine));
+        chs[c].polls = 200; chs[c].lost = bad ? 160 : 4;
+        polls += 200; lost += chs[c].lost;
+      }
+      ms_ticks += 2000; hop_cycle_start(); hop_cycle_start(); rounds++;
+      const int n = popc(mask); if (n < fewest) fewest = n;
+      CHECK(!(mask & ~home) && n >= HOME_MIN && (mask & (1u << 7)) && (mask & (1u << 13)), "round %d: stays in its home with the clean ones (%04x)", rounds, mask);
+    }
+    if (good) CHECK((mask >> fine) & 1 && !((mask >> jammed) & 1), "the jammed channel is swapped for the clean one (%04x)", mask);
+    printf("  one of 3 channels jammed, %s: %u %% lost over 30 s, mask %04x\n", good ? "a clean one among the others" : "the others no better", 100u * lost / polls, mask);
+    if (good) CHECK(lost * 100u < polls * 20u, "%u %% lost", 100u * lost / polls);
+  }
+  reset_all(100000);
 }
 
 /* A spare listen needs room for a whole JOIN. A JOIN that would still fit is taken with 350 us left. */
@@ -1812,7 +2207,7 @@ static void test_repeater_restart(void)
   }
   uint8_t follow[DML_JOIN_LEN_S];
   memcpy(follow, pkt_tx + 1, sizeof follow);
-  CHECK(sy_mode == SY_FOLLOW && !sy_r8 && follow[30] == DML_SYNC_F_FOLLOW && follow[34] > 0,
+  CHECK(sy_mode == SY_FOLLOW && !sy_r8 && follow[30] == (DML_SYNC_F_FOLLOW | DML_SYNC_F_SPLIT) && follow[34] > 0,
         "absent follower requests probe reserve even at shared zero (advertises %u us)", follow[34] * 8u);
 
   repeater_main(1, 0, 6);
@@ -1883,7 +2278,7 @@ static void coast_follower(uint8_t tag, int ppm, uint8_t pinned)
   t_c -= COAST_PERIOD;
   cycle_len = COAST_PERIOD;
   cycle = (uint8_t)(tag - 1);
-  home = 0x0FFF; mask = next_mask = COAST_OLD_MASK; ch_eval_ms = ms_ticks;
+  home = home_host = 0x0FFF; mask = next_mask = COAST_OLD_MASK; ch_eval_ms = ms_ticks;
   memset(coast, 0, sizeof coast);
   memset(coast_n, 0, sizeof coast_n);
   coast_epoch = stub_timer3.CC[0]; coast_ppm = ppm; coast_drop = 0;
@@ -2389,6 +2784,8 @@ int main(int argc, char **argv)
   test_follower_restart_resume(97, 103, 3, 0);
   test_follower_restart_resume(91, 97, 3, 1);
   test_follower_restart_phases();
+  test_sync_drought();
+  test_sync_realign();
   test_sibling_turn_recovery();
   test_recovery_listen_room();
   test_coast_rebase(100, 0, 0);
@@ -2400,6 +2797,11 @@ int main(int argc, char **argv)
   radio_step = NULL; run_radio_clock = 0;
   test_current_join_lag();
   run_radio_clock = 1; test_sync_storm(0); run_radio_clock = 0; radio_step = NULL;
+  test_floor_swap();
+  test_late_service();
+  test_full_cycle();
+  test_join_time();
+  test_home_split();
   test_torn_save();                                         /* last: it leaves a list behind */
   printf("hop_test: %d checks, %d failed\n", checks, fails);
   return fails != 0;

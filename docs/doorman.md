@@ -175,7 +175,7 @@ If you don't want a dongle to ever become a repeater (for example two PCs in the
 
 <img src="../images/dongle-manager.png" alt="The dongle manager" width="720">
 
-- **Overview**: how many devices are connected, which slots are paired, the data rate and the radio loss, with a row per slot
+- **Overview**: how many devices are connected, which slots are paired, the data rate and the radio loss, with a row per slot. Click a device's name to change it (it's kept on the dongle). **Health** compares each device with the others on the dongle and names the ones doing worse: a weak signal, losing data, often worse, or dropping out. Hover over it for the numbers. It only measures while the dongle manager is open and needs at least 3 devices on
 - **Slots**: a card per slot. Pair to a slot, identify the device in it (read its name), rename it, or unpair it. **Unpair all** clears every slot, and every device then has to be paired again
 
 <img src="../images/dongle-manager-slots.png" alt="The dongle manager's slots" width="720">

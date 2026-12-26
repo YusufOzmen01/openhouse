@@ -417,14 +417,30 @@ start, slot length and slot count, so all send their POLLs at the same moments a
   (`DML_SYNC_F_FOLLOW` 1, `DML_SYNC_F_LEAD` 2), [31] [32] the shared slot / 8 us and slot count (leader), [33] how
   late its last beacon started after its due time, us, [34] the repeater room it needs / 8 us, [35] the shared
   repeater room / 8 us (leader).
-- A dongle on its own with devices listens 22 ms on the join channel every 5 s. The lowest net base leads: a fixed
+- A dongle on its own with devices listens 22 ms on the join channel every 5 s (every 500 ms for 20 s after it heard one
+  that would lead it, and after its first device came on). For 6 s after that it doesn't lead yet: on its own its JOINs
+  come every ~25 ms, so the others' listens hear it and start looking for it. The lowest net base leads: a fixed
   cycle (count x slot + 700 us window, every cycle), its beacon every 8 cycles at the window's start, listening for
   the others in the windows of even cycles between. A change of the shared cycle is announced in a beacon and taken
   from the cycle after it.
 - A follower takes slot and count from the leader's beacon and its cycle start from the beacon's address time (TIMER3
   capture) - 64 us - [33] + 700 us; small errors (under 150 us) are corrected by half each beacon. Its own beacon goes
   2 x rank cycles after the leader's (rank: 1 + the dongles between the leader's base and its own; up to 4 in step).
-  2 s without the leader's beacon: on its own again.
+  2 s without the leader's beacon: on its own again. From 500 ms without it, each cycle leaves two neighbouring slots
+  without a POLL and listens in them, moving on so every slot of all 8 cycles is covered (`sy_scan_slot`); only after
+  1.4 s does it listen in one piece (up to ~100 ms, no POLLs). That long listen used to come at 500 ms and stopped every
+  device for up to ~50 ms, then restarted the cycle ("fell behind", upstream issue 305).
+  Back on the grid: a cycle is made longer, or, when a POLL can't say one that long (PERIOD_MAX_US), shorter with only
+  the slots that fit. Before, 10 x 1200 us + 700 left 50 us a cycle for it: up to 3 s off the grid, then lost again.
+- A full dongle (ten busy devices, the cycle at PERIOD_MAX_US): when a cycle's slots end over 150 us late the answers
+  get 4 B shorter, and a byte longer again for 8 cycles in time (`trim_cycle`, cmd 0x44 [38]: the bytes off). Without it
+  its beacons went out too late for the others' listen.
+- Channels are shared out between the dongles in step, also on different PCs (`home_split`; the driver only knows
+  its own PC's): JOIN [30] bit 7 (`DML_SYNC_F_SPLIT`): has devices and no home from its host; the leader's bits 4-5: how
+  many share, less one. Each takes every n-th channel from its place by net base (2: 8 + 8, up to 4: 4 each, 5 to 8: two on the same 4), after 2 s
+  unchanged, and keeps it 30 s after sync is lost. A home set by cmd 0x36 wins and takes the dongle out of it; 0x36
+  answers the host's home in [0..1], the one in use in [6..7] and the number sharing in [8]. The driver and the dongle manager set no homes when every
+  dongle on the PC answers [6..7] (older firmware: 0) and the user set no channels.
 - Repeaters: every cycle in step is count x slot + the shared repeater room + the 700 us window. A main's NEEDs
   and its repeaters' SREPs go in the room (after every dongle's slots, never in the window); a repeater follows its
   main's NEEDs and beacon, so it's in step with all of them.
