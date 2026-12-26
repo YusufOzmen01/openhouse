@@ -727,7 +727,7 @@ TEST(DoormanHomesPlan, OneTwoThreeAndMoreDongles) {
     for (uint16_t h : lh::usb::DoormanHomes(n, n == 4)) {
       EXPECT_EQ(all & h, 0);
       all |= h;
-      EXPECT_GE(__builtin_popcount(h), 4);
+      EXPECT_GE(lh::usb::DoormanPopcount(h), 4);
     }
     EXPECT_EQ(all, 0xFFFF);
   }
