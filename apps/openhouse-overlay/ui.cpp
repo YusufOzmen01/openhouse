@@ -17,6 +17,7 @@
 #include <fstream>
 #include <set>
 
+#include "common/controller_inputs.hpp"
 #include "common/nordic_dfu.hpp"
 #include "common/standing_height.hpp"
 #include "common/tracker_names.hpp"
@@ -866,6 +867,31 @@ void Ui::Devices() {
            lh::i18n::Fmt(hold ? TR("Keep %s when covered") : TR("Don't keep %s when covered"), d->serial.c_str()));
     Tip(TR("Off: it's lost when covered"));
     ImGui::EndDisabled();
+  }
+  if (d->useAsTracker) {
+    bool tracker = *d->useAsTracker;
+    if (ImGui::Checkbox(TR("Use as tracker"), &tracker))
+      Send(json{{"cmd", "useAsTracker"}, {"serial", d->serial}, {"enabled", tracker}}.dump(),
+           lh::i18n::Fmt(tracker ? TR("Use %s as a tracker") : TR("Use %s as a controller"), d->serial.c_str()));
+    Tip(TR("Restart SteamVR after changing it"));
+    if (tracker != (d->role == "tracker")) { ImGui::SameLine(); ImGui::TextColored(kWarn, TR("Restart SteamVR")); }
+  }
+  if (d->inputsAvailable) {
+    using namespace lh::inputs;
+    ImGui::SeparatorText(TR("Inputs"));
+    if (d->inputsOutdated) ImGui::TextColored(kWarn, TR("Update Borealis"));
+    const std::pair<int, const char*> rows[] = {{kFingers, TR("Fingers")}, {kTrackpad, TR("Trackpad")}, {kTrigger, TR("Trigger")},
+                                                {kThumbstick, TR("Thumbstick")}, {kForce, TR("Force sensors")}};
+    for (const auto& [input, label] : rows) {
+      if (!(d->inputsAvailable & input)) continue;
+      ImGui::BeginDisabled(d->inputsOutdated || (input == kForce && !(d->inputsEnabled & (kFingers | kTrackpad))));
+      bool on = d->inputsEnabled & input;
+      if (ImGui::Checkbox(label, &on))
+        Send(json{{"cmd", "controllerInputs"}, {"serial", d->serial}, {"enabled", on ? d->inputsEnabled | input : d->inputsEnabled & ~input}}.dump(),
+             lh::i18n::Fmt(on ? TR("Turn on %s") : TR("Turn off %s"), label));
+      Tip(TR("Off saves battery"));
+      ImGui::EndDisabled();
+    }
   }
   ImGui::SeparatorText(TR("Light"));
   if (d->coverage.empty()) ImGui::TextDisabled(TR("None"));

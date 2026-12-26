@@ -121,6 +121,7 @@ bool StartApp(const std::string& name, const std::vector<std::string>& args) {
 }
 bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("openhouse-updater", args); }
 }  // namespace
+#include "common/controller_inputs.hpp"
 #include "common/doorman_channel_settings.hpp"
 #include "lh/session.hpp"
 #include "hand_skeleton.hpp"
@@ -2741,6 +2742,16 @@ class Provider : public IServerTrackedDeviceProvider {
     }
     if (cmd == "holdCovered") {
       session_->SetDeviceHoldCovered(serial, j.value("enabled", true));
+      return true;
+    }
+    if (cmd == "useAsTracker") {
+      session_->SetDeviceAsTracker(serial, j.value("enabled", true));
+      return true;
+    }
+    if (cmd == "controllerInputs") {
+      const int inputs = j.value("enabled", -1);
+      if (inputs < 0 || inputs > lh::inputs::kAll) { *error = "unknown inputs"; return false; }
+      session_->SetControllerInputs(serial, uint8_t(inputs));
       return true;
     }
     if (cmd == "setBodyRole") {

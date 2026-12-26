@@ -49,15 +49,21 @@ std::string Narrow(const wchar_t* w) {
   return s;
 }
 
-// "device_serial_number" from a device config JSON, "" if absent.
-std::string ConfigSerial(const std::string& json) {
-  size_t k = json.find("\"device_serial_number\"");
+std::string ConfigText(const std::string& json, const std::string& key) {
+  size_t k = json.find('"' + key + '"');
   if (k == std::string::npos) return "";
   k = json.find(':', k);
   if (k == std::string::npos) return "";
   const size_t a = json.find('"', k), b = a == std::string::npos ? a : json.find('"', a + 1);
-  if (b == std::string::npos || b - a > 40) return "";
+  if (b == std::string::npos || b - a > 64) return "";
   return json.substr(a + 1, b - a - 1);
+}
+
+// "device_serial_number" from a device config JSON, "" if absent.
+std::string ConfigSerial(const std::string& json) { return ConfigText(json, "device_serial_number"); }
+
+bool IsController(const std::string& json) {
+  return ConfigText(json, "device_class") == "controller" || ConfigText(json, "render_model").find("controller") != std::string::npos;
 }
 
 void AddSensorType(std::string* json, int type) {
@@ -710,6 +716,7 @@ void DoormanDongle::Pump(double now) {
         s.accel = s.fetchedAccel;
       }
       if (s.sensorType < 0) s.sensorType = s.fetchedSensorType;
+      s.controllerInputs = s.fetchedInputs;
       if (s.active && !s.serial.empty() && !s.attached) {
         std::string config = s.fetchedConfig;
         if (config.empty()) config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
@@ -1488,6 +1495,12 @@ void DoormanDongle::StartConfigFetch(int slot) {
       log_(LogLevel::Info, who + ": sensor type " + (w.fetchedSensorType < 0 ? std::string("unavailable") :
                                std::to_string(w.fetchedSensorType)) + " (feature 0x05)");
     }
+    w.fetchedInputs = {};
+    if (ok && IsController(json)) {
+      uint8_t r[64] = {0x83};
+      const int n = read(r, sizeof r);
+      w.fetchedInputs = inputs::FromDeviceInfo(r + 1, n - 1);
+    }
     if (ok) {
       w.fetchedConfig = json;
       // SteamVR's cache follows the device (OnIdent attaches from it).
@@ -1581,6 +1594,10 @@ void DoormanDongle::Attach(int slot, const std::string& configIn) {
   decoder_->AddEndpoint(imu);
   decoder_->AddEndpoint(opt);
   decoder_->AddEndpoint(btn);
+  if (s.controllerInputs.available)
+    decoder_->Call([serial = s.serial, in = s.controllerInputs](IInputSink* sink) {
+      sink->OnControllerInputs(serial, in.available, in.outdated);
+    });
   s.attached = true;
   {
     std::lock_guard lock(mutex_);
@@ -1768,6 +1785,7 @@ void DoormanDongle::OnRadioStatus(int slot, const uint8_t* f, int n) {
 void DoormanDongle::ResetSlot(int slot) {
   Slot& s = slots_[slot];
   s.radio = 0; s.radioTries = 0; s.radioAskT = -1e9;
+  s.controllerInputs = {};
   s.haveImuTicks = false;
   s.garbledImu = 0;
   s.streamed = false;

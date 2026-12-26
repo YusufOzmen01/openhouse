@@ -40,6 +40,7 @@ struct DeviceCommandResult {
   int bytes = 0;                     // HID return count; not a motor acknowledgement
   std::array<uint8_t, 64> report{};
   int opticalMode = -1;               // >= 0: a light-mode (optical sub-protocol) command
+  int inputs = -1;
 };
 
 struct UsbTransportOptions {
@@ -203,6 +204,7 @@ class UsbTransport {
   void PowerOff(const DeviceId& serial);
   // Ask a device (wireless or wired) for LH1 (0) or LH2 (1) light reports.
   void SetOpticalSubProtocol(const DeviceId& serial, int sub);
+  void SetControllerInputs(const DeviceId& serial, uint8_t inputs);
 
   // Wireless receivers (dongles) plugged in now, and the device connected to each
   // ("" if none). Any thread.
@@ -399,6 +401,7 @@ class UsbTransport {
   struct HapticCommand {
     std::string serial; std::array<uint8_t, 64> report; double deadline; bool powerOff = false;
     int opticalMode = -1;  // light-mode command: wired devices take another report (below)
+    int inputs = -1;
   };
   std::mutex hapticMutex_;
   std::vector<HapticCommand> haptics_;

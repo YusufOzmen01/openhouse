@@ -33,6 +33,7 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
   "controllers": { "left": "LHR-8F9BE6F2", "right": "LHR-13DA81D1" },
   "disabledDevices": ["LHR-0AC3E7C8"],
   "disableImuDevices": ["LHR-61420433"],
+  "controllerInputs": { "LHR-180D3882": ["trigger"] },
   "positionSmoothingMs": 60,
   "rotationSmoothingMs": 60,
   "predictWithAcceleration": true,
@@ -51,10 +52,11 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 
 | Key | What it does |
 |---|---|
-| `roles` | Changes a device's role: `left_hand`, `right_hand` or `generic_tracker`. For example a Vive controller on your hip as a tracker |
+| `roles` | Changes a device's role: `left_hand`, `right_hand` or `generic_tracker`. For example a Vive controller on your hip as a tracker (**Use as tracker** in openhouse-overlay) |
 | `controllers` | Which controller is left and which is right |
 | `disabledDevices` | openhouse ignores these devices completely |
 | `disableImuDevices` | Ignores the IMU on these devices and tracks them optically only (useful for devices with a broken or noisy IMU) |
+| `controllerInputs` | **Inputs** in openhouse-overlay: the ones to keep on (`fingers`, `trackpad`, `trigger`, `thumbstick`, `force`). Doorman and [Borealis](https://github.com/Nyabsi/Borealis) only |
 | `positionSmoothingMs`, `rotationSmoothingMs` | How long a tracking correction takes to show up, 60 ms by default. Lower means less delay, but small corrections can show up as tiny jumps. 0 turns it off |
 | `hideLostDevices` | SteamVR only: hides a controller or tracker that loses tracking. Off keeps it where it was last seen until it's found again. On by default |
 | `lostGraceMs` | With `hideLostDevices` on, waits up to this many ms (0–500, the overlay's "Hide after" slider) before hiding a lost device, so short dropouts don't make it blink out. 0 (hidden at once) by default; 150 covers most dropouts |

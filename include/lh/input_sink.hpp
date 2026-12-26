@@ -39,6 +39,7 @@ class IInputSink {
   // Controller input / battery (wireless devices). Default: ignored.
   virtual void OnInput(const DeviceId&, const InputReport&) {}
   virtual void OnBattery(const DeviceId&, const BatteryReport&) {}
+  virtual void OnControllerInputs(const DeviceId&, uint8_t available, bool outdated) { (void)available, (void)outdated; }
   // The transport's own messages (devices plugged in, receivers, failures). Default:
   // stderr, so a bare transport still says what it does.
   virtual void OnTransportLog(LogLevel level, const std::string& text);

@@ -130,10 +130,14 @@ void TelemetryClient::Handle(const std::string& line) {
       x.enabled = d.value("enabled", true);
       x.imuDisabled = d.value("imuDisabled", false);
       x.holdCovered = d.value("holdCovered", true);
+      x.inputsAvailable = d.value("inputsAvailable", 0);
+      x.inputsEnabled = d.value("inputsEnabled", 0);
+      x.inputsOutdated = d.value("inputsOutdated", false);
       x.holdLeft = d.value("holdLeft", 0.0);
       x.charging = d.value("charging", false);
       x.valid = d.value("valid", false);
       if (const auto b = d.find("battery"); b != d.end() && b->is_number()) x.battery = b->get<int>();
+      if (const auto t = d.find("useAsTracker"); t != d.end() && t->is_boolean()) x.useAsTracker = t->get<bool>();
       x.p = Array<3>(d.value("p", json()), x.p);
       x.v = Array<3>(d.value("v", json()), x.v);
       x.q = Array<4>(d.value("q", json()), x.q);

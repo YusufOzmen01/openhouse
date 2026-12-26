@@ -567,6 +567,20 @@ msgstr "被遮挡时不保持 %s"
 msgid "Off: it's lost when covered"
 msgstr "关闭后，被遮挡时会丢失"
 
+#: apps/openhouse-overlay/ui.cpp:873
+msgid "Use as tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:875
+#, c-format
+msgid "Use %s as a tracker"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:875
+#, c-format
+msgid "Use %s as a controller"
+msgstr ""
+
 #: apps/openhouse-overlay/ui.cpp:866
 msgid "Light"
 msgstr "光"
@@ -1143,10 +1157,57 @@ msgstr "短暂丢失时不会闪烁消失"
 msgid "Show repeaters in SteamVR"
 msgstr "在 SteamVR 中显示中继器"
 
+#: apps/openhouse-overlay/ui.cpp:875
 #: apps/openhouse-overlay/ui.cpp:1797
 #: apps/openhouse-overlay/ui.cpp:1814
 msgid "Restart SteamVR after changing it"
 msgstr "更改此项需重启 SteamVR"
+
+#: apps/openhouse-overlay/ui.cpp:877
+msgid "Restart SteamVR"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:881
+msgid "Inputs"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:882
+msgid "Update Borealis"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:883
+msgid "Fingers"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:883
+msgid "Trackpad"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:883
+msgid "Trigger"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:884
+msgid "Thumbstick"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:884
+msgid "Force sensors"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:891
+#, c-format
+msgid "Turn on %s"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:891
+#, c-format
+msgid "Turn off %s"
+msgstr ""
+
+#: apps/openhouse-overlay/ui.cpp:892
+msgid "Off saves battery"
+msgstr ""
 
 #: apps/openhouse-overlay/ui.cpp:1799
 msgid "Index controllers"

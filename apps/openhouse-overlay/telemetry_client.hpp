@@ -27,7 +27,10 @@ struct Coverage { std::string base; int frames = 0; double sensors = 0; };
 struct Device {
   std::string serial, role, model, hand, state, primary, name;
   bool connected = false, enabled = true, charging = false, valid = false, imuDisabled = false, holdCovered = true;
+  int inputsAvailable = 0, inputsEnabled = 0;
+  bool inputsOutdated = false;
   std::optional<int> battery;
+  std::optional<bool> useAsTracker;
   double holdLeft = 0;  // s left of a covered hold
   std::array<double, 3> p{}, v{};
   std::array<double, 4> q{1, 0, 0, 0};

@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "../../common/controller_inputs.hpp"
+
 namespace lh::usb {
 // Stock Watchman 0x3cb9a0: ff 8f 08 channel, on:u16, off:u16,
 // repeats:u16, ff. The older libsurvive 7-byte payload is not this command.
@@ -81,4 +83,7 @@ inline std::array<uint8_t, 64> OpticalSubProtocolReport(int sub) {
 // them. Any of its interfaces takes it.
 inline std::array<uint8_t, 64> WiredModeReport(int sub) { return {0x04, uint8_t(sub)}; }
 inline std::array<uint8_t, 64> WiredVerbosityReport() { return {0x07, 0x03}; }
+inline std::array<uint8_t, 64> ControllerInputsReport(uint8_t enabled) {
+  return {0xff, 0x87, 3, inputs::kInputs, enabled, 0};
+}
 }
