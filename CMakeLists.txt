@@ -268,6 +268,21 @@ else()
   message(WARNING "third_party/openvr is missing (git submodule update --init); using the system's OpenVR headers")
   find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
 endif()
+# openhouse as a SteamVR driver of its own, "openhouse" (src/openvr/install_mode.hpp): the files of its
+# folder besides the library (resources/driver). The build puts them in openvr/openhouse, and
+# openhouse-installer carries them to make the folder it registers with SteamVR.
+file(GLOB_RECURSE LH_DRIVER_FOLDER RELATIVE "${CMAKE_SOURCE_DIR}/resources/driver" CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/resources/driver/*")
+list(SORT LH_DRIVER_FOLDER)
+list(TRANSFORM LH_DRIVER_FOLDER PREPEND "${CMAKE_SOURCE_DIR}/resources/driver/" OUTPUT_VARIABLE LH_DRIVER_FOLDER_PATHS)
+# The same files as a header, for the installer to write that folder out.
+set(LH_DRIVER_FOLDER_HPP "${CMAKE_BINARY_DIR}/generated/driver_folder.hpp")
+list(JOIN LH_DRIVER_FOLDER "|" LH_DRIVER_FOLDER_ARG)
+add_custom_command(OUTPUT "${LH_DRIVER_FOLDER_HPP}"
+  COMMAND ${CMAKE_COMMAND} "-DROOT=${CMAKE_SOURCE_DIR}/resources/driver" "-DFILES=${LH_DRIVER_FOLDER_ARG}"
+          -DNAME=DriverFolder "-DOUT=${LH_DRIVER_FOLDER_HPP}" -P "${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake"
+  DEPENDS ${LH_DRIVER_FOLDER_PATHS} "${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake" VERBATIM)
+add_custom_target(lh_driver_folder DEPENDS "${LH_DRIVER_FOLDER_HPP}")
 if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
   # The driver's code, compiled once: the SteamVR driver below and lhsession (the same driver run
   # without SteamVR) are both built from it.
@@ -282,7 +297,7 @@ if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
     COMMAND ${CMAKE_COMMAND} "-DROOT=${CMAKE_SOURCE_DIR}/resources/icons/repeater" "-DFILES=${LH_REPEATER_ICONS_ARG}"
             -DNAME=RepeaterIcons "-DOUT=${LH_REPEATER_ICONS_HPP}" -P "${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake"
     DEPENDS ${LH_REPEATER_ICON_PATHS} "${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake" VERBATIM)
-  add_library(lh_driver_objs OBJECT "${LH_REPEATER_ICONS_HPP}" src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/base_station_service.cpp src/openvr/watchdog.cpp)
+  add_library(lh_driver_objs OBJECT "${LH_REPEATER_ICONS_HPP}" src/openvr/driver_lighthouse.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/stock_hmd.cpp src/openvr/install_mode.cpp src/openvr/pairing_mailbox.cpp src/openvr/telemetry_server.cpp src/openvr/base_station_service.cpp src/openvr/watchdog.cpp)
   set_target_properties(lh_driver_objs PROPERTIES CXX_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
   target_include_directories(lh_driver_objs PRIVATE include src ${OPENVR_INCLUDE_DIR} "${CMAKE_BINARY_DIR}/generated")
   target_link_libraries(lh_driver_objs PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
@@ -302,6 +317,18 @@ if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/openvr/lighthouse/bin/${LH_OPENVR_PLATFORM})
   target_include_directories(driver_lighthouse PRIVATE include src ${OPENVR_INCLUDE_DIR})
   target_link_libraries(driver_lighthouse PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
+  # The same library as SteamVR's driver "openhouse": a folder to register with SteamVR instead of
+  # replacing its lighthouse driver (vrpathreg adddriver <build>/openvr/openhouse, with
+  # driver_lighthouse / enable false in steamvr.vrsettings). The library tells by its file name.
+  set(LH_REGISTERED_DRIVER_DIR "${CMAKE_BINARY_DIR}/openvr/openhouse")
+  set(LH_REGISTERED_DRIVER "${LH_REGISTERED_DRIVER_DIR}/bin/${LH_OPENVR_PLATFORM}/driver_openhouse${CMAKE_SHARED_MODULE_SUFFIX}")
+  add_custom_command(OUTPUT "${LH_REGISTERED_DRIVER}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/resources/driver" "${LH_REGISTERED_DRIVER_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${LH_REGISTERED_DRIVER_DIR}/bin/${LH_OPENVR_PLATFORM}"
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:driver_lighthouse>" "${LH_REGISTERED_DRIVER}"
+    DEPENDS driver_lighthouse ${LH_DRIVER_FOLDER_PATHS}
+    COMMENT "Assembling the SteamVR driver folder openvr/openhouse" VERBATIM)
+  add_custom_target(driver_openhouse ALL DEPENDS "${LH_REGISTERED_DRIVER}")
   find_package(Python3 COMPONENTS Interpreter QUIET)
   find_program(PATCHELF_EXECUTABLE patchelf)
   if(NOT WIN32 AND NOT APPLE AND Python3_Interpreter_FOUND AND PATCHELF_EXECUTABLE)
@@ -449,11 +476,13 @@ if(LH_BUILD_VIEWER)
     # linked in (GLFW statically with LH_STATIC_GLFW), and on Linux the C++ runtime too.
     add_executable(openhouse-installer WIN32 apps/openhouse-installer/main.cpp apps/openhouse-installer/ui.cpp
                    apps/openhouse-installer/system.cpp apps/openhouse-installer/driver_install.cpp
+                   apps/openhouse-installer/registered_driver.cpp
                    apps/openhouse-installer/drives.cpp apps/openhouse-installer/radio.cpp
                    apps/openhouse-installer/device_type.cpp apps/openhouse-installer/self_update.cpp apps/openhouse-installer/shortcuts.cpp
                    src/common/nordic_dfu.cpp src/common/valve_radio.cpp src/transport/usb/hid_list.cpp
                    src/transport/usb/device_config.cpp)
     target_include_directories(openhouse-installer PRIVATE include src apps/openhouse-overlay)
+    add_dependencies(openhouse-installer lh_driver_folder)   # generated/driver_folder.hpp
     # The udev rule it installs (Linux), from the one file the Nix package installs too.
     file(READ "${CMAKE_SOURCE_DIR}/cmake/linux/60-openhouse.rules" LH_UDEV_RULES)
     file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/lh/udev_rules.h"
@@ -559,6 +588,7 @@ if(LH_BUILD_TESTS)
     tests/unit/test_base_auto_on_chase.cpp
     tests/unit/test_standing_height.cpp
     tests/unit/test_locales.cpp
+    tests/unit/test_steamvr_config.cpp
     src/runtime/mixed_light.cpp)
   target_include_directories(lh_unit_tests PRIVATE src apps/openhouse-basestations)
   target_compile_definitions(lh_unit_tests PRIVATE LH_LOCALES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources/locales")
@@ -591,9 +621,24 @@ if(LH_BUILD_TESTS)
     add_test(NAME replay COMMAND lh_replay_tests)
   endif()
   add_test(NAME unit COMMAND lh_unit_tests)
+  # openhouse-installer's steps for the driver "openhouse" (its folder, SteamVR's list of driver folders,
+  # SteamVR's driver switches), on temporary folders and with a stand-in for SteamVR's vrpathreg.
+  add_executable(lh_fake_vrpathreg tests/unit/fake_vrpathreg.cpp)
+  target_include_directories(lh_fake_vrpathreg PRIVATE src)
+  target_link_libraries(lh_fake_vrpathreg PRIVATE nlohmann_json::nlohmann_json)
+  add_executable(lh_installer_tests tests/unit/test_registered_driver.cpp
+                 apps/openhouse-installer/registered_driver.cpp apps/openhouse-installer/system.cpp)
+  target_include_directories(lh_installer_tests PRIVATE src apps/openhouse-installer "${CMAKE_BINARY_DIR}/generated")
+  target_compile_definitions(lh_installer_tests PRIVATE LH_FAKE_VRPATHREG="$<TARGET_FILE:lh_fake_vrpathreg>")
+  target_link_libraries(lh_installer_tests PRIVATE nlohmann_json::nlohmann_json GTest::gtest_main)
+  if(WIN32)
+    target_link_libraries(lh_installer_tests PRIVATE shell32 ole32 uuid)
+  endif()
+  add_dependencies(lh_installer_tests lh_driver_folder lh_fake_vrpathreg)
+  add_test(NAME installer COMMAND lh_installer_tests)
   if(TARGET driver_lighthouse)
     add_library(lh_test_ble SHARED tests/openvr/fake_lighthouse_ble.cpp)
-    add_executable(lh_openvr_component_tests tests/openvr/test_components.cpp tests/openvr/test_base_channels.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/telemetry_server.cpp src/openvr/pairing_mailbox.cpp apps/openhouse-overlay/base_channels.cpp)
+    add_executable(lh_openvr_component_tests tests/openvr/test_components.cpp tests/openvr/test_base_channels.cpp tests/openvr/test_install_mode.cpp src/openvr/install_mode.cpp src/openvr/hand_skeleton.cpp src/openvr/raw_alignment.cpp src/openvr/steam_rooms.cpp src/openvr/room_publisher.cpp src/openvr/host_frame.cpp src/openvr/telemetry_server.cpp src/openvr/pairing_mailbox.cpp apps/openhouse-overlay/base_channels.cpp)
     target_include_directories(lh_openvr_component_tests PRIVATE src tests apps/openhouse-overlay ${OPENVR_INCLUDE_DIR})
     target_include_directories(lh_test_ble PRIVATE apps/openhouse-overlay)
     if(LIGHTHOUSE_INCLUDE_DIR)
@@ -620,6 +665,24 @@ if(LH_BUILD_TESTS)
     add_dependencies(lh_openvr_host_test driver_lighthouse)
     add_test(NAME openvr_driver COMMAND lh_openvr_host_test $<TARGET_FILE:driver_lighthouse>
       ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw 14)
+    # The same run with the library under the name SteamVR's driver "openhouse" has (driver_openhouse, in
+    # its own folder): the devices, poses and inputs are the same. LH_NO_STOCK_HMD: under that name the
+    # driver would go and load SteamVR's own lighthouse driver from a SteamVR installed on this computer.
+    # LOCALAPPDATA, XDG_DATA_HOME: openhouse's data folder, where every start moves the last session's log aside.
+    add_dependencies(lh_openvr_host_test driver_openhouse)
+    add_test(NAME openvr_driver_registered COMMAND lh_openvr_host_test "${LH_REGISTERED_DRIVER}"
+      ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw 14)
+    set_tests_properties(openvr_driver_registered PROPERTIES ENVIRONMENT
+      "LH_NO_STOCK_HMD=1;LOCALAPPDATA=${CMAKE_BINARY_DIR}/test-data;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-data")
+    # The same library as SteamVR's driver "openhouse" (src/openvr/install_mode.hpp), in a host that
+    # passes for vrserver by its name: beside SteamVR's own lighthouse driver it does nothing.
+    add_executable(lh_openvr_passive_test tests/openvr/passive_host.cpp)
+    set_target_properties(lh_openvr_passive_test PROPERTIES OUTPUT_NAME vrserver_passive_test)
+    target_include_directories(lh_openvr_passive_test PRIVATE ${OPENVR_INCLUDE_DIR})
+    target_link_libraries(lh_openvr_passive_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    add_dependencies(lh_openvr_passive_test driver_openhouse)
+    add_test(NAME openvr_driver_passive COMMAND lh_openvr_passive_test "${LH_REGISTERED_DRIVER}"
+      ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw)
   endif()
   add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp)
   target_include_directories(lh_runtime_tests PRIVATE src tests)

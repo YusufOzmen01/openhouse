@@ -163,7 +163,8 @@ class StockHmd {
   using RequestHandler = std::function<bool(const char* request, char* response, uint32_t size)>;
   void SetRequestHandler(RequestHandler handler) { requestHandler_ = std::move(handler); }
 
-  // The stock library next to ours (or LH_STOCK_DRIVER), "" if none.
+  // The stock library: LH_STOCK_DRIVER, the installer's copy next to ours, or SteamVR's own where it
+  // lives (openhouse registered as a driver of its own, install_mode.hpp); "" if none.
   static std::string DefaultPath();
   // Lighthouse headsets on USB right now. Hosts accept devices only for a few seconds
   // after Init (Monado: 3 s), so the stock driver is loaded at Init when one is.

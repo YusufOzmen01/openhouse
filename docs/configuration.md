@@ -94,7 +94,7 @@ Device configs in `preinit/` (`<serial>.json`) are created when openhouse starts
 Save the configs of your connected devices with `lhtool configs ~/.config/lh/preinit` (close SteamVR/Monado first and turn everything on). If a device's own config differs from its file, openhouse uses the device's and updates the file.
 
 ## Recording from the start
-If a problem happens right when SteamVR starts, **Record session** is too late. Set `LH_CAPTURE=/some/folder` (or add `"capture": "C:\\lh-capture\\run1"` under `"driver_lighthouse"` in `steamvr.vrsettings`) to record the whole session from the start. That recording isn't put in a zip, so send that folder along with SteamVR's `vrserver.txt`. Don't use **Record session** at the same time, as it takes over the recording.
+If a problem happens right when SteamVR starts, **Record session** is too late. Set `LH_CAPTURE=/some/folder` (or add `"capture": "C:\\lh-capture\\run1"` under `"driver_lighthouse"` or `"driver_openhouse"` in `steamvr.vrsettings`) to record the whole session from the start. That recording isn't put in a zip, so send that folder along with SteamVR's `vrserver.txt`. Don't use **Record session** at the same time, as it takes over the recording.
 
 You can also record without SteamVR with `lhcapture` (close SteamVR first). While it's recording, you can type a note and press enter to mark the time, like `left foot jumping`.
 
@@ -109,7 +109,7 @@ You don't need any of these normally. On Linux, put them in SteamVR's launch opt
 | `LH_NO_RECENT_CAPTURE=1` | Don't keep the last few minutes of tracking data (**Save last 5 minutes** in the overlay). It uses up to about 100 MB in openhouse's `recordings/recent` folder |
 | `LH_NO_POWER_OFF_ON_EXIT=1` | Don't turn off devices when SteamVR exits, overrides SteamVR's setting |
 | `LH_STOCK_HMD=1` / `LH_NO_STOCK_HMD=1` | Always/never load SteamVR's display driver for the headset |
-| `LH_STOCK_DRIVER=PATH` | Where SteamVR's original driver is, if it's not next to ours |
+| `LH_STOCK_DRIVER=PATH` | Where SteamVR's original driver is, if it's not next to ours or in SteamVR's folder |
 | `LH_STOCK_ALL_DEVICES=1` | Let SteamVR's driver see every device, not only the headset. Not recommended as it causes issues with tracking |
 | `LH_ROOM_MAP=FILE` | Use another room file |
 | `LH_STEAM_DB=auto\|-` | Import the base station positions from SteamVR's own room (or `=FILE`); `-` never imports. Under SteamVR it's on with **Use SteamVR's rooms** |
@@ -117,6 +117,7 @@ You don't need any of these normally. On Linux, put them in SteamVR's launch opt
 | `LH_MULTISTATION=on\|off` | Force the lhbs multi-station mode on or off for 1.0 base stations |
 | `LH_PREFER_STEAM_CONFIG=1` | Use SteamVR's cached device configs instead of reading them from the devices |
 | `LH_STEAM_ROOT`, `LH_STEAM_CONFIG_DIR`, `STEAMVR_PATH` | Where Steam and SteamVR are, if they can't be found |
+| `OPENHOUSE_INSTALL_MODE=registered\|dropin` | For the installer: `registered` adds openhouse to SteamVR as a driver of its own and switches SteamVR's lighthouse driver off in its settings (the default), `dropin` puts it in the place of SteamVR's driver file (what Monado and WiVRn need, and the default where the installer finds them). Same as the **I use Monado or WiVRn** box on the install page. See [Installing the driver](../README.md#installing-the-driver) |
 | `LH_HAND_POSES`, `LH_HAND_ANIMS` | Where the Index hand animation files are, if they can't be found |
 | `LH_REPLAY=FILE.lhraw` | Run the driver on a recording instead of your devices |
 | `LH_STOCK_FILTER=1` | Turns off openhouse's tracking improvements and uses the stock driver's tracking |

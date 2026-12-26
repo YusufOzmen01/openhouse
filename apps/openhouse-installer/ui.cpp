@@ -1334,11 +1334,14 @@ bool Ui::PackageNewer() {
   return order_->load() == int(lh::BuildOrder::Newer);
 }
 
+// openhouse was installed and SteamVR doesn't run it: a SteamVR update put its own driver file back
+// over openhouse's, or (openhouse as a driver of its own, status_.registered) SteamVR's settings
+// have its own lighthouse driver on again or openhouse's turned off.
 bool Ui::Replaced() const {
   if (status_.openhouse || !status_.driverFound) return false;
   std::error_code ec;
   const fs::path data = DataDirectory();
-  return status_.backup || fs::exists(data / "package", ec) || fs::exists(data / "openhouse-overlay.vrmanifest", ec);
+  return status_.registered || status_.backup || fs::exists(data / "package", ec) || fs::exists(data / "openhouse-overlay.vrmanifest", ec);
 }
 
 int Ui::InstallAction() { return Replaced() ? 3 : !status_.openhouse ? 0 : PackageNewer() ? 1 : 2; }
@@ -1717,7 +1720,8 @@ void Ui::Home() {
   const bool replaced = Replaced();
   const bool newer = installed && PackageNewer();
   const bool showDriverOnHome = !installed || replaced || newer;
-  if (replaced) installSub = TR("SteamVR replaced openhouse. Click to restore the openhouse driver");
+  if (replaced) installSub = status_.registered ? TR("openhouse is turned off in SteamVR. Click to turn it back on")
+                                                : TR("SteamVR replaced openhouse. Click to restore the openhouse driver");
   else if (!installed) installSub = lh::i18n::Fmt(TR("Replaces SteamVR's tracking driver (v%s) for better tracking and stability"), lh::kVersion);
   else installSub = lh::i18n::Fmt(TR("Updates the SteamVR tracking driver to v%s"), lh::kVersion);
   const char* dongleSub = outdated ? TR("Update available for connected Doorman devices")
@@ -2051,10 +2055,20 @@ void Ui::InstallPage(bool install) {
       return;
     }
     const std::string installed = status_.version.empty() ? TR("1.0.3 or older") : "v" + status_.version;
-    if (a == 3) ImGui::Text(TR("SteamVR replaced the openhouse driver. Puts openhouse v%s back"), lh::kVersion);
+    if (a == 3 && status_.registered) ImGui::Text(TR("openhouse is turned off in SteamVR. Turns openhouse v%s back on"), lh::kVersion);
+    else if (a == 3) ImGui::Text(TR("SteamVR replaced the openhouse driver. Puts openhouse v%s back"), lh::kVersion);
     else if (a == 1) ImGui::Text(TR("Updates openhouse %s to v%s"), installed.c_str(), lh::kVersion);
     else if (a == 2) ImGui::Text(TR("openhouse %s is installed. Reinstalls v%s"), installed.c_str(), lh::kVersion);
     else ImGui::Text(TR("Installs openhouse v%s"), lh::kVersion);
+    // What this install does to SteamVR (driver_install.hpp, InstallMode::Registered): nothing in its folder.
+    if (Mode() == InstallMode::Registered) {
+      ImGui::PushTextWrapPos(0);
+      ImGui::TextColored(kMuted, "%s", TR("SteamVR's own files stay as they are: openhouse is added as a driver of its own, and SteamVR's lighthouse driver is switched off in SteamVR's settings"));
+      // An older install put openhouse in SteamVR's driver's place: that is undone.
+      if (status_.openhouse && !status_.registered)
+        ImGui::TextColored(kMuted, "%s", TR("SteamVR's own driver file is put back in its folder"));
+      ImGui::PopTextWrapPos();
+    }
     ImGui::Spacing();
 #ifdef _WIN32
     ImGui::Checkbox(TR("Add shortcuts to the Start menu"), &shortcuts_);
@@ -2062,17 +2076,22 @@ void Ui::InstallPage(bool install) {
 #else
     ImGui::Checkbox(TR("Add shortcuts to the app menu"), &shortcuts_);
     if (FlatpakSteam(steamvr_.root)) ImGui::TextColored(kWarn, TR("Flatpak Steam isn't fully tested and may cause problems"));
-    // One or the other (or neither): ticking one unticks the other.
-    bool envision = monadoCheck_ == MonadoCheck::Envision, systemd = monadoCheck_ == MonadoCheck::Systemd;
-    if (ImGui::Checkbox(TR("Update check with Envision"), &envision)) monadoCheck_ = envision ? MonadoCheck::Envision : MonadoCheck::None;
-    ImGui::SameLine();
-    ImGui::TextColored(kMuted, TR("Envision plugin"));
-    if (ImGui::Checkbox(TR("Update check with systemd"), &systemd)) monadoCheck_ = systemd ? MonadoCheck::Systemd : MonadoCheck::None;
-    ImGui::SameLine();
-    ImGui::TextColored(kMuted, TR("Monado / WiVRn"));
+    MonadoChoice();
+    // Their update check, when openhouse is installed for them: as a driver of its own it isn't what they load.
+    if (Mode() == InstallMode::DropIn) {
+      // One or the other (or neither): ticking one unticks the other.
+      bool envision = monadoCheck_ == MonadoCheck::Envision, systemd = monadoCheck_ == MonadoCheck::Systemd;
+      if (ImGui::Checkbox(TR("Update check with Envision"), &envision)) monadoCheck_ = envision ? MonadoCheck::Envision : MonadoCheck::None;
+      ImGui::SameLine();
+      ImGui::TextColored(kMuted, TR("Envision plugin"));
+      if (ImGui::Checkbox(TR("Update check with systemd"), &systemd)) monadoCheck_ = systemd ? MonadoCheck::Systemd : MonadoCheck::None;
+      ImGui::SameLine();
+      ImGui::TextColored(kMuted, TR("Monado / WiVRn"));
+    }
 #endif
   } else {
-    if (Replaced()) ImGui::TextUnformatted(TR("SteamVR replaced the openhouse driver. Cleans up what's left of openhouse"));
+    if (Replaced() && status_.registered) ImGui::TextUnformatted(TR("openhouse is turned off in SteamVR. Cleans up what's left of openhouse"));
+    else if (Replaced()) ImGui::TextUnformatted(TR("SteamVR replaced the openhouse driver. Cleans up what's left of openhouse"));
     else if (!status_.openhouse) ImGui::TextColored(kMuted, TR("openhouse isn't installed"));
     ImGui::TextUnformatted(TR("Removes openhouse apps, shortcuts, and restores SteamVR's driver. Your room and settings are kept"));
   }
@@ -2100,10 +2119,35 @@ void Ui::InstallPage(bool install) {
   InstallBack(install);
 }
 
+// Which way this install puts the driver in (driver_install.hpp): the box's, and in the place of SteamVR's
+// driver file wherever a driver of its own can't be (Flatpak Steam).
+InstallMode Ui::Mode() const { return CanRegister(steamvr_.root) ? installMode_ : InstallMode::DropIn; }
+
+// Linux: whether this install is for Monado and WiVRn too. They load the lighthouse driver file out of
+// SteamVR's folder and know nothing of SteamVR's other drivers, so for them openhouse goes in that file's
+// place; for SteamVR alone it is a driver of its own, and SteamVR's files stay as they are. The box starts
+// ticked where one of them is found on the computer (MonadoOrWivrnHere) or an earlier install had it so.
+void Ui::MonadoChoice() {
+  if (!CanRegister(steamvr_.root)) return;   // only the one way there
+  bool monado = installMode_ == InstallMode::DropIn;
+  if (ImGui::Checkbox(TR("I use Monado or WiVRn"), &monado)) {
+    installMode_ = monado ? InstallMode::DropIn : InstallMode::Registered;
+    modePicked_ = true;
+  }
+  ImGui::PushTextWrapPos(0);
+  if (monado)
+    ImGui::TextColored(kMuted, "%s", TR("They load the lighthouse driver out of SteamVR's folder, so openhouse takes the place of SteamVR's driver file, and SteamVR's own is kept next to it"));
+  else if (!MonadoOrWivrnHere().empty())
+    ImGui::TextColored(kMuted, "%s", TR("They are on this computer, and would run SteamVR's own lighthouse driver"));
+  ImGui::PopTextWrapPos();
+}
+
 void Ui::StartInstall(bool install) {
   statusFresh_ = false;
   const fs::path root = steamvr_.root;
   InstallOptions options;
+  options.mode = Mode();
+  options.rememberMode = modePicked_;
   options.monadoCheck = monadoCheck_;
   options.shortcuts = shortcuts_;
   options.desktop = desktop_;

@@ -174,7 +174,11 @@ void CopyOver(const fs::path& from, const fs::path& to) {
     if (!ec) fs::permissions(temp, fs::status(from).permissions() | fs::perms::owner_write, ec);
   }
   if (!ec) fs::rename(temp, to, ec);
-  if (ec) throw std::runtime_error("Couldn't copy " + Utf8(from) + " to " + Utf8(to) + ": " + ec.message());
+  if (ec) {
+    const std::string why = ec.message();
+    fs::remove(temp, ec);   // a copy cut short (a full disk) isn't left there
+    throw std::runtime_error("Couldn't copy " + Utf8(from) + " to " + Utf8(to) + ": " + why);
+  }
 #endif
 }
 
@@ -272,6 +276,23 @@ bool CloseRuntimes() {
   return Hosts().empty();
 }
 
+#ifdef _WIN32
+namespace {
+// argv as the one command line CreateProcessW takes: each argument in quotes.
+std::wstring CommandLine(const std::vector<std::string>& argv) {
+  std::wstring command;
+  for (const auto& a : argv) {
+    std::wstring w = lh::platform::ToWide(a);
+    command += (command.empty() ? L"" : L" ");
+    command += L"\"";
+    for (wchar_t c : w) { if (c == L'"') command += L'\\'; command += c; }
+    command += L"\"";
+  }
+  return command;
+}
+}  // namespace
+#endif
+
 int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line) {
   if (argv.empty()) return -1;
   std::string pending;
@@ -287,14 +308,7 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
     }
   };
 #ifdef _WIN32
-  std::wstring command;
-  for (const auto& a : argv) {
-    std::wstring w = lh::platform::ToWide(a);
-    command += (command.empty() ? L"" : L" ");
-    command += L"\"";
-    for (wchar_t c : w) { if (c == L'"') command += L'\\'; command += c; }
-    command += L"\"";
-  }
+  std::wstring command = CommandLine(argv);
   SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
   HANDLE readEnd = nullptr, writeEnd = nullptr;
   if (!CreatePipe(&readEnd, &writeEnd, &sa, 0)) return -1;
@@ -349,6 +363,52 @@ int RunProcess(const std::vector<std::string>& argv, const std::function<void(co
 #endif
   if (!pending.empty() && line) line(pending);
   return int(code);
+}
+
+int RunUnheard(const std::vector<std::string>& argv, int seconds) {
+  if (argv.empty()) return -1;
+#ifdef _WIN32
+  std::wstring command = CommandLine(argv);
+  STARTUPINFOW si{};
+  si.cb = sizeof si;
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  const std::wstring dir = lh::platform::ToWide(Utf8(Path(argv[0]).parent_path()));
+  // None of this program's handles go to it, so nothing it starts can keep one open.
+  if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                      dir.empty() ? nullptr : dir.c_str(), &si, &pi))
+    return -1;
+  CloseHandle(pi.hThread);
+  DWORD code = 0;
+  const bool ended = WaitForSingleObject(pi.hProcess, DWORD(seconds) * 1000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hProcess);
+  return ended ? int(code) : -1;
+#else
+  std::vector<char*> args;
+  for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+  args.push_back(nullptr);
+  // Its output goes to /dev/null: a pipe would stay open in whatever it leaves running.
+  posix_spawn_file_actions_t files;
+  posix_spawn_file_actions_init(&files);
+  for (int fd : {1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", O_WRONLY, 0);
+  pid_t pid = 0;
+  const int rc = posix_spawnp(&pid, args[0], &files, nullptr, args.data(), environ);
+  posix_spawn_file_actions_destroy(&files);
+  if (rc != 0) return -1;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  for (;;) {
+    int status = 0;
+    const pid_t ended = waitpid(pid, &status, WNOHANG);
+    if (ended == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (ended < 0) return -1;
+    if (std::chrono::steady_clock::now() >= until) {
+      std::thread([pid] { int left = 0; waitpid(pid, &left, 0); }).detach();   // no zombie while we run
+      return -1;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+#endif
 }
 
 bool HaveProgram(const char* name) {

@@ -1,13 +1,17 @@
 #include "driver_install.hpp"
+#include "registered_driver.hpp"
 #include "shortcuts.hpp"
 #include "lh/udev_rules.h"
 #include "lh/version.hpp"
+#include "platform/platform.hpp"
+#include "platform/steamvr_config.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -44,17 +48,6 @@ constexpr const char* kDriverFile = "driver_lighthouse.so";
 constexpr const char* kExe = "";
 #endif
 
-fs::path VrPathFile() {
-#ifdef _WIN32
-  wchar_t buffer[MAX_PATH * 2];
-  const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, DWORD(std::size(buffer)));
-  return n ? fs::path(buffer) / "openvr" / "openvrpaths.vrpath" : fs::path();
-#else
-  const char* xdg = std::getenv("XDG_CONFIG_HOME");
-  return (xdg && *xdg ? Path(xdg) : HomeDirectory() / ".config") / "openvr" / "openvrpaths.vrpath";
-#endif
-}
-
 nlohmann::json ReadJson(const fs::path& p) {
   std::string text;
   if (!ReadFile(p, &text)) return nlohmann::json::object();
@@ -62,15 +55,29 @@ nlohmann::json ReadJson(const fs::path& p) {
   return j.is_discarded() ? nlohmann::json::object() : j;
 }
 
-struct Paths {
-  fs::path steamvr, directory, target, backup, schema, defaults, data, config;
+// DriverFiles (registered_driver.hpp): SteamVR's folder, its lighthouse driver's file and folder, the
+// copy kept of that file, and openhouse as a driver of its own.
+struct Paths : DriverFiles {
+  fs::path schema, defaults, data, config;
 };
 
 fs::path SteamConfig(const fs::path& steamvr) {
-  const nlohmann::json paths = ReadJson(VrPathFile());
-  const auto c = paths.find("config");
-  if (c != paths.end() && c->is_array() && !c->empty() && (*c)[0].is_string()) return Path((*c)[0].get<std::string>());
-  return steamvr.parent_path().parent_path().parent_path() / "config";  // .../Steam/config
+  // Where SteamVR says it is (its VR_CONFIG_PATH override, else openvrpaths.vrpath's "config"), asked the
+  // way the driver and the overlay ask (steamvr_config.hpp): SteamVR's driver switches are set in the
+  // steamvr.vrsettings found here, and all three have to mean the file SteamVR reads. (ReadJson gives
+  // up on an openvrpaths.vrpath in which another program's vrpathreg left bytes that aren't UTF-8.)
+  try {
+    if (const std::string dir = lh::steamvr::ListedConfigDirectory(); !dir.empty()) return Path(dir);
+  } catch (const std::exception&) {
+    // A folder name that isn't UTF-8: no path can be made of it.
+  }
+  // Nowhere yet (SteamVR has never run): Steam's own, .../Steam/config with SteamVR in Steam's folder.
+  // Another Steam library has none (config.vdf is Steam's), so for a SteamVR there it is the one the
+  // driver and the overlay take too.
+  const fs::path beside = steamvr.parent_path().parent_path().parent_path() / "config";
+  std::error_code ec;
+  if (fs::exists(beside / "config.vdf", ec)) return beside;
+  return Path(lh::platform::SteamRoot() + "/config").make_preferred();
 }
 
 Paths MakePaths(const fs::path& steamvr) {
@@ -84,15 +91,8 @@ Paths MakePaths(const fs::path& steamvr) {
   p.defaults = p.schema.parent_path() / "default.vrsettings";
   p.data = DataDirectory();
   p.config = SteamConfig(steamvr);
+  p.registered = RegisteredDriverPaths(steamvr, p.data, p.config);
   return p;
-}
-
-std::string Contents(const fs::path& p) {
-  std::string s;
-  // An unreadable driver read as "" would look like SteamVR's own, and uninstall would delete
-  // the stock backup: stop instead.
-  if (!ReadFile(p, &s)) throw std::runtime_error("Couldn't read " + Utf8(p) + ". Is SteamVR still running?");
-  return s;
 }
 
 // An app SteamVR starts with every session: its manifest in Steam's appconfig.json, and
@@ -293,7 +293,7 @@ bool FlatpakSteam(const fs::path& root) {
   (void)root;
   return false;
 #else
-  return Utf8(root).find("/.var/app/com.valvesoftware.Steam/") != std::string::npos;
+  return FlatpakSteamVR(root, HomeDirectory(), VrPathFile());
 #endif
 }
 
@@ -337,51 +337,95 @@ SteamVR FindSteamVR() {
 
 void RememberSteamVR(const fs::path& root) { SaveSetting("steamvr", Utf8(root)); }
 
-DriverStatus ReadStatus(const fs::path& steamvr) {
-  DriverStatus st;
-  const Paths p = MakePaths(steamvr);
-  std::string text;
-  std::error_code ec;
-  st.backup = fs::exists(p.backup, ec);
+namespace {
+// What a driver file says of itself.
+struct Markers {
+  bool found = false;       // the file is there and readable
+  bool openhouse = false;   // and it's openhouse's
+  std::string version;
+  long long buildTime = 0;
+};
+Markers ReadMarkers(const fs::path& file) {
   // The driver is read whole to find its markers, on every page the installer opens: a build with
   // debug info is 150 MB, a quarter of a second per click. Read again only when it changed.
+  struct Cached { std::uintmax_t size = 0; fs::file_time_type time{}; Markers markers; };
   static std::mutex cacheMutex;
-  static fs::path cachedPath;
-  static std::uintmax_t cachedSize = 0;
-  static fs::file_time_type cachedTime{};
-  static DriverStatus cached;
-  const std::uintmax_t size = fs::file_size(p.target, ec);
-  const fs::file_time_type time = ec ? fs::file_time_type{} : fs::last_write_time(p.target, ec);
+  static std::map<fs::path, Cached> cache;
+  std::error_code ec;
+  const std::uintmax_t size = fs::file_size(file, ec);
+  const fs::file_time_type time = ec ? fs::file_time_type{} : fs::last_write_time(file, ec);
   if (!ec) {
     std::lock_guard lock(cacheMutex);
-    if (cachedPath == p.target && cachedSize == size && cachedTime == time) {
-      DriverStatus hit = cached;
-      hit.backup = st.backup;
-      return hit;
-    }
+    const auto hit = cache.find(file);
+    if (hit != cache.end() && hit->second.size == size && hit->second.time == time) return hit->second.markers;
   }
-  st.driverFound = ReadFile(p.target, &text);
-  if (!st.driverFound) return st;
-  st.openhouse = text.find(kMarker) != std::string::npos;
+  Markers m;
+  std::string text;
+  m.found = ReadFile(file, &text);
+  if (!m.found) return m;
+  m.openhouse = text.find(kMarker) != std::string::npos;
   if (const size_t at = text.find(kVersionMarker); at != std::string::npos) {
     const size_t start = at + std::char_traits<char>::length(kVersionMarker);
     const size_t end = text.find(';', start);
-    if (end != std::string::npos && end - start < 32) st.version = text.substr(start, end - start);
+    if (end != std::string::npos && end - start < 32) m.version = text.substr(start, end - start);
   }
   if (const size_t at = text.find(kBuildTimeMarker); at != std::string::npos) {
     const size_t start = at + std::char_traits<char>::length(kBuildTimeMarker);
     const size_t end = text.find(';', start);
-    if (end != std::string::npos && end - start < 20) st.buildTime = std::atoll(text.substr(start, end - start).c_str());
+    if (end != std::string::npos && end - start < 20) m.buildTime = std::atoll(text.substr(start, end - start).c_str());
   }
   if (!ec) {
     std::lock_guard lock(cacheMutex);
-    cachedPath = p.target;
-    cachedSize = size;
-    cachedTime = time;
-    cached = st;
+    cache[file] = Cached{size, time, m};
+  }
+  return m;
+}
+}  // namespace
+
+DriverStatus ReadStatus(const fs::path& steamvr) {
+  DriverStatus st;
+  const Paths p = MakePaths(steamvr);
+  std::error_code ec;
+  st.backup = fs::exists(p.backup, ec);
+  const Markers inPlace = ReadMarkers(p.target);          // what's in SteamVR's lighthouse folder
+  const Markers own = ReadMarkers(p.registered.file);     // openhouse's driver in its own folder
+  st.driverFound = inPlace.found;
+  st.registered = own.openhouse;
+  st.openhouse = inPlace.openhouse;
+  const Markers* shown = &inPlace;
+  if (st.registered) {
+    const RegisteredState state = ReadRegisteredState(p.registered);
+    // Both there (an older installer run over this kind of install): the one SteamVR's switches leave on.
+    if (state.InUse() || !inPlace.openhouse) {
+      st.openhouse = state.InUse();
+      shown = &own;
+    } else {
+      st.openhouse = state.stockOn;
+    }
+  }
+  if (shown->openhouse) {
+    st.version = shown->version;
+    st.buildTime = shown->buildTime;
   }
   return st;
 }
+
+const std::string& MonadoOrWivrnHere() {
+#ifdef _WIN32
+  static const std::string found;   // neither runs SteamVR's lighthouse driver on Windows
+#else
+  static const std::string found = FindMonadoOrWivrn(HostXrSearch());
+#endif
+  return found;
+}
+
+InstallMode WantedInstallMode() {
+  static const InstallMode wanted =
+      ChooseInstallMode(lh::platform::Env("OPENHOUSE_INSTALL_MODE"), LoadSetting("installMode"), MonadoOrWivrnHere());
+  return wanted;
+}
+
+bool CanRegister(const fs::path& steamvr) { return !FlatpakSteam(steamvr); }
 
 bool PackageHasDriver() {
   std::error_code ec;
@@ -468,6 +512,16 @@ MonadoCheck InstalledMonadoCheck() {
 #endif
 }
 
+namespace {
+// What the driver writes next to SteamVR's own icons when it runs in SteamVR's driver's place.
+void RemoveRepeaterIcons(const fs::path& steamvr) {
+  const fs::path icons = steamvr / "drivers" / "lighthouse" / "resources" / "icons";
+  std::error_code e;
+  for (const auto& f : fs::directory_iterator(icons, e))
+    if (f.path().filename().string().rfind("openhouse_repeater", 0) == 0) fs::remove(f.path(), e);
+}
+}  // namespace
+
 void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const std::function<void(const std::string&)>& log) {
   const Paths p = MakePaths(steamvr);
   const fs::path here = ExeDirectory();
@@ -476,27 +530,27 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   if (!fs::exists(ours, ec)) throw std::runtime_error("The package's driver is missing (" + Utf8(ours) + "). Extract the whole package and run the installer from there.");
   if (!fs::exists(p.target, ec)) throw std::runtime_error("SteamVR's lighthouse driver isn't at " + Utf8(p.target) + ". Check the SteamVR folder.");
   RemoveMovedAside(p);
-  const bool isOurs = Contents(p.target).find(kMarker) != std::string::npos;
-  if (!isOurs) {
-    CopyOver(p.target, p.backup);
-    log("Saved SteamVR's own driver as " + Utf8(p.backup.filename()));
-  } else if (!fs::exists(p.backup, ec)) {
-    throw std::runtime_error("openhouse is installed but SteamVR's own driver isn't kept next to it. Verify SteamVR's files in Steam (Properties > Installed Files), then install again.");
+  const bool registered = options.mode == InstallMode::Registered && CanRegister(steamvr);
+  if (!registered && options.mode == InstallMode::Registered)
+    log("Flatpak Steam: openhouse goes in the place of SteamVR's lighthouse driver file (Steam's sandbox doesn't see a driver folder outside it)");
+  // The driver itself, either way (registered_driver.hpp). As a driver of its own, its folder only
+  // for now: SteamVR is told of it at the very end (ActivateRegisteredDriver, below).
+  if (registered) {
+    PrepareRegisteredDriver(p, ours, here / "lh-libs", log);
+    Try(log, "Repeater icons not removed", [&] { RemoveRepeaterIcons(p.steamvr); });   // of an older install in SteamVR's driver's place
+  } else {
+    InstallDropInDriver(p, ours, here / "lh-libs", log);
   }
+  // Picked on the install page or asked for by name: repairs and updates keep it. What the installer
+  // chose by itself is chosen again each time, by what is on the computer then.
+  if (options.rememberMode || NamedInstallMode(lh::platform::Env("OPENHOUSE_INSTALL_MODE")))
+    SaveSetting("installMode", options.mode == InstallMode::Registered ? "registered" : "dropin");
 #ifndef _WIN32
-  // The driver's private libraries (lh-libs next to it).
-  const fs::path libs = here / "lh-libs";
-  if (fs::is_directory(libs, ec)) {
-    // Replaced as a whole: a library an older version had and this one doesn't must not linger.
-    fs::remove_all(p.directory / "lh-libs", ec);
-    fs::create_directories(p.directory / "lh-libs", ec);
-    for (const auto& e : fs::directory_iterator(libs, ec))
-      if (e.is_regular_file(ec)) CopyOver(e.path(), p.directory / "lh-libs" / e.path().filename());
-  }
+  // Monado and WiVRn load the driver file in SteamVR's folder, which stays SteamVR's own when openhouse
+  // is a driver beside it: there's nothing of openhouse's for their update check to watch.
+  const MonadoCheck monadoCheck = registered ? MonadoCheck::None : options.monadoCheck;
+  if (registered) log("Monado and WiVRn, should you use them, run SteamVR's own lighthouse driver. For openhouse with them, tick their box on the install page and install again");
 #endif
-  CopyOver(ours, p.target);
-  if (Contents(p.target) != Contents(ours)) throw std::runtime_error("The installed driver doesn't match the package's. Close Steam and SteamVR, then try again.");
-  log("Installed the openhouse driver");
 #ifndef _WIN32
   if (!DeviceAccessInstalled()) {
     std::string error;
@@ -560,7 +614,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
     // ShayBox's Lighthouse library, where the overlay looks for it: its channel changes over Bluetooth.
     if (const fs::path b = tools / kBleLibrary; fs::exists(b, ec)) CopyOver(b, p.data / kBleLibrary);
     const fs::path manifest = p.data / "openhouse-overlay.vrmanifest";
-    WriteManifest(manifest, kOverlayKey, installed, "--overlay --driver \"" + Utf8(p.directory) + "\"", "openhouse",
+    WriteManifest(manifest, kOverlayKey, installed, "--overlay --driver \"" + Utf8(registered ? p.registered.directory : p.directory) + "\"", "openhouse",
                   "openhouse's devices, base stations, room and settings in the SteamVR dashboard");
     SetRegistration(p, manifest, kOverlayKey, true, log);
     log("Added openhouse to SteamVR's dashboard");
@@ -581,7 +635,7 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
 #ifndef _WIN32
     // Envision: the openhouse window as a plugin to opt into (it opens with each session), and the
     // update check as its own, hidden from the menu.
-    if (options.monadoCheck == MonadoCheck::Envision) {
+    if (monadoCheck == MonadoCheck::Envision) {
       s.xrPlugin = true;
       Shortcut check{"update-check", "openhouse update check", "Warns when a SteamVR update replaced the openhouse driver",
                      p.data / overlay.filename(), s.icon, {"--check", Utf8(p.directory)}};
@@ -676,20 +730,25 @@ void InstallDriver(const fs::path& steamvr, const InstallOptions& options, const
   if (envisionHadWindow && EnableEnvisionPlugin(OldShortcutFile("openhouse"), false)) EnableEnvisionPlugin(ShortcutFile("openhouse"), true);
 #endif
 #ifndef _WIN32
-  if (options.monadoCheck == MonadoCheck::Systemd) {
+  if (monadoCheck == MonadoCheck::Systemd) {
     InstallMonadoCheck(p);
     log("Installed the update check for Monado / WiVRn");
   } else {
     RemoveMonadoCheck();
   }
   const fs::path checkPlugin = ShortcutFile("update-check");
-  if (options.monadoCheck == MonadoCheck::Envision) {
+  if (monadoCheck == MonadoCheck::Envision) {
     if (EnableEnvisionPlugin(checkPlugin, true)) log("Added the update check to Envision's plugins");
     else log("Enable \"openhouse update check\" in Envision's Preferences (Envision is open, or not set up yet)");
   } else {
     EnableEnvisionPlugin(checkPlugin, false);
   }
 #endif
+  // Last of all: registering a driver makes SteamVR's vrpathreg open SteamVR (where no headset is
+  // plugged in), and a SteamVR that starts has to find everything above in place. It reads its
+  // settings and its list of apps as it starts and writes them back from what it read, so the
+  // dashboard entry (SetRegistration) written after that would be lost.
+  if (registered) ActivateRegisteredDriver(p, log);
 }
 
 void UninstallDriver(const fs::path& steamvr, const std::function<void(const std::string&)>& log) {
@@ -697,35 +756,11 @@ void UninstallDriver(const fs::path& steamvr, const std::function<void(const std
   std::error_code ec;
   // The driver first: if anything after it fails, SteamVR still has its own driver back. (Steam's
   // appconfig.json held by Steam or a virus scanner used to stop uninstall before the driver.)
+  // (registered_driver.hpp: SteamVR's own driver on and in its place, openhouse's out of both.)
   RemoveMovedAside(p);
-  if (!fs::exists(p.target, ec)) throw std::runtime_error("SteamVR's lighthouse driver isn't at " + Utf8(p.target) + ".");
-  if (Contents(p.target).find(kMarker) == std::string::npos) {
-    // A SteamVR update put its own, newer driver in place of ours: the backup is older, and
-    // moving it back would undo the update, so it goes instead.
-    RemoveFile(p.backup);
-    log("SteamVR's own driver was already in place (a SteamVR update put it back)");
-  } else {
-    if (!fs::exists(p.backup, ec))
-      throw std::runtime_error("SteamVR's own driver isn't kept next to openhouse's (" + Utf8(p.backup.filename()) +
-                               "). Verify SteamVR's files in Steam (Properties > Installed Files) to get it back.");
-    const std::string stock = Contents(p.backup);
-    CopyOver(p.backup, p.target);
-    // Checked before the backup goes: it's the only copy of SteamVR's driver.
-    if (Contents(p.target) != stock)
-      throw std::runtime_error("SteamVR's driver couldn't be put back over openhouse's. Close Steam and SteamVR completely, then try again.");
-    RemoveFile(p.backup);
-    log("Put SteamVR's own driver back");
-  }
-#ifndef _WIN32
-  fs::remove_all(p.directory / "lh-libs", ec);
-#endif
+  UninstallDriverFiles(p, log);
   Try(log, "Old settings page not removed", [&] { RemoveOldSettingsPage(p); });
-  Try(log, "Repeater icons not removed", [&] {   // the driver writes them next to SteamVR's own icons
-    const fs::path icons = steamvr / "drivers" / "lighthouse" / "resources" / "icons";
-    std::error_code e;
-    for (const auto& f : fs::directory_iterator(icons, e))
-      if (f.path().filename().string().rfind("openhouse_repeater", 0) == 0) fs::remove(f.path(), e);
-  });
+  Try(log, "Repeater icons not removed", [&] { RemoveRepeaterIcons(steamvr); });
   Try(log, "Old update check not removed", [&] { RemoveOldUpdateCheck(p, log); });
   Try(log, "Overlay not unregistered", [&] { SetRegistration(p, p.data / "openhouse-overlay.vrmanifest", kOverlayKey, false, log); });
 #ifndef _WIN32

@@ -1,4 +1,5 @@
 #include "platform/platform.hpp"
+#include "platform/steamvr_config.hpp"
 #include "common/i18n.hpp"
 #include "driver_check.hpp"
 #include "telemetry_client.hpp"
@@ -168,7 +169,7 @@ void OpenUrl(const std::string& url) {
 bool g_underSteamVR = false;  // the overlay under SteamVR (else --check: Monado / WiVRn)
 
 std::string DialogText(const NoticeState& n) {
-  if (n.kind == NoticeKind::Replaced) return TR("A SteamVR update replaced the openhouse driver.");
+  if (n.kind == NoticeKind::Replaced) return n.tag.empty() ? std::string(TR("A SteamVR update replaced the openhouse driver.")) : n.tag + ".";
   if (n.kind == NoticeKind::Firmware) return lh::i18n::Fmt(TR("These need a firmware update:\n%s"), n.tag.c_str());
   return lh::i18n::Fmt(TR("openhouse %s is available (you have v%s)."), n.tag.c_str(), lh::kVersion);
 }
@@ -370,7 +371,7 @@ NoticeState Notice() {
 std::string NoticeText() {
   const NoticeState n = Notice();
   if (n.kind == NoticeKind::None || n.handled) return {};
-  if (n.kind == NoticeKind::Replaced) return TR("A SteamVR update replaced the openhouse driver");
+  if (n.kind == NoticeKind::Replaced) return n.tag.empty() ? std::string(TR("A SteamVR update replaced the openhouse driver")) : n.tag;
   if (n.kind == NoticeKind::Firmware) return TR("Dongle or device firmware needs an update");
   return lh::i18n::Fmt(TR("openhouse %s is available"), n.tag.c_str());
 }
@@ -504,24 +505,88 @@ std::string JoinedPath(int argc, char** argv, int first) {
   return folder;
 }
 
+namespace {
+// openhouse's driver is the one in use: a newer release is offered, then the firmware is watched.
+int DriverInUse(bool underSteamVR) {
+  const std::string tag = NewerRelease();
+  if (tag.empty()) { RunFirmwareCheck(underSteamVR); return 0; }
+  Set(NoticeKind::Newer, tag);
+  Dialog();
+  if (!Notice().updating) RunFirmwareCheck(underSteamVR);   // compared with the installed openhouse, not GitHub
+  return 0;
+}
+
+// openhouse as SteamVR's driver "openhouse" in a folder of its own (platform.hpp): no SteamVR
+// update replaces it, but SteamVR runs it only while its folder is among SteamVR's driver folders,
+// SteamVR's own lighthouse driver is turned off and openhouse's isn't (steamvr_config.hpp). The
+// installer sets all three; SteamVR's add-on list, its safe mode after a crash, or settings put
+// back to their defaults undo them.
+enum class Unused { No, Missing, NotListed, StockOn, TurnedOff };
+Unused RegisteredDriverUnused(const fs::path& directory) {
+  namespace sv = lh::steamvr;
+  if (!lh::platform::IsOpenhouseDriver(directory / lh::platform::kRegisteredDriverFile)) return Unused::Missing;
+  // SteamVR writes both files itself as it starts: one caught held, empty or half written is read
+  // again, and one that still can't be read says nothing either way (read as SteamVR's defaults,
+  // it would raise the alarm over a session that is fine). Only settings that aren't there at all
+  // are SteamVR's defaults.
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    std::string paths, settings;
+    if (!sv::ReadText(lh::platform::OpenVRPathsFile(), &paths)) continue;
+    const std::string file = sv::SettingsFile();
+    if (sv::Exists(file) && (!sv::ReadText(file, &settings) || sv::Blank(settings))) continue;
+    const auto listed = sv::ReadExternalDrivers(paths);
+    const auto switches = sv::ReadDriverSwitches(settings);
+    if (!listed || !switches) continue;
+    const std::string folder = lh::platform::PathUtf8(directory.parent_path().parent_path());   // <folder>/bin/<platform>
+    if (!sv::HasExternalDriver(paths, folder)) return Unused::NotListed;
+    if (switches->stock) return Unused::StockOn;
+    if (!switches->openhouse || switches->blocked) return Unused::TurnedOff;
+    return Unused::No;
+  }
+  Log("can't read SteamVR's driver folders or settings: not checked");
+  return Unused::No;
+}
+
+int RunRegisteredCheck(const fs::path& directory, bool underSteamVR) {
+  Log("checking " + lh::platform::PathUtf8(directory / lh::platform::kRegisteredDriverFile) + " (SteamVR's driver \"openhouse\")");
+  const Unused unused = RegisteredDriverUnused(directory);
+  if (unused == Unused::No) {
+    Log("SteamVR runs openhouse's driver: fine");
+    return DriverInUse(underSteamVR);
+  }
+  Log(std::string("SteamVR doesn't run openhouse's driver (") +
+      (unused == Unused::Missing ? "its file is missing" : unused == Unused::NotListed ? "its folder isn't among SteamVR's driver folders"
+       : unused == Unused::StockOn ? "SteamVR's own lighthouse driver is on" : "it's turned off or blocked in SteamVR's settings") +
+      "): telling the user");
+  Set(NoticeKind::Replaced, unused == Unused::StockOn     ? TR("SteamVR's own lighthouse driver is on, so openhouse is off")
+                            : unused == Unused::TurnedOff ? TR("openhouse is turned off in SteamVR")
+                                                          : TR("openhouse isn't registered with SteamVR any more"));
+  Dialog();
+  Log("done");
+  return 1;
+}
+}  // namespace
+
 int RunDriverCheck(const std::string& folder, bool underSteamVR) {
   g_underSteamVR = underSteamVR;
   if (folder.empty()) { Log("no driver folder given"); return 2; }
-  const fs::path driver = lh::platform::FsPath(folder) / kDriver;
-  Log("checking " + lh::platform::PathUtf8(driver));
+  // Which kind of install the installer made is in the folder it gave: openhouse's own driver folder
+  // (whether or not the driver is still in it), or SteamVR's lighthouse driver's.
+  const fs::path directory = lh::platform::FsPath(folder);
   std::error_code ec;
+  if (fs::exists(directory / lh::platform::kRegisteredDriverFile, ec) ||
+      lh::steamvr::FolderKey(folder) == lh::steamvr::FolderKey(lh::platform::RegisteredDriverDirectory() + "/bin/" + lh::platform::kDriverPlatform))
+    return RunRegisteredCheck(directory, underSteamVR);
+  const fs::path driver = directory / kDriver;
+  Log("checking " + lh::platform::PathUtf8(driver));
   if (!fs::exists(lh::platform::FsPath(lh::platform::PathUtf8(driver) + ".stock"), ec)) { Log("no .stock backup: nothing to do"); return 0; }
   std::ifstream in(driver, std::ios::binary);
   if (!in) { Log("can't read the driver"); return 0; }
   const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   if (bytes.find(kMarker) != std::string::npos) {
     Log("driver is openhouse's: fine");
-    const std::string tag = NewerRelease();
-    if (tag.empty()) { RunFirmwareCheck(underSteamVR); return 0; }
-    Set(NoticeKind::Newer, tag);
-    Dialog();
-    if (!Notice().updating) RunFirmwareCheck(underSteamVR);   // compared with the installed openhouse, not GitHub
-    return 0;
+    return DriverInUse(underSteamVR);
   }
   Log("driver was replaced: telling the user");
   Set(NoticeKind::Replaced, {});

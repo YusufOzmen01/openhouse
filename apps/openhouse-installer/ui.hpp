@@ -168,6 +168,8 @@ class Ui {
   void InstallPage(bool install);
   void StartInstall(bool install);   // the install (or uninstall) job
   void InstallBack(bool install);
+  InstallMode Mode() const;          // which way this install puts the driver in
+  void MonadoChoice();               // Linux: the install page's box for Monado and WiVRn
   void GuideContinue();
   void SelfUpdatePage();
   void DongleUpdateOffer();
@@ -214,6 +216,10 @@ class Ui {
   bool haveAccess_ = true;
   Job job_, closeJob_;
   MonadoCheck monadoCheck_ = InstalledMonadoCheck();   // Linux: Envision plugin, systemd service or neither
+  // Which way the driver goes in (driver_install.hpp): as a driver of its own, or in the place of SteamVR's
+  // driver file, which is how Monado and WiVRn get it (Linux: the install page's box, MonadoChoice).
+  InstallMode installMode_ = WantedInstallMode();
+  bool modePicked_ = false;   // that box was clicked: the pick is kept for repairs and updates
   bool autoInstall_ = false, autoStarted_ = false, autoClosed_ = false;
   // The guided setup: the welcome, then (after the driver's install page) how openhouse is used: done, Doorman or lhbs.
   // Every page it opens comes back to that choice.

@@ -37,6 +37,10 @@ bool CloseRuntimes();  // asks them to close, then kills; true when none are lef
 // Runs a program, giving each line of its output (stdout and stderr) to `line`. Returns its
 // exit code, -1 if it couldn't start.
 int RunProcess(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line);
+// Runs a program nobody listens to and waits until it ends, `seconds` at most. A program that one
+// starts and leaves running isn't waited for (RunProcess waits for it too: it has the output open).
+// Returns the exit code, -1 if it couldn't start or hadn't ended in that time.
+int RunUnheard(const std::vector<std::string>& argv, int seconds);
 bool HaveProgram(const char* name);  // on PATH (Linux)
 
 // A folder picker; "" when cancelled or none is available.

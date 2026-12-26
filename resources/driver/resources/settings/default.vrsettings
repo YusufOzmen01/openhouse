@@ -1,0 +1,7 @@
+{
+  "driver_openhouse": {
+    "enable": true,
+    "loadPriority": 1,
+    "blocked_by_safe_mode": false
+  }
+}

@@ -93,6 +93,11 @@ Steam's registry path; `--steamvr` overrides. Whenever the installed DLL lacks t
 marker `liblh session started` it is SteamVR's (a newer one after an update) and becomes
 the backup. Uninstall reverses all of it, but keeps a newer SteamVR DLL over an old backup.
 
+That is the drop-in (`InstallMode::DropIn`). The default on Windows is now `InstallMode::Registered`:
+openhouse as SteamVR's driver `openhouse` in `%LOCALAPPDATA%\openhouse\driver`, SteamVR's DLL left in
+place and turned off in `steamvr.vrsettings`; an existing drop-in is moved over on install. See
+"As SteamVR's driver `openhouse`" in `openvr_driver.md`.
+
 ## Platform handling
 
 `src/platform/platform.hpp` handles:

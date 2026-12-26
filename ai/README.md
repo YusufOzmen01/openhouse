@@ -152,6 +152,11 @@ Version 1.0.3 (`include/lh/version.hpp`; v1.0.1 shipped still saying 1.0.0). Rec
   SteamVR / Monado / WiVRn, overwrite with retries, refresh `.stock` whenever the
   installed driver lacks the marker `liblh session started`; uninstall keeps a newer
   SteamVR driver instead of restoring an old backup (#18).
+* The installer registers openhouse as a driver of its own (`openhouse`, `vrpathreg`) and turns
+  SteamVR's lighthouse driver off in its settings instead of replacing its file, on Windows and for
+  SteamVR alone on Linux. With Monado or WiVRn (found on the computer, or ticked on the install
+  page) and with Flatpak Steam it stays the drop-in (`driver/openvr_driver.md`, "As SteamVR's
+  driver `openhouse`").
 * Packages name no builder path: `-ffile-prefix-map` in CMake and both vcpkg triplets
   (Ceres's port overrides CMAKE_CXX_FLAGS on MinGW; the triplet puts them back); Linux
   tools get RUNPATH `$ORIGIN` with `liblh.so.1` beside them.

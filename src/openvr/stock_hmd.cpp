@@ -1,6 +1,7 @@
 #include "stock_hmd.hpp"
 
 #include "device_abi.hpp"
+#include "install_mode.hpp"
 #include "pairing_mailbox.hpp"
 #include "platform/platform.hpp"
 
@@ -765,30 +766,23 @@ class StockHmd::Context : public IVRDriverContext {
 
 std::string StockHmd::DefaultPath() {
   if (const char* p = std::getenv("LH_STOCK_DRIVER"); p && *p) return p;
+  // The installer's copy beside us first (openhouse installed into SteamVR, in place of its driver).
+  if (const std::filesystem::path self = DriverFile(); !self.empty()) {
 #ifdef _WIN32
-  HMODULE self = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(&StockHmd::DefaultPath), &self))
-    return {};
-  wchar_t name[32768];
-  const DWORD n = GetModuleFileNameW(self, name, DWORD(std::size(name)));
-  if (n == 0 || n >= std::size(name)) return {};
-  const auto path = std::filesystem::path(std::wstring(name, n)).parent_path() / L"driver_lighthouse.dll.stock";
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) return {};
-  const auto u8 = path.u8string();
-  return std::string(u8.begin(), u8.end());
+    const auto path = self.parent_path() / L"driver_lighthouse.dll.stock";
 #else
-  // The installer's copy beside us first (openhouse installed into SteamVR); else SteamVR's own
-  // driver where it lives (openhouse installed elsewhere, e.g. /opt/openhouse).
-  Dl_info info{};
-  if (dladdr(reinterpret_cast<void*>(&StockHmd::DefaultPath), &info) && info.dli_fname) {
-    const auto path = std::filesystem::path(info.dli_fname).parent_path() / "driver_lighthouse.so.stock";
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec)) return path.string();
-  }
-  return lh::platform::FindStockDriver(lh::platform::SteamVRDirectory());
+    const auto path = self.parent_path() / "driver_lighthouse.so.stock";
 #endif
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) return lh::platform::PathUtf8(path);
+  }
+#ifdef _WIN32
+  // Else SteamVR's own driver where it lives, when openhouse is a driver of its own (install_mode.hpp).
+  // Not for one in SteamVR's folder without that copy, nor for lhsession: neither has one to load.
+  if (!RegisteredDriver()) return {};
+#endif
+  // SteamVR's own driver where it lives (also openhouse installed elsewhere, e.g. /opt/openhouse).
+  return lh::platform::FindStockDriver(lh::platform::SteamVRDirectory());
 }
 
 StockHmd::Presence StockHmd::HeadsetPresent(std::string* which, std::vector<std::string>* maybe) {
@@ -826,8 +820,15 @@ bool StockHmd::Load(const std::string& path, IVRDriverContext* realContext, LogF
     }
     if (!HideOtherDevices(module) && log_) log_("stock driver: could not limit it to the headset's devices");
   }
-  // Its HID through our hidapi exports (see ForwardHidToOurs). LH_STOCK_OWN_HID=1: its own.
-  if (!std::getenv("LH_STOCK_OWN_HID")) {
+  // Its HID through our hidapi exports (see ForwardHidToOurs): ours took its name, and it is loaded
+  // under another ("driver_lighthouse.dll.stock"). Not when openhouse is a driver of its own
+  // (install_mode.hpp) and this one is loaded as driver_lighthouse.dll: then it is the module those
+  // other drivers look for, and they hook it as they do without openhouse. Patching its hid_* here
+  // would overwrite their hooks or be overwritten by them. LH_STOCK_OWN_HID=1: its own in any case.
+  const bool ownName = RegisteredDriver() && _wcsicmp(file.filename().c_str(), L"driver_lighthouse.dll") == 0;
+  if (ownName) {
+    if (log_) log_("stock driver: loaded under its own name; its HID access stays its own");
+  } else if (!std::getenv("LH_STOCK_OWN_HID")) {
     if (ForwardHidToOurs(module)) {
       if (log_) log_("stock driver: its HID access goes through openhouse's hid_* exports");
     } else if (log_) {
