@@ -867,6 +867,14 @@ void Ui::Devices() {
     Tip(TR("Off: it's lost when covered"));
     ImGui::EndDisabled();
   }
+  if (d->useAsTracker) {
+    bool tracker = *d->useAsTracker;
+    if (ImGui::Checkbox(TR("Use as tracker"), &tracker))
+      Send(json{{"cmd", "useAsTracker"}, {"serial", d->serial}, {"enabled", tracker}}.dump(),
+           lh::i18n::Fmt(tracker ? TR("Use %s as a tracker") : TR("Use %s as a controller"), d->serial.c_str()));
+    Tip(TR("Restart SteamVR after changing it"));
+    if (tracker != (d->role == "tracker")) { ImGui::SameLine(); ImGui::TextColored(kWarn, TR("Restart SteamVR")); }
+  }
   ImGui::SeparatorText(TR("Light"));
   if (d->coverage.empty()) ImGui::TextDisabled(TR("None"));
   for (const auto& c : d->coverage) {

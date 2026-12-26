@@ -51,7 +51,7 @@ openhouse-overlay's Settings page changes it for you, but you can also edit it b
 
 | Key | What it does |
 |---|---|
-| `roles` | Changes a device's role: `left_hand`, `right_hand` or `generic_tracker`. For example a Vive controller on your hip as a tracker |
+| `roles` | Changes a device's role: `left_hand`, `right_hand` or `generic_tracker`. For example a Vive controller on your hip as a tracker (**Use as tracker** in openhouse-overlay) |
 | `controllers` | Which controller is left and which is right |
 | `disabledDevices` | openhouse ignores these devices completely |
 | `disableImuDevices` | Ignores the IMU on these devices and tracks them optically only (useful for devices with a broken or noisy IMU) |

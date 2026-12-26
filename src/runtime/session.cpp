@@ -216,6 +216,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void ResetRoom() override;
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
   void SetDeviceImuDisabled(const std::string& serial, bool disabled) override;
+  void SetDeviceAsTracker(const std::string& serial, bool tracker) override;
   std::vector<Receiver> Receivers() const override {
     std::vector<Receiver> out;
     if (usb_)
@@ -460,6 +461,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void ApplyModelScale(const DeviceId& id, const std::string& resourceRoot, TrackedObjectModel* model);
   std::vector<ScaleReference> scaleRefs_;
   std::set<std::string> scaleRoots_;
+  bool UseAsTracker(const DeviceId& id) const;
   void SaveSettings();
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
   void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) override;
@@ -608,6 +610,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::string calibrateAsked_;  // a reason while a calibration is asked for
   double calibrateAskedAt_ = 0, standingStillSince_ = -1, legsAutoAt_ = -1e9;
   std::map<std::string, std::string> roles_;  // settings.json "roles": serial -> tracked_controller_role
+  std::map<std::string, bool> useAsTracker_;  // changed since the start
   bool persist_ = false;
   MixedLightOptions mixed_;  // SetMixedLight
   DoormanChannelPolicy channelPolicy_;  // settings.json "doormanChannels"
@@ -2357,6 +2360,7 @@ SessionSnapshot SessionImpl::Snapshot() const {
     s.info.enabled = Enabled(id);
     s.info.imuDisabled = disableImuDevices_.count(id) > 0;
     s.info.holdCovered = !holdCoveredExcept_.count(id);
+    if (d.info.role == DeviceRole::Controller || UseAsTracker(id) || useAsTracker_.count(id)) s.info.useAsTracker = UseAsTracker(id);
     s.pose = MakePose(d);
     if (!s.info.connected || !s.info.enabled || d.preinitConnected) {
       s.pose.state = TrackingState::Disconnected;
@@ -2724,6 +2728,12 @@ void SessionImpl::SaveSettings() {
       j["disableImuDevices"] = std::vector<std::string>(disableImuDevices_.begin(), disableImuDevices_.end());
     if (!holdCoveredExcept_.empty() || j.contains("holdCoveredExcept"))
       j["holdCoveredExcept"] = std::vector<std::string>(holdCoveredExcept_.begin(), holdCoveredExcept_.end());
+    for (const auto& [serial, tracker] : useAsTracker_) {
+      const auto role = roles_.find(serial);
+      if (tracker) j["roles"][serial] = "generic_tracker";
+      else if (role != roles_.end() && role->second != "generic_tracker") j["roles"][serial] = role->second;
+      else if (j.contains("roles")) j["roles"].erase(serial);
+    }
     const std::filesystem::path target(settingsPath_);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = settingsPath_ + ".tmp";
@@ -2752,6 +2762,20 @@ void SessionImpl::SetDeviceImuDisabled(const std::string& serial, bool disabled)
     found->second.lastState = TrackingState::Disconnected;
   }
   Emit(SessionEventType::Log, serial, serial + (disabled ? ": IMU disabled (optical-only)" : ": IMU enabled"), LogLevel::Info);
+  SaveSettings();
+}
+
+bool SessionImpl::UseAsTracker(const DeviceId& id) const {
+  if (const auto changed = useAsTracker_.find(id); changed != useAsTracker_.end()) return changed->second;
+  const auto role = roles_.find(id);
+  return role != roles_.end() && role->second == "generic_tracker";
+}
+
+void SessionImpl::SetDeviceAsTracker(const std::string& serial, bool tracker) {
+  std::lock_guard lock(mutex_);
+  if (UseAsTracker(serial) == tracker) return;
+  useAsTracker_[serial] = tracker;
+  Emit(SessionEventType::Log, serial, serial + (tracker ? ": tracker" : ": controller") + " after a restart", LogLevel::Info);
   SaveSettings();
 }
 

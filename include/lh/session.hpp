@@ -124,6 +124,7 @@ struct DeviceInfo {
   bool enabled = true;          // disabled devices are listed but ignored entirely
   bool imuDisabled = false;     // optical-only tracking (settings.json disableImuDevices)
   bool holdCovered = true;      // kept when covered, with its group's hold on (settings.json holdCoveredExcept)
+  std::optional<bool> useAsTracker;  // settings.json roles, applied after a restart (controllers only)
   std::optional<int> batteryPercent;
   bool charging = false;
   std::string configJson;       // full device JSON (empty for bases)
@@ -334,6 +335,7 @@ class Session {
   virtual void SetDeviceEnabled(const std::string& serial, bool enabled) = 0;
   // Optical-only tracking for a device with a broken IMU; saved in settings.json (disableImuDevices).
   virtual void SetDeviceImuDisabled(const std::string& serial, bool disabled) = 0;
+  virtual void SetDeviceAsTracker(const std::string& serial, bool tracker) { (void)serial, (void)tracker; }
   // Output tuning, for every device, applied at once: how long corrections take to show
   // (glide time constants, s; 0 = at once) and whether poses carry the acceleration for
   // the host to predict with. Defaults 0.06 s, 0.06 s, true.

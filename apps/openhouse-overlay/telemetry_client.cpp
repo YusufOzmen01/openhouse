@@ -134,6 +134,7 @@ void TelemetryClient::Handle(const std::string& line) {
       x.charging = d.value("charging", false);
       x.valid = d.value("valid", false);
       if (const auto b = d.find("battery"); b != d.end() && b->is_number()) x.battery = b->get<int>();
+      if (const auto t = d.find("useAsTracker"); t != d.end() && t->is_boolean()) x.useAsTracker = t->get<bool>();
       x.p = Array<3>(d.value("p", json()), x.p);
       x.v = Array<3>(d.value("v", json()), x.v);
       x.q = Array<4>(d.value("q", json()), x.q);
