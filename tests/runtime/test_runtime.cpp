@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -2915,3 +2916,48 @@ TEST(BodyCalibration, GuessesRoles) {
   EXPECT_EQ(roles.at("C"), BodyRole::Chest);
   EXPECT_TRUE(GuessRoles(std::nullopt, trackers).empty());
 }
+
+#ifdef LH_TEST_USB
+// The room map's file on a disk that takes 1.5 s a write: poses and reports go on meanwhile (upstream issue 336). The
+// file deleted while it runs still resets the room, and what the session learned is in it at the end.
+TEST(SessionReplay, ASlowDiskDoesntStopThePoses) {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  const auto room = (std::filesystem::temp_directory_path() / ("lh-test-slow-disk-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  std::filesystem::remove(room);
+  std::atomic<int> writes{0};
+  std::atomic<bool> slow{true};
+  SessionOptions options;
+  options.beforeRoomWrite = [&] { ++writes; if (slow) std::this_thread::sleep_for(1500ms); };
+  options.replayPath = capture;
+  options.replayRealtime = true;
+  options.roomMapPath = room;
+  auto session = Session::Create(options);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  double longest = 0;
+  bool reset = false, deleted = false;
+  const auto start = Clock::now();
+  while (Clock::now() - start < 25s && !reset) {
+    const auto t = Clock::now();
+    session->Updates();
+    longest = std::max(longest, std::chrono::duration<double>(Clock::now() - t).count());
+    if (!deleted && std::filesystem::exists(room) && Clock::now() - start > 5s) {
+      slow = false;   // (a reset writes its map before it goes on)
+      std::this_thread::sleep_for(1600ms);
+      deleted = std::filesystem::remove(room);
+    }
+    for (const auto& e : session->PollEvents()) reset = reset || e.text.find("room map file deleted") != std::string::npos;
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_GE(writes, 1);
+  EXPECT_LT(longest, 1.0) << "a pose read waited for the disk";
+  EXPECT_TRUE(deleted);
+  EXPECT_TRUE(reset) << "the deleted file wasn't noticed";
+  session->Stop();
+  EXPECT_TRUE(std::filesystem::exists(room));
+  std::filesystem::remove(room);
+}
+#endif

@@ -70,6 +70,9 @@ class RoomMap {
   // Persistence (own format). Missing file = empty map, not an error.
   bool Load(const std::string& path, std::string* error = nullptr);
   bool Save(const std::string& path, std::string* error = nullptr) const;
+  // The two halves of Save, so the disk can be waited for without holding up the session (session.cpp SaverMain).
+  std::string Text() const;
+  static bool Write(const std::string& path, const std::string& text, std::string* error = nullptr);
   // Adds rooms from a SteamVR lighthousedb.json (rooted base poses only) and the
   // base calibrations it contains. Existing rooms with the same id are kept.
   bool ImportSteamDatabase(const std::string& json, std::string* error = nullptr);
@@ -136,6 +139,7 @@ class RoomMap {
   uint64_t Revision() const { return revision_; }
   bool Dirty() const { return dirty_; }
   void ClearDirty() { dirty_ = false; }
+  void MarkDirty() { dirty_ = true; }
 
   // Starts an empty active room at `serial`, levelled by the base tilt.
   bool EstablishOrigin(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance);

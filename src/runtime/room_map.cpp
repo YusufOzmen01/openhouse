@@ -195,8 +195,7 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
   }
 }
 
-bool RoomMap::Save(const std::string& path, std::string* error) const {
-  try {
+std::string RoomMap::Text() const {
     json rooms = json::array();
     for (const auto& room : rooms_) {
       json bases = json::array();
@@ -225,12 +224,28 @@ bool RoomMap::Save(const std::string& path, std::string* error) const {
     json bluetooth = json::array();
     for (const auto& [serial, b] : bluetooth_) bluetooth.push_back({{"serial", serial}, {"name", b.name}, {"id", b.id}});
     const json j = {{"version", 1}, {"rooms", rooms}, {"baseStations", configs}, {"bluetooth", bluetooth}};
+    return j.dump(2) + "\n";
+}
+
+bool RoomMap::Save(const std::string& path, std::string* error) const {
+  std::string text;
+  try {
+    text = Text();
+  } catch (const std::exception& e) {
+    if (error) *error = std::string("saving room map ") + path + ": " + e.what();
+    return false;
+  }
+  return Write(path, text, error);
+}
+
+bool RoomMap::Write(const std::string& path, const std::string& text, std::string* error) {
+  try {
     const std::filesystem::path target(path);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = path + ".tmp";
     {
       std::ofstream out(platform::FsPath(temp));
-      out << j.dump(2) << "\n";
+      out << text;
       out.close();  // a write error can show only when the buffer goes out
       if (!out) throw std::runtime_error("write failed");
     }

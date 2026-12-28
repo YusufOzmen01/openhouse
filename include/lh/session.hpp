@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -264,6 +265,7 @@ struct SessionOptions {
   // Room map persistence. Empty = $XDG_CONFIG_HOME/lh/roommap.json.
   std::string roomMapPath;
   bool saveRoomMap = true;
+  std::function<void()> beforeRoomWrite;   // tests: runs before each write of the room map, as a slow disk would
   // SteamVR lighthousedb.json to import rooms from when our map has none for the
   // visible bases. Empty = auto-detect; "-" = disabled.
   std::string steamDatabasePath;
