@@ -1,10 +1,14 @@
 #include "common/test_paths.hpp"
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
 #include "openvr/hand_skeleton.hpp"
 #include "openvr/raw_alignment.hpp"
+#include "openvr/settings_cache.hpp"
 #include "openvr/steam_rooms.hpp"
 #include "openvr/vrchat_calibration.hpp"
 #include "runtime/room_map.hpp"
@@ -1495,4 +1499,56 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   EXPECT_TRUE(e.confirmed);
   EXPECT_EQ(e.slots.at("LHR-0AC3E7C8"), 11);
   fs::remove_all(dir);
+}
+
+// A slow disk holds up the cache's thread, not the one that asks (upstream issue 337).
+TEST(SettingsCache, ASlowReadDoesntHoldUpTheReader) {
+  using namespace std::chrono_literals;
+  std::mutex m;
+  std::condition_variable cv;
+  bool blocked = false, release = false;
+  std::atomic<int> reads{0};
+  std::atomic<int> value{1};
+  std::atomic<bool> bad{false}, block{false};
+  lh::openvr::SettingsCache cache([&](const std::string&) -> std::optional<nlohmann::json> {
+    const int v = value;
+    if (block) {
+      std::unique_lock l(m);
+      blocked = true;
+      cv.notify_all();
+      cv.wait(l, [&] { return release; });
+    }
+    ++reads;
+    if (bad) return std::nullopt;
+    return nlohmann::json{{"v", v}};
+  }, 5ms);
+  const auto until = [&](int want) {
+    for (int i = 0; i < 1000 && cache.Get("a").value("v", 0) != want; ++i) std::this_thread::sleep_for(5ms);
+    return cache.Get("a").value("v", 0);
+  };
+  EXPECT_EQ(cache.Get("a").value("v", 0), 1);
+  value = 2;
+  EXPECT_EQ(until(2), 2) << "an edit is picked up";
+  bad = true;
+  const int before = reads;
+  while (reads < before + 3) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(cache.Get("a").value("v", 0), 2) << "a file that can't be read whole: the last contents stay";
+  bad = false;
+  block = true;
+  {
+    std::unique_lock l(m);
+    ASSERT_TRUE(cv.wait_for(l, 5s, [&] { return blocked; }));
+  }
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(cache.Get("a").value("v", 0), 2);
+  cache.Put("a", {{"v", 3}});
+  EXPECT_EQ(cache.Get("a").value("v", 0), 3) << "our own write at once";
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+  const int then = reads;
+  value = 3;
+  block = false;
+  { std::lock_guard l(m); release = true; }
+  cv.notify_all();
+  while (reads == then) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(cache.Get("a").value("v", 0), 3) << "the read from before our write doesn't undo it";
 }
