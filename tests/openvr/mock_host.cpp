@@ -90,6 +90,13 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(11));
   }
   provider->Cleanup();
+#ifdef _WIN32
+  // Cleanup ends every thread the driver started: one left running holds the DLL loaded, and waiting for it from the
+  // DLL's global destructors instead can deadlock under the loader lock.
+  FreeLibrary(lib);
+  CHECK(GetModuleHandleW(std::filesystem::path(argv[1]).filename().c_str()) == nullptr,
+        "the driver is still loaded after Cleanup and FreeLibrary");
+#endif
 
   std::lock_guard lock(g.mutex);
   std::printf("devices accepted %zu, declined %d\n", g.devices.size(), g.declined);

@@ -1686,6 +1686,9 @@ class Provider : public IServerTrackedDeviceProvider {
     step("state");
     stock_.Cleanup();
     step("stock driver");
+    // Last, after the final reads: the DLL's global destructors are no place to wait for a thread (loader lock).
+    settings_.Clear();
+    step("settings");
     Log("shutdown took " + std::to_string(int((SteadyNow() - t0) * 1000)) + " ms (" + steps + ")");
     VR_CLEANUP_SERVER_DRIVER_CONTEXT();
   }

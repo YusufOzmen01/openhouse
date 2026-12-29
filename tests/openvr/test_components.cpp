@@ -1552,3 +1552,17 @@ TEST(SettingsCache, ASlowReadDoesntHoldUpTheReader) {
   while (reads == then) std::this_thread::sleep_for(1ms);
   EXPECT_EQ(cache.Get("a").value("v", 0), 3) << "the read from before our write doesn't undo it";
 }
+
+// The driver can write a file before it first reads it (moving old settings over at start): edits from outside, as
+// the overlay makes them, are still picked up.
+TEST(SettingsCache, AFileWrittenBeforeItsFirstReadIsStillWatched) {
+  using namespace std::chrono_literals;
+  std::atomic<int> value{1};
+  lh::openvr::SettingsCache cache(
+      [&](const std::string&) -> std::optional<nlohmann::json> { return nlohmann::json{{"v", value.load()}}; }, 5ms);
+  cache.Put("a", {{"v", 1}});
+  EXPECT_EQ(cache.Get("a").value("v", 0), 1);
+  value = 2;
+  for (int i = 0; i < 400 && cache.Get("a").value("v", 0) != 2; ++i) std::this_thread::sleep_for(5ms);
+  EXPECT_EQ(cache.Get("a").value("v", 0), 2);
+}

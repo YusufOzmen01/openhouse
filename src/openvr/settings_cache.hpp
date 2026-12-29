@@ -35,12 +35,15 @@ class SettingsCache {
   nlohmann::json Get(const std::string& path) {
     {
       std::lock_guard lock(mutex_);
-      if (const auto it = files_.find(path); it != files_.end()) return *it->second.contents;
+      if (const auto it = files_.find(path); it != files_.end()) {
+        Watch();   // it can be here from a Put alone, with no thread yet
+        return *it->second.contents;
+      }
     }
     auto contents = std::make_shared<const nlohmann::json>(read_(path).value_or(nlohmann::json::object()));
     std::lock_guard lock(mutex_);
     const auto it = files_.emplace(path, File{contents, 0}).first;
-    if (!thread_.joinable()) thread_ = std::thread([this] { Main(); });
+    Watch();
     return *it->second.contents;
   }
 
@@ -70,6 +73,9 @@ class SettingsCache {
     std::shared_ptr<const nlohmann::json> contents;
     uint64_t written = 0;   // Put calls
   };
+  void Watch() {   // mutex_ held
+    if (!thread_.joinable()) thread_ = std::thread([this] { Main(); });
+  }
   void Main() {
     std::unique_lock lock(mutex_);
     while (!wake_.wait_for(lock, every_, [&] { return stop_; })) {
