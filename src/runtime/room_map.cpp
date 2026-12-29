@@ -98,7 +98,16 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
   try {
     std::ifstream in(platform::FsPath(path));
     if (!in) { if (error) error->clear(); return true; }
-    const json j = json::parse(in);
+    json j = json::parse(in, nullptr, false);
+    in.close();
+    if (!j.is_object()) {
+      // A crash halfway through Write (platform::ReplaceExistingFile) leaves the new map whole beside it.
+      std::ifstream whole(platform::FsPath(path + ".tmp"));
+      j = json::parse(whole, nullptr, false);
+      whole.close();
+      if (!j.is_object()) throw std::runtime_error("not valid JSON");
+      platform::ReplaceFile(platform::FsPath(path + ".tmp"), platform::FsPath(path));
+    }
     std::vector<Room> rooms;
     for (const auto& r : j.at("rooms")) {
       Room room;
@@ -249,14 +258,16 @@ bool RoomMap::Write(const std::string& path, const std::string& text, std::strin
       out.close();  // a write error can show only when the buffer goes out
       if (!out) throw std::runtime_error("write failed");
     }
-    // Looked at last, after the slow part: the file can be deleted while it's written.
-    if (std::error_code ec; deleted && !std::filesystem::exists(target, ec) && !ec) {
+    // The file can be deleted while it's written: with `deleted`, only one still there is replaced.
+    if (!deleted) {
+      platform::ReplaceFile(temp, target);
+    } else if (!platform::ReplaceExistingFile(platform::FsPath(temp), platform::FsPath(path))) {
+      std::error_code ec;
       std::filesystem::remove(platform::FsPath(temp), ec);
       *deleted = true;
       if (error) error->clear();
       return false;
     }
-    platform::ReplaceFile(temp, target);
     if (error) error->clear();
     return true;
   } catch (const std::exception& e) {

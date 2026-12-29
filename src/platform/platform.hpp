@@ -22,6 +22,9 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace lh::platform {
@@ -263,6 +266,76 @@ inline void ReplaceFile(const std::filesystem::path& source, const std::filesyst
     throw std::system_error(int(GetLastError()), std::system_category(), "replacing " + PathUtf8(destination));
 #else
   std::filesystem::rename(source, destination);
+#endif
+}
+
+// ReplaceFile, only while `destination` is still there: false (and `source` left) when it's gone. A deletion can't slip
+// in between. Linux swaps the two files in one step, where the file system can. Windows has no such call (ReplaceFileW
+// brings back a file deleted while it runs), so there `destination` is held open, which refuses a deletion, and written
+// over where it is. Its first byte is zero until the rest is on the disk: after a crash halfway it's no valid text, and
+// `source` is still there, whole.
+inline bool ReplaceExistingFile(const std::filesystem::path& source, const std::filesystem::path& destination) {
+#ifdef _WIN32
+  struct File {
+    HANDLE handle;
+    ~File() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+  };
+  const auto check = [&](bool ok) {
+    if (!ok) throw std::system_error(int(GetLastError()), std::system_category(), "replacing " + PathUtf8(destination));
+  };
+  std::vector<char> text;
+  {
+    const File in{CreateFileW(source.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr)};
+    check(in.handle != INVALID_HANDLE_VALUE);
+    LARGE_INTEGER size;
+    check(GetFileSizeEx(in.handle, &size));
+    text.resize(size_t(size.QuadPart));
+    DWORD n = 0;
+    check(ReadFile(in.handle, text.data(), DWORD(text.size()), &n, nullptr) && FlushFileBuffers(in.handle));
+    if (n != text.size()) throw std::runtime_error("reading " + PathUtf8(source) + ": cut short");
+  }
+  {
+    const File out{CreateFileW(destination.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (out.handle == INVALID_HANDLE_VALUE && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) return false;
+    check(out.handle != INVALID_HANDLE_VALUE);
+    const auto resize = [&](LONGLONG to) {
+      LARGE_INTEGER at;
+      at.QuadPart = to;
+      return SetFilePointerEx(out.handle, at, nullptr, FILE_BEGIN) && SetEndOfFile(out.handle);
+    };
+    const auto write = [&](size_t at, const char* data, size_t size) {
+      LARGE_INTEGER to;
+      to.QuadPart = LONGLONG(at);
+      DWORD n = 0;
+      check(SetFilePointerEx(out.handle, to, nullptr, FILE_BEGIN) && WriteFile(out.handle, data, DWORD(size), &n, nullptr) &&
+            FlushFileBuffers(out.handle));
+    };
+    LARGE_INTEGER before;
+    check(GetFileSizeEx(out.handle, &before));
+    // The room it needs first: with the disk full, what's there stays as it was.
+    if (LONGLONG(text.size()) > before.QuadPart) check(resize(LONGLONG(text.size())));
+    if (!text.empty()) {
+      write(0, "", 1);
+      write(1, text.data() + 1, text.size() - 1);
+    }
+    check(resize(LONGLONG(text.size())));
+    if (!text.empty()) write(0, text.data(), 1);
+  }
+  DeleteFileW(source.c_str());
+  return true;
+#else
+#if defined(__linux__) && defined(SYS_renameat2)
+  constexpr unsigned kExchange = 2;   // RENAME_EXCHANGE: both have to be there
+  if (syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(), kExchange) == 0) {
+    std::error_code ec;
+    std::filesystem::remove(source, ec);   // the old one now
+    return true;
+  }
+  // ENOENT, or a kernel or file system without it: as below.
+#endif
+  if (std::error_code ec; !std::filesystem::exists(destination, ec) && !ec) return false;
+  std::filesystem::rename(source, destination);
+  return true;
 #endif
 }
 // A short sleep that lasts about as long as asked. Windows rounds sleep_for up to its

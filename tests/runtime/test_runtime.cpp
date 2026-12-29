@@ -3041,3 +3041,77 @@ TEST(SessionReplay, ADeletionBeforeTheEndStaysDeleted) {
   EXPECT_FALSE(std::filesystem::exists(s.room));
 }
 #endif
+
+#if defined(_WIN32) || defined(__linux__)
+// A deletion racing the write that replaces the room map is never written over (upstream issue 336).
+TEST(RoomMapFile, ARacingDeletionIsNotWrittenOver) {
+  const std::string path = (std::filesystem::temp_directory_path() / ("lh-test-race-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  std::atomic<int> start{0}, done{0}, delay{0};
+  std::atomic<bool> stop{false}, removed{false};
+  std::thread deleter([&] {
+    for (int round = 1;; ++round) {
+      while (start < round)
+        if (stop) return;
+      const auto at = std::chrono::steady_clock::now() + std::chrono::microseconds(delay.load());
+      while (std::chrono::steady_clock::now() < at) {}
+      std::error_code ec;
+      removed = std::filesystem::remove(path, ec);
+      done = round;
+    }
+  });
+  std::mt19937 random(1);
+  int broughtBack = 0, rounds = 0;
+  std::string error;
+  for (int i = 1; i <= 500 && RoomMap::Write(path, "{}\n", &error); ++i) {
+    delay = int(random() % 2000);
+    start = i;
+    bool gone = false;
+    RoomMap::Write(path, "{}\n", &error, &gone);
+    while (done < i) std::this_thread::yield();
+    broughtBack += removed && std::filesystem::exists(path);
+    ++rounds;
+  }
+  stop = true;
+  deleter.join();
+  EXPECT_EQ(rounds, 500) << error;
+  EXPECT_EQ(broughtBack, 0);
+  std::filesystem::remove(path);
+}
+#endif
+
+// A crash halfway through that replace leaves the map cut up and the new one whole beside it: the new one is loaded.
+// With the map gone, one beside it isn't brought back: it was deleted.
+TEST(RoomMapFile, ACrashWhileReplacingKeepsTheMap) {
+  const std::string path = (std::filesystem::temp_directory_path() / ("lh-test-halfway-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  const std::string text = RoomMap().Text();
+  const auto write = [](const std::string& file, const std::string& what) { std::ofstream(file, std::ios::binary) << what; };
+  const auto read = [](const std::string& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  std::string cut = text;
+  cut[0] = 0;
+  write(path, cut);
+  write(path + ".tmp", text);
+  RoomMap map;
+  std::string error;
+  EXPECT_TRUE(map.Load(path, &error)) << error;
+  EXPECT_EQ(read(path), text);
+  write(path, cut);
+  EXPECT_FALSE(map.Load(path, &error)) << "nothing to put it right with";
+  std::filesystem::remove(path);
+  write(path + ".tmp", text);
+  EXPECT_TRUE(map.Load(path, &error)) << error;
+  EXPECT_FALSE(std::filesystem::exists(path));
+  // Longer and shorter ones replace it whole, and leave nothing beside it.
+  std::filesystem::remove(path + ".tmp");
+  ASSERT_TRUE(RoomMap::Write(path, "first", &error)) << error;
+  for (const std::string& next : {std::string(50000, 'a'), std::string("b"), std::string(300, 'c')}) {
+    bool gone = false;
+    EXPECT_TRUE(RoomMap::Write(path, next, &error, &gone)) << error;
+    EXPECT_FALSE(gone);
+    EXPECT_EQ(read(path), next);
+    EXPECT_FALSE(std::filesystem::exists(path + ".tmp"));
+  }
+  std::filesystem::remove(path);
+}
