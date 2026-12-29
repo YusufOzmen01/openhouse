@@ -227,7 +227,7 @@ std::string RoomMap::Text() const {
     return j.dump(2) + "\n";
 }
 
-bool RoomMap::Save(const std::string& path, std::string* error) const {
+bool RoomMap::Save(const std::string& path, std::string* error, bool* deleted) const {
   std::string text;
   try {
     text = Text();
@@ -235,10 +235,10 @@ bool RoomMap::Save(const std::string& path, std::string* error) const {
     if (error) *error = std::string("saving room map ") + path + ": " + e.what();
     return false;
   }
-  return Write(path, text, error);
+  return Write(path, text, error, deleted);
 }
 
-bool RoomMap::Write(const std::string& path, const std::string& text, std::string* error) {
+bool RoomMap::Write(const std::string& path, const std::string& text, std::string* error, bool* deleted) {
   try {
     const std::filesystem::path target(path);
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
@@ -248,6 +248,13 @@ bool RoomMap::Write(const std::string& path, const std::string& text, std::strin
       out << text;
       out.close();  // a write error can show only when the buffer goes out
       if (!out) throw std::runtime_error("write failed");
+    }
+    // Looked at last, after the slow part: the file can be deleted while it's written.
+    if (std::error_code ec; deleted && !std::filesystem::exists(target, ec) && !ec) {
+      std::filesystem::remove(platform::FsPath(temp), ec);
+      *deleted = true;
+      if (error) error->clear();
+      return false;
     }
     platform::ReplaceFile(temp, target);
     if (error) error->clear();

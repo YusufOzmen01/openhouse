@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <map>
 #include "platform/platform.hpp"
 #include <random>
@@ -2959,5 +2960,84 @@ TEST(SessionReplay, ASlowDiskDoesntStopThePoses) {
   session->Stop();
   EXPECT_TRUE(std::filesystem::exists(room));
   std::filesystem::remove(room);
+}
+#endif
+
+#ifdef LH_TEST_USB
+namespace {
+// A replay session on a room map of its own, whose next write can be held: as a slow disk would, at a chosen moment.
+struct HeldSaves {
+  std::string room;
+  std::atomic<bool> holdNext{false}, held{false}, release{false};
+  std::unique_ptr<Session> session;
+
+  explicit HeldSaves(const std::string& name) {
+    room = (std::filesystem::temp_directory_path() / ("lh-test-" + name + "-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+    std::filesystem::remove(room);
+  }
+  ~HeldSaves() {
+    release = true;
+    session.reset();
+    std::filesystem::remove(room);
+  }
+  bool Start(const std::string& capture) {
+    SessionOptions options;
+    options.beforeRoomWrite = [this] {
+      if (!holdNext.exchange(false)) return;
+      held = true;
+      while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    options.replayPath = capture;
+    options.replayRealtime = true;
+    options.roomMapPath = room;
+    session = Session::Create(options);
+    std::string error;
+    return session->Start(&error) && Until([this] { return std::filesystem::exists(room); });
+  }
+  template <class Done>
+  bool Until(Done done) {
+    for (int i = 0; i < 4000 && !done(); ++i) {
+      session->Updates();
+      session->PollEvents();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return done();
+  }
+  bool HoldASave() {
+    holdNext = true;
+    session->SetBaseBluetooth("LHB-00000001", "LHB-first", "1");
+    return Until([this] { return held.load(); });
+  }
+};
+}  // namespace
+
+// The room map deleted while a save of it is under way: the save doesn't bring it back, and the room is reset as for
+// any deletion (upstream issue 336).
+TEST(SessionReplay, ADeletionDuringASaveStillResetsTheRoom) {
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  HeldSaves s("delete-in-save");
+  ASSERT_TRUE(s.Start(capture));
+  ASSERT_TRUE(s.HoldASave());
+  const uint64_t resets = s.session->RoomResets();
+  ASSERT_TRUE(std::filesystem::remove(s.room));
+  s.release = true;
+  EXPECT_TRUE(s.Until([&] { return s.session->RoomResets() > resets; })) << "the deletion was written over";
+}
+
+// The same, with the session ending before it has seen the deletion, a newer save still waiting: stays deleted.
+TEST(SessionReplay, ADeletionBeforeTheEndStaysDeleted) {
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  HeldSaves s("delete-at-end");
+  ASSERT_TRUE(s.Start(capture));
+  ASSERT_TRUE(s.HoldASave());
+  s.session->SetBaseBluetooth("LHB-00000001", "LHB-second", "2");
+  ASSERT_TRUE(std::filesystem::remove(s.room));
+  std::thread stop([&] { s.session->Stop(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  s.release = true;
+  stop.join();
+  EXPECT_FALSE(std::filesystem::exists(s.room));
 }
 #endif

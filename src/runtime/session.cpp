@@ -565,7 +565,8 @@ class SessionImpl final : public Session, public InputSinkBase {
   // stopped every pose and every report for as long as it took (upstream issue 336).
   void QueueSave();
   void SaverMain();
-  bool SaveRoomNow(std::string* error);   // here, waiting for the disk: a reset, the end
+  // Here, waiting for the disk: a reset, the end. unlessDeleted: a file deleted meanwhile stays deleted.
+  bool SaveRoomNow(std::string* error, bool unlessDeleted = false);
   uint64_t RoomResets() const override { std::lock_guard lock(mutex_); return roomResets_; }
   void ReplayMain();
   DevicePose MakePose(const Device& d) const;
@@ -826,12 +827,13 @@ void SessionImpl::Stop() {
   if (running_ && persist_) {
     std::string err;
     std::lock_guard lock(mutex_);
-    bool unsaved;
+    bool unsaved, deleted;
     {
       std::lock_guard l(saverMutex_);
       unsaved = pendingSave_ || saveFailed_;   // taken, never written
+      deleted = roomFileDeleted_;              // found deleted, not yet acted on
     }
-    if (room_.Dirty() || unsaved) SaveRoomNow(&err);
+    if (!deleted && (room_.Dirty() || unsaved)) SaveRoomNow(&err, true);
   }
   {
     std::lock_guard lock(saverMutex_);
@@ -2354,10 +2356,11 @@ void SessionImpl::QueueSave() {
   saverWake_.notify_all();
 }
 
-bool SessionImpl::SaveRoomNow(std::string* error) {
+bool SessionImpl::SaveRoomNow(std::string* error, bool unlessDeleted) {
   std::lock_guard file(fileMutex_);
   if (options_.beforeRoomWrite) options_.beforeRoomWrite();
-  if (!room_.Save(roomPath_, error)) return false;
+  bool deleted = false;
+  if (!room_.Save(roomPath_, error, unlessDeleted && roomFileSeen_ ? &deleted : nullptr)) return false;
   room_.ClearDirty();
   roomFileSeen_ = true;   // only once it's written: a failed write looked like the file being deleted
   std::lock_guard lock(saverMutex_);
@@ -2389,12 +2392,17 @@ void SessionImpl::SaverMain() {
       if (text) {
         std::string error;
         if (options_.beforeRoomWrite) options_.beforeRoomWrite();
-        const bool ok = RoomMap::Write(roomPath_, *text, &error);
-        if (ok) roomFileSeen_ = true;
+        bool gone = false;   // deleted while it was being written
+        const bool ok = RoomMap::Write(roomPath_, *text, &error, roomFileSeen_ ? &gone : nullptr);
+        if (ok || gone) roomFileSeen_ = ok;
         std::lock_guard l(saverMutex_);
-        if (ok) saveFailed_.reset();
-        else saveFailed_ = error;
-        if (pendingSave_ == text) pendingSave_.reset();   // (else a newer one came meanwhile)
+        if (gone) {
+          roomFileDeleted_ = true;
+        } else {
+          if (ok) saveFailed_.reset();
+          else saveFailed_ = error;
+          if (pendingSave_ == text) pendingSave_.reset();   // (else a newer one came meanwhile)
+        }
       }
     }
     lock.lock();
