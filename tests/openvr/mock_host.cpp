@@ -4,6 +4,22 @@
 // Runs the driver on a replayed capture (LH_REPLAY) and checks what a host sees.
 #include "../../apps/lhsession/headless_host.hpp"
 
+#include <filesystem>
+
+#ifdef __linux__
+#include <cerrno>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+
+// Count only starts on the thread calling Init, independent of work in the new threads.
+static thread_local int starts, failAt;
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*run)(void*), void* arg) noexcept {
+  if (++starts == failAt) return EAGAIN;
+  return reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, run, arg);
+}
+#endif
+
 namespace {
 
 int failures = 0;
@@ -73,6 +89,39 @@ int main(int argc, char** argv) {
   if (!provider) { std::printf("FAIL: factory returned null (%d)\n", err); return 1; }
   Host host;
   g.initTime = std::chrono::steady_clock::now();
+#ifdef __linux__
+  if (argc > 4 && std::string(argv[4]) == "--startup") {
+    const auto listening = [] {
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      addr.sin_port = htons(std::atoi(std::getenv("LH_TELEMETRY_PORT")));
+      const int fd = socket(AF_INET, SOCK_STREAM, 0);
+      const bool connected = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+      close(fd);
+      return connected;
+    };
+    const auto stopped = [&] {
+      CHECK(!listening(), "telemetry listener still open");
+      const auto workers = [] { return ++std::filesystem::directory_iterator("/proc/self/task") != std::filesystem::directory_iterator{}; };
+      for (int i = 0; i < 100 && workers(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      CHECK(!workers(), "driver left worker threads behind");
+    };
+    starts = 0;
+    CHECK(provider->Init(&host) == VRInitError_None && listening(), "baseline Init");
+    const int last = starts;
+    provider->Cleanup();
+    stopped();
+    failAt = starts + last;
+    CHECK(provider->Init(&host) == VRInitError_Init_HmdNotFound, "last thread start should fail Init");
+    stopped();  // no Cleanup after failure
+    CHECK(provider->Init(&host) == VRInitError_None && listening(), "retry on the same port");
+    provider->Cleanup();
+    stopped();
+    CHECK(dlclose(lib) == 0, "unload");
+    return failures ? 1 : 0;
+  }
+#endif
   if (provider->Init(&host) != VRInitError_None) { std::printf("FAIL: Init\n"); return 1; }
   // Discovery window like Monado's LH_DISCOVER_WAIT_MS (real time, replay runs in real time).
   const auto start = std::chrono::steady_clock::now();

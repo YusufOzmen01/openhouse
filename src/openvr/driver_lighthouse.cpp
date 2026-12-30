@@ -1432,15 +1432,19 @@ class Provider : public IServerTrackedDeviceProvider {
   // A throw escaping Init ends vrserver (Error 301, then safe mode blocks every driver):
   // it's logged and the driver doesn't load instead.
   EVRInitError Init(IVRDriverContext* context) override {
+    EVRInitError result = VRInitError_Init_HmdNotFound;
     try {
-      return InitImpl(context);
+      result = InitImpl(context);
     } catch (const std::exception& e) {
-      Log(std::string("openhouse failed to start: ") + e.what());
+      try { if (context_) Log(std::string("openhouse failed to start: ") + e.what()); } catch (...) {}
     } catch (...) {
-      Log("openhouse failed to start");
+      try { if (context_) Log("openhouse failed to start"); } catch (...) {}
     }
-    session_.reset();
-    return VRInitError_Init_HmdNotFound;
+    // A host need not call Cleanup after a failed Init.
+    if (result != VRInitError_None) {
+      try { Cleanup(); } catch (...) {}
+    }
+    return result;
   }
   EVRInitError InitImpl(IVRDriverContext* context) {
     VR_INIT_SERVER_DRIVER_CONTEXT(context);
@@ -1578,7 +1582,6 @@ class Provider : public IServerTrackedDeviceProvider {
     poweredOffForExit_ = false;
     if (!session_->Start(&error)) {
       Log("could not start: " + error);
-      session_.reset();
       return VRInitError_Init_HmdNotFound;
     }
     ApplyTuning(true);
@@ -1661,24 +1664,36 @@ class Provider : public IServerTrackedDeviceProvider {
   }
 
   void Cleanup() override {
+    if (!context_) {
+      VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+      return;
+    }
+    // Starting the pose thread is the last step of Init. Rollback must not power down devices.
+    const bool started = thread_.joinable();
     // SteamVR aborts (a "critical error") when quitting takes over ~11 s: each step's time is logged.
     const double t0 = SteadyNow();
     double last = t0;
     std::string steps;
     auto step = [&](const char* name) {
+      if (!started) return;
       const double now = SteadyNow();
       steps += std::string(steps.empty() ? "" : ", ") + name + " " + std::to_string(int((now - last) * 1000)) + " ms";
       last = now;
     };
-    PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
+    if (started) PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
     step("power-off");
-    StopHeadpose();
     stop_ = true;
-    if (thread_.joinable()) thread_.join();
+    if (started) thread_.join();
+    {
+      std::lock_guard lock(radioMutex_);  // waits for a request being answered
+      radioSession_ = nullptr;
+    }
+    StopHeadpose();
+    headposeStarted_ = -1e300;
     step("main thread");
     if (baseStations_) {
       // The room's stations off (2.0: standby, or off as set) by the helper, after we've gone: not waited for.
-      const BaseSettings b = ReadBaseSettings();
+      const BaseSettings b = started ? ReadBaseSettings() : BaseSettings{};
       if (b.manage && b.autoPower) {
         Log("base stations: turning them " + std::string(b.sleep == "off" ? "off" : "to standby / off"));
         if (!steamvrHostNow()) DesktopNotify("Base stations standing by...");
@@ -1690,10 +1705,6 @@ class Provider : public IServerTrackedDeviceProvider {
     if (reportThread_.joinable()) reportThread_.join();  // a report being saved finishes first
     g_telemetry.Stop();
     step("report, telemetry");
-    {
-      std::lock_guard lock(radioMutex_);  // waits for a request being answered
-      radioSession_ = nullptr;
-    }
     if (session_) session_->Stop();
     step("session");
     session_.reset();
@@ -1722,8 +1733,9 @@ class Provider : public IServerTrackedDeviceProvider {
     // Last, after the final reads: the DLL's global destructors are no place to wait for a thread (loader lock).
     settings_.Clear();
     step("settings");
-    Log("shutdown took " + std::to_string(int((SteadyNow() - t0) * 1000)) + " ms (" + steps + ")");
+    if (started) Log("shutdown took " + std::to_string(int((SteadyNow() - t0) * 1000)) + " ms (" + steps + ")");
     g_writer.Stop();   // the last line written; the DLL's global destructors are no place to wait for a thread
+    context_ = nullptr;
     VR_CLEANUP_SERVER_DRIVER_CONTEXT();
   }
 
