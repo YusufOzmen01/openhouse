@@ -6,6 +6,11 @@
 #include <string>
 #include "platform/platform.hpp"
 #include "raw_capture.hpp"
+#ifdef __linux__
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 // A fresh file in the temp directory (also on Windows, where there's no mkstemp).
@@ -46,6 +51,38 @@ TEST(RawCapture, RoundTripAndHealth) {
   }));
   EXPECT_EQ(endpoints, 1); EXPECT_EQ(reports, 1);
 }
+
+#ifdef __linux__
+TEST(RawCapture, QueueOmissionFollowsTheAffectedRecordingAndRecentWindow) {
+  TemporaryFile gate, affected, clean, recent;
+  std::filesystem::remove(gate.path);
+  ASSERT_EQ(mkfifo(gate.path.c_str(), 0600), 0);
+  lh::usb::RawCaptureWriter writer;
+  writer.SetRecent(1, 2);
+  writer.Request(gate.path);   // block the writer until the reader opens
+  EXPECT_FALSE(writer.Drain(0.05));
+  writer.Request(affected.path);
+  const std::vector<uint8_t> payload(65535);
+  for (size_t i = 0; i <= writer.kMaxQueued / payload.size(); ++i)
+    writer.WriteReport(0, 1, true, payload.data(), payload.size());
+  writer.Request("");
+  const int reader = open(gate.path.c_str(), O_RDONLY | O_NONBLOCK);
+  ASSERT_GE(reader, 0);
+  writer.Drain();
+  close(reader);
+  EXPECT_FALSE(writer.Healthy());
+  std::string error;
+  EXPECT_FALSE(writer.SaveRecent(recent.path, &error));
+  EXPECT_NE(error.find("dropped"), std::string::npos);
+  lh::usb::RawCaptureReader saved;
+  EXPECT_TRUE(saved.Open(affected.path));
+  writer.Request(clean.path);
+  for (double t : {1., 2.}) writer.WriteReport(t, 1, true, payload.data(), 1);
+  writer.Close();
+  EXPECT_TRUE(writer.Healthy());
+  EXPECT_TRUE(writer.SaveRecent(recent.path));
+}
+#endif
 
 TEST(RawCapture, ReportsBufferedWriteFailuresOnClose) {
   if (!std::filesystem::exists("/dev/full")) GTEST_SKIP() << "Linux /dev/full required";
@@ -135,6 +172,35 @@ TEST(RawCapture, RepeatedSavesKeepFiveMinutes) {
   for (size_t i = 0; i < times.size(); ++i) EXPECT_EQ(times[i], double(i));
 }
 
+TEST(RawCapture, RecentRotationToleratesMixedTimestampsAndHandlesClockResets) {
+  TemporaryFile saved;
+  lh::usb::RawCaptureWriter writer;
+  writer.SetRecent(60, 6);
+  const uint8_t byte = 1;
+  for (int t = 0; t <= 360; ++t) {
+    writer.WriteReport(t, 1, false, &byte, 1);
+    writer.WriteReport(t - 0.0015, 2, true, &byte, 1);
+    if (t >= 290) ASSERT_TRUE(writer.SaveRecent(saved.path));
+  }
+  auto read = [&] {
+    lh::usb::RawCaptureReader reader;
+    std::vector<double> times;
+    EXPECT_TRUE(reader.Open(saved.path));
+    EXPECT_TRUE(reader.ReadAll([](const auto&) {}, [&](const auto& r) { times.push_back(r.hostTime); }));
+    return times;
+  };
+  const auto times = read();
+  ASSERT_EQ(times.size(), 602u);
+  EXPECT_EQ(times.front(), 60);
+  EXPECT_EQ(times.back(), 360 - 0.0015);
+  writer.WriteReport(0, 1, true, &byte, 1);
+  ASSERT_TRUE(writer.SaveRecent(saved.path));
+  const auto reset = read();
+  ASSERT_FALSE(reset.empty());
+  EXPECT_EQ(reset.front(), 120);
+  EXPECT_EQ(reset.back(), 0);
+}
+
 // Record session, switched on and off while reports come: each file has what was queued between, and a file that
 // can't be opened is said once.
 TEST(RawCapture, RequestsKeepTheOrderOfTheReports) {
@@ -144,12 +210,11 @@ TEST(RawCapture, RequestsKeepTheOrderOfTheReports) {
   ep.ep = 1;
   const uint8_t bytes[] = {1, 2, 3};
   const auto report = [&](double t) { writer.WriteReport(t, 1, true, bytes, sizeof bytes); };
-  writer.Request(first.path);
   writer.WriteEndpoint(ep);
+  writer.Request(first.path);
   report(1);
   report(2);
   writer.Request(second.path);
-  writer.WriteEndpoint(ep);
   report(3);
   writer.Request("");
   writer.Drain();
@@ -159,13 +224,18 @@ TEST(RawCapture, RequestsKeepTheOrderOfTheReports) {
     std::vector<double> out;
     lh::usb::RawCaptureReader reader;
     EXPECT_TRUE(reader.Open(path));
-    EXPECT_TRUE(reader.ReadAll([](const auto&) {}, [&](const auto& r) { out.push_back(r.hostTime); }));
+    int endpoints = 0;
+    EXPECT_TRUE(reader.ReadAll([&](const auto& e) { ++endpoints; EXPECT_EQ(e.ep, 1); },
+                               [&](const auto& r) { out.push_back(r.hostTime); }));
+    EXPECT_EQ(endpoints, 1);
     return out;
   };
   EXPECT_EQ(times(first.path), (std::vector<double>{1, 2}));
   EXPECT_EQ(times(second.path), (std::vector<double>{3}));
   writer.Request(first.path + "/no/such/folder");
-  writer.Drain();
+  writer.Request("");
+  ASSERT_TRUE(writer.Drain(2));
+  EXPECT_FALSE(writer.Healthy());
   EXPECT_TRUE(writer.TakeOpenFailure());
   EXPECT_FALSE(writer.TakeOpenFailure());
 }

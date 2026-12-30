@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -70,15 +71,16 @@ class RawCaptureWriter {
   // Whether a Request couldn't open its file, once.
   bool TakeOpenFailure() { return openFailed_.exchange(false); }
   // Waits until everything queued so far is written.
-  void Drain();
+  bool Drain(double timeout = -1);
   void WriteEndpoint(const EndpointInfo& e);
+  void RemoveEndpoints(std::initializer_list<uint16_t> eps);
   void WriteReport(double hostTime, uint16_t ep, bool last, const uint8_t* data, size_t len);
   bool IsOpen() const;
   // WriteEndpoint, WriteReport and Request only queue: the compressing and any file writes are a thread of the
   // writer's own, so a reader thread never waits on the disk. Past kMaxQueued bytes behind, reports are
   // dropped (the recording has a hole; the devices' reads don't stop).
   static constexpr size_t kMaxQueued = 64u << 20;
-  // Includes buffered write/close failures; safe to poll from another thread.
+  // Includes dropped reports and buffered write/close failures; safe to poll from another thread.
   bool Healthy() const { return !failed_.load(); }
 
   // The recent capture: besides any Open() file, always the last `keep` segments of `seconds` each, in
@@ -96,7 +98,7 @@ class RawCaptureWriter {
   };
   struct Segment;  // one gzip member being compressed into memory
   struct Item {  // one queued record
-    bool endpoint = false, request = false;
+    enum Kind { Report, Attach, Detach, Request, Gap } kind = Report;
     EndpointInfo e;     // endpoint
     std::string path;   // request
     double hostTime = 0;  // report
@@ -115,14 +117,14 @@ class RawCaptureWriter {
   size_t queuedBytes_ = 0;
   uint64_t queued_ = 0, written_ = 0;  // items, ever
   bool stop_ = false;
-  std::atomic<bool> active_{false};  // a file open or the recent capture on: worth queueing
+  std::atomic<bool> recording_{false}, keepRecent_{false};  // producer state, independent of writer lag
   std::thread thread_;
   mutable std::mutex mutex_;  // what's recorded: the writer's thread, and Open/Close/SetRecent/SaveRecent
   std::unique_ptr<File> main_;
   std::unique_ptr<Segment> recent_;
-  std::map<uint16_t, EndpointInfo> endpoints_;  // every one seen: each recent segment starts with them
+  std::map<uint16_t, EndpointInfo> endpoints_;  // active endpoints seed new files and recent segments
   double recentSeconds_ = 0, recentStart_ = -1;
-  int recentKeep_ = 6;
+  int recentKeep_ = 6, incompleteSegments_ = 0;
   std::deque<std::shared_ptr<const std::string>> recentDone_;  // finished segments, oldest first
   std::atomic<bool> failed_{false}, openFailed_{false};
 };

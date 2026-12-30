@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -120,18 +121,31 @@ void RawCaptureWriter::Run() {
   }
 }
 
-void RawCaptureWriter::Drain() {
+bool RawCaptureWriter::Drain(double timeout) {
   std::unique_lock l(queueMutex_);
-  drainedCv_.wait(l, [&, until = queued_] { return written_ >= until; });
+  const auto done = [this, until = queued_] { return written_ >= until; };
+  if (timeout >= 0) return drainedCv_.wait_for(l, std::chrono::duration<double>(timeout), done);
+  drainedCv_.wait(l, done);
+  return true;
 }
 
 void RawCaptureWriter::Apply(Item& item) {
-  if (item.request) {
+  if (item.kind == Item::Request) {
     CloseFile();
-    if (!item.path.empty() && !OpenFile(item.path)) openFailed_ = true;
+    if (item.path.empty()) return;
+    if (!OpenFile(item.path)) { openFailed_ = true; return; }
+    // As for a recent segment, include earlier USB and Doorman attachments in queue order.
+    for (const auto& [ep, e] : endpoints_) {
+      const auto record = EndpointRecord(e);
+      Put(*main_, record.data(), record.size());
+    }
     return;
   }
-  if (item.endpoint) {
+  if (item.kind == Item::Detach) {
+    endpoints_.erase(item.e.ep);
+    return;
+  }
+  if (item.kind == Item::Attach) {
     endpoints_[item.e.ep] = item.e;
     const std::string r = EndpointRecord(item.e);
     if (main_) Put(*main_, r.data(), r.size());
@@ -140,7 +154,13 @@ void RawCaptureWriter::Apply(Item& item) {
   }
   if (!main_ && recentSeconds_ <= 0) return;
   const double t = item.hostTime;
-  if (recentSeconds_ > 0 && (!recent_ || t - recentStart_ >= recentSeconds_ || t < recentStart_)) Rotate(t);
+  // Sensors in one batch carry different latency corrections. Only a larger rewind starts a new clock epoch.
+  if (recentSeconds_ > 0 && (!recent_ || t - recentStart_ >= recentSeconds_ || t < recentStart_ - 0.1)) Rotate(t);
+  if (item.kind == Item::Gap) {
+    if (main_) failed_ = true;
+    if (recent_) incompleteSegments_ = recentKeep_;
+    return;
+  }
   if (main_) Put(*main_, item.record.data(), item.record.size());
   if (recent_) recent_->Put(item.record.data(), item.record.size());
 }
@@ -158,7 +178,9 @@ void RawCaptureWriter::Put(File& f, const void* data, size_t n) {
 bool RawCaptureWriter::Open(const std::string& path) {
   Close();
   std::lock_guard lock(mutex_);
-  return OpenFile(path);
+  const bool ok = OpenFile(path);
+  recording_ = ok;
+  return ok;
 }
 
 bool RawCaptureWriter::OpenFile(const std::string& path) {
@@ -170,7 +192,6 @@ bool RawCaptureWriter::OpenFile(const std::string& path) {
   Put(*f, kMagic, 8);
   if (failed_) return false;
   main_ = std::move(f);
-  active_ = true;
   return true;
 }
 
@@ -178,32 +199,32 @@ void RawCaptureWriter::Close() {
   Drain();
   std::lock_guard lock(mutex_);
   CloseFile();
+  recording_ = false;
 }
 
 void RawCaptureWriter::CloseFile() {
   if (main_ && main_->gz && gzclose(gzFile(main_->gz)) != Z_OK) failed_ = true;
   if (main_) main_->gz = nullptr;
   main_.reset();
-  active_ = recentSeconds_ > 0;
 }
 
 void RawCaptureWriter::Request(const std::string& path) {
   Item item;
-  item.request = true;
+  item.kind = Item::Request;
   item.path = path;
   {
     std::lock_guard l(queueMutex_);
     queue_.push_back(std::move(item));
     ++queued_;
+    recording_ = !path.empty();
   }
-  if (!path.empty()) active_ = true;   // what comes until the file is open is for it
   queueCv_.notify_one();
 }
 
 // Endpoints are always queued (kept for the recent segments and a file opened later), never dropped.
 void RawCaptureWriter::WriteEndpoint(const EndpointInfo& e) {
   Item item;
-  item.endpoint = true;
+  item.kind = Item::Attach;
   item.e = e;
   {
     std::lock_guard l(queueMutex_);
@@ -213,8 +234,21 @@ void RawCaptureWriter::WriteEndpoint(const EndpointInfo& e) {
   queueCv_.notify_one();
 }
 
+void RawCaptureWriter::RemoveEndpoints(std::initializer_list<uint16_t> eps) {
+  {
+    std::lock_guard l(queueMutex_);
+    for (auto ep : eps) {
+      auto& item = queue_.emplace_back();
+      item.kind = Item::Detach;
+      item.e.ep = ep;
+      ++queued_;
+    }
+  }
+  queueCv_.notify_one();
+}
+
 void RawCaptureWriter::WriteReport(double hostTime, uint16_t ep, bool last, const uint8_t* data, size_t len) {
-  if (!active_) return;
+  if (!recording_ && !keepRecent_) return;
   if (len > std::numeric_limits<uint16_t>::max()) { failed_ = true; return; }
   Item item;
   item.hostTime = hostTime;
@@ -225,9 +259,16 @@ void RawCaptureWriter::WriteReport(double hostTime, uint16_t ep, bool last, cons
   r.append(reinterpret_cast<const char*>(data), len);
   {
     std::lock_guard l(queueMutex_);
-    if (queuedBytes_ + r.size() > kMaxQueued) return;  // the writer is that far behind: a hole, not a stall
-    queuedBytes_ += r.size();
-    queue_.push_back(std::move(item));
+    if (queuedBytes_ + r.size() > kMaxQueued) {
+      // Mark the hole in order, so even a delayed open or stop attributes it to the right file.
+      if (queue_.back().kind == Item::Gap) return;
+      auto& gap = queue_.emplace_back();
+      gap.kind = Item::Gap;
+      gap.hostTime = hostTime;
+    } else {
+      queuedBytes_ += r.size();
+      queue_.push_back(std::move(item));
+    }
     ++queued_;
   }
   queueCv_.notify_one();
@@ -250,6 +291,7 @@ void RawCaptureWriter::Rotate(double hostTime) {
   while (!recentDone_.empty() && int(recentDone_.size()) >= recentKeep_) recentDone_.pop_front();
   recent_ = std::make_unique<Segment>();
   recentStart_ = hostTime;
+  if (incompleteSegments_) --incompleteSegments_;
   recent_->Put(kMagic, 8);
   for (const auto& [ep, e] : endpoints_) { const std::string r = EndpointRecord(e); recent_->Put(r.data(), r.size()); }
 }
@@ -259,19 +301,22 @@ void RawCaptureWriter::SetRecent(double seconds, int keep) {
   std::lock_guard lock(mutex_);
   recent_.reset();
   recentDone_.clear();
+  incompleteSegments_ = 0;
   recentSeconds_ = seconds;
   recentKeep_ = std::max(keep, 2);
   recentStart_ = -1;
-  active_ = main_ != nullptr || seconds > 0;
+  keepRecent_ = seconds > 0;
 }
 
 bool RawCaptureWriter::SaveRecent(const std::string& path, std::string* error) {
   std::vector<std::shared_ptr<const std::string>> segments;
+  bool incomplete;
   Drain();  // what came in before the save is in it
   {
     std::lock_guard lock(mutex_);
     // The segment being written is finished in a copy and goes on itself: ending it at every save made each one
     // take a place in what's kept, and push the oldest minute out.
+    incomplete = incompleteSegments_ != 0;
     segments.assign(recentDone_.begin(), recentDone_.end());
     if (recent_)
       if (std::string now = Segment(*recent_).Finish(); !now.empty())
@@ -288,7 +333,8 @@ bool RawCaptureWriter::SaveRecent(const std::string& path, std::string* error) {
     if (error) *error = "couldn't write " + path;
     return false;
   }
-  return true;
+  if (incomplete && error) *error = "recording incomplete (reports dropped): " + path;
+  return !incomplete;
 }
 
 RawCaptureReader::~RawCaptureReader() {
