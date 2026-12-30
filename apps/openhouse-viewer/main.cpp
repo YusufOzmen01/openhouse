@@ -81,13 +81,19 @@ class BugReport {
     }
     busy_ = true;
     { std::lock_guard lock(mutex_); status_ = "Saving the bug report..."; }
-    thread_ = std::thread([this, options] {
-      std::string error;
-      const std::string path = lh::SaveBugReport(options, &error);
+    try {
+      thread_ = std::thread([this, options = std::move(options)] {
+        std::string error;
+        const std::string path = lh::SaveBugReport(options, &error);
+        std::lock_guard lock(mutex_);
+        status_ = path.empty() ? "Bug report failed: " + error : "Bug report saved: " + path;
+        busy_ = false;
+      });
+    } catch (const std::system_error& e) {
       std::lock_guard lock(mutex_);
-      status_ = path.empty() ? "Bug report failed: " + error : "Bug report saved: " + path;
+      status_ = std::string("Bug report failed: ") + e.what();
       busy_ = false;
-    });
+    }
   }
 
  private:
