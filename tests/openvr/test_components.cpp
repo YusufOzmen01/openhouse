@@ -2002,9 +2002,15 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   confirm();
   EXPECT_TRUE(poll(1.5).event.confirmed);
   EXPECT_FALSE(poll(2).event.confirmed);
+  {
+    // As VRChat writes it, open all along: Windows' directory listing keeps the size from before.
+    std::ofstream open(replaced, std::ios::app);
+    open << "[IK Debug Log] Calibrating trackers...\n[IK Debug Log] Restore tracking...\n" << std::flush;
+    EXPECT_TRUE(poll(2.5).event.confirmed);
+  }
   // A large, unterminated sparse append must not delay shutdown.
   fs::resize_file(file, 64u << 20);
-  EXPECT_FALSE(monitor.Tick(2.5));
+  EXPECT_FALSE(monitor.Tick(3));
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   const auto stopping = std::chrono::steady_clock::now();
   monitor.Stop();

@@ -143,8 +143,11 @@ class VrchatLogWatcher {
         if (cancel) return {};
         const auto name = e.path().filename().u8string();
         if (name.rfind(u8"output_log_", 0) != 0 || e.path().extension() != ".txt") continue;
-        const Stamp stamp{e.last_write_time(), e.path()};
-        const auto size = e.file_size();
+        if (fs::is_directory(e.path())) throw std::runtime_error("a directory in a log's place");
+        // Asked of the file: MSVC's directory entry has what the listing said, and Windows leaves the size of a file
+        // that's still open, as VRChat's log is, out of date there.
+        const Stamp stamp{fs::last_write_time(e.path()), e.path()};
+        const auto size = fs::file_size(e.path());
         auto [it, fresh] = logs_.try_emplace(e.path());
         auto& log = it->second;
         if (fresh) {
