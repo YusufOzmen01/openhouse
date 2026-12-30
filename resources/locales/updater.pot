@@ -244,7 +244,3 @@ msgstr ""
 #, c-format
 msgid "Repeater %s"
 msgstr ""
-
-#: apps/openhouse-updater/ui.cpp:1090
-msgid "Retry"
-msgstr ""

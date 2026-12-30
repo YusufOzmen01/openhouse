@@ -341,7 +341,7 @@ inline bool NavItem(const char* label, Icon icon, bool selected, float height) {
   const float w = ImGui::GetContentRegionAvail().x, fs = ImGui::GetFontSize();
   const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + w, a.y + height);
   ImGui::PushID(label);
-  const bool pressed = ImGui::InvisibleButton("##nav", ImVec2(w, height));
+  const bool pressed = ImGui::InvisibleButton("##nav", ImVec2(w, height), ImGuiButtonFlags_EnableNav);
   ImGui::PopID();
   const bool hover = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
   const float r = fs * 0.5f;

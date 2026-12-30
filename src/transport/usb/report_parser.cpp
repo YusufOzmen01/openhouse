@@ -12,6 +12,11 @@
 namespace lh::usb {
 namespace {
 
+void DeliverInput(IInputSink* sink, const DeviceId& id, const InputReport& report, double hostTime) {
+  if (auto* delivery = dynamic_cast<InputDelivery*>(sink)) delivery->OnUsbInput(id, report, hostTime);
+  else sink->OnInput(id, report);
+}
+
 constexpr double kTick = 1.0 / 48e6;       // 0x1a96f0
 constexpr double kHalfTick = 1.0 / 96e6;   // 0x1a97b8
 
@@ -217,7 +222,7 @@ namespace lh::usb {
 
 // ---------------------------------------------------------------- Wireless
 
-bool WirelessReportParser::DecodePacket(const uint8_t* pkt, int64_t* imuTicks) {
+bool WirelessReportParser::DecodePacket(const uint8_t* pkt, int64_t* imuTicks, double hostTime) {
   // 0x3d18d0. Each radio slot is 29 bytes, including the two framing bytes.
   if (pkt[1] < 1 || pkt[1] > 27) return false;
   bool ok;
@@ -293,7 +298,7 @@ bool WirelessReportParser::DecodePacket(const uint8_t* pkt, int64_t* imuTicks) {
       in.hasExtended = true;
       for (int i = 0; i < 8; ++i) in.extended[size_t(i)] = uint8_t(pkt_.input8 >> (8 * i));
     }
-    sink_->OnInput(dev_->id, in);
+    DeliverInput(sink_, dev_->id, in, hostTime);
   }
   if (pkt_.hasEvent) {
     const int64_t t = dev_->ticks.Unwrap(pkt_.eventTs, 32);
@@ -345,11 +350,11 @@ bool WirelessReportParser::Parse(double hostTime, const uint8_t* data, size_t le
   if (len < 1 || (data[0] != 0x23 && data[0] != 0x24)) return false;
   if (len < 30) return true;
   int64_t ticks = INT64_MIN;
-  const bool ok1 = DecodePacket(data + 1, &ticks);
+  const bool ok1 = DecodePacket(data + 1, &ticks, hostTime);
   bool sync = lastInBatch && ok1;
   if (data[0] == 0x24 && len >= 59) {
     int64_t t2 = INT64_MIN;
-    if (DecodePacket(data + 0x1e, &t2)) {
+    if (DecodePacket(data + 0x1e, &t2, hostTime)) {
       ticks = t2;
       sync = lastInBatch;
     } else {
@@ -368,7 +373,7 @@ bool WirelessReportParser::Parse(double hostTime, const uint8_t* data, size_t le
   return true;
 }
 
-bool ButtonsReportParser::Parse(double, const uint8_t* data, size_t len) {
+bool ButtonsReportParser::Parse(double hostTime, const uint8_t* data, size_t len) {
   if (len < 3 || data[0] != 0x01) return false;
   const uint16_t type = uint16_t(data[1] | (data[2] << 8));
   const double time = double(dev_->ticks.Last()) * kTick;  // no stamp of its own
@@ -386,7 +391,7 @@ bool ButtonsReportParser::Parse(double, const uint8_t* data, size_t len) {
     in.time = time;
     in.format = InputFormat::Raw;
     in.raw.assign(data + 4, data + 4 + data[3]);
-    sink_->OnInput(dev_->id, in);
+    DeliverInput(sink_, dev_->id, in, hostTime);
     return true;
   }
   // Index controllers report their state in type 0x0700 (~23 Hz), with the radio's 0xa1 record
@@ -415,7 +420,7 @@ bool ButtonsReportParser::Parse(double, const uint8_t* data, size_t len) {
     in.axisX = int16_t(data[0x14] | (data[0x15] << 8));
     in.axisY = int16_t(data[0x16] | (data[0x17] << 8));
   }
-  sink_->OnInput(dev_->id, in);
+  DeliverInput(sink_, dev_->id, in, hostTime);
   return true;
 }
 

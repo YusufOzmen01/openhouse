@@ -100,9 +100,15 @@ void TelemetryServer::Log(double time, LogLevel level, const std::string& serial
   Broadcast(line);
 }
 
+bool TelemetryServer::Connected(uint64_t client) {
+  std::lock_guard lock(mutex_);
+  for (const auto& c : clients_) if (c.id == client) return true;
+  return false;
+}
+
 void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                                    const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                                   const std::vector<DoormanRepeaterStatus>& doormanDongles) {
+                                   const std::vector<DoormanRepeaterStatus>& doormanDongles, const Fingers& fingers) {
   if (!thread_.joinable()) return;
   {
     std::lock_guard lock(mutex_);
@@ -147,6 +153,8 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
                        {"primary", pose.primaryBase ? BaseName(pose.primaryBase) : ""}, {"bases", inFilter},
                        {"coverage", coverage}, {"basesSeen", seeing}, {"result", ResultName(pose.result)},
                        {"holdLeft", pose.holdLeft}});
+    if (fingers && d.info.role == DeviceRole::Controller && d.info.controllerType == ControllerType::Index)
+      devices.back()["fingers"] = fingers(d.info.serial);
   }
   json rx = json::array();
   for (const auto& r : receivers) {
@@ -193,7 +201,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     dongles.push_back(std::move(e));
   }
   const std::string line =
-      json{{"type", "state"}, {"t", time},
+      json{{"type", "state"}, {"t", time}, {"fingerTracking", bool(fingers)},
            {"room", {{"id", snapshot.roomId}, {"settled", room.settled}, {"epoch", room.epoch}, {"settleSigma", room.settleSigma},
                      {"resets", room.resets}, {"learned", learned}, {"seen", seenBases}}},
            {"bases", bases}, {"devices", devices}, {"receivers", rx}, {"dongles", dongles}}

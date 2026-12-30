@@ -5,11 +5,14 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
+#include "lh/session.hpp"
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "common/net.hpp"
+#include "finger_state.hpp"
 #include "lh/log_level.hpp"
 
 namespace openhouse::viewer {
@@ -25,6 +28,7 @@ struct LogLine {
 struct Coverage { std::string base; int frames = 0; double sensors = 0; };
 
 struct Device {
+  std::optional<FingerState> fingers;
   std::string serial, role, model, hand, state, primary, name;
   bool connected = false, enabled = true, charging = false, valid = false, imuDisabled = false, holdCovered = true;
   std::optional<int> battery;
@@ -98,6 +102,7 @@ struct Room {
 };
 
 struct State {
+  bool fingerTracking = false;
   double time = 0;
   Room room;
   std::vector<Device> devices;
@@ -108,7 +113,7 @@ struct State {
 };
 
 // The answer to a command (SendCommand).
-struct Reply { uint64_t id = 0; bool ok = false; std::string error; };
+struct Reply { uint64_t id = 0; bool ok = false; std::string error; std::shared_ptr<lh::TouchMapSample> touchMap; std::string touchMapStatus; };
 
 class TelemetryClient {
  public:

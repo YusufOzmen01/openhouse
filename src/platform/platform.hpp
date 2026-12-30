@@ -312,17 +312,17 @@ inline bool VrserverRunning() {
 // The Watchman dongles' device-info requests (ff 83: a set, then gets) from two processes at
 // once wedge the dongles: SteamVR's watchdog (in Steam) and the driver starting in vrserver each
 // take this lock around them. Per user session. Held by this object until destroyed or Release().
-class DongleQueryLock {
+class ProcessLock {
  public:
-  DongleQueryLock() = default;
-  DongleQueryLock(const DongleQueryLock&) = delete;
-  DongleQueryLock& operator=(const DongleQueryLock&) = delete;
-  ~DongleQueryLock() { Release(); }
+  ProcessLock() = default;
+  ProcessLock(const ProcessLock&) = delete;
+  ProcessLock& operator=(const ProcessLock&) = delete;
+  ~ProcessLock() { Release(); }
   // Waits up to `timeout`; false when the other side still holds it (it's then not taken).
-  bool Acquire(std::chrono::milliseconds timeout) {
+  bool Acquire(std::chrono::milliseconds timeout, const std::filesystem::path& calibration = {}) {
     Release();
 #ifdef _WIN32
-    handle_ = CreateMutexW(nullptr, FALSE, L"Local\\openhouse-dongle-query");
+    handle_ = CreateMutexW(nullptr, FALSE, calibration.empty() ? L"Local\\openhouse-dongle-query" : L"Global\\openhouse-index-fingers");
     if (!handle_) return false;
     const DWORD r = WaitForSingleObject(handle_, static_cast<DWORD>(timeout.count()));
     if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) { held_ = true; return true; }
@@ -332,7 +332,8 @@ class DongleQueryLock {
 #else
     std::string dir = Env("XDG_RUNTIME_DIR");
     if (dir.empty()) dir = "/tmp";
-    fd_ = ::open((dir + "/openhouse-dongle-query.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    const auto path = calibration.empty() ? dir + "/openhouse-dongle-query.lock" : calibration.string() + ".lock";
+    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd_ < 0) return false;
     const auto until = std::chrono::steady_clock::now() + timeout;
     for (;;) {
@@ -369,4 +370,5 @@ class DongleQueryLock {
   int fd_ = -1;
 #endif
 };
+using DongleQueryLock = ProcessLock;
 }

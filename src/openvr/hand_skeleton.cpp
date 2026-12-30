@@ -70,11 +70,6 @@ void BoneTo(vr::VRBoneTransform_t& a, const vr::VRBoneTransform_t& b, float w) {
   SetQ(a, qa * Eigen::Quaternionf(Eigen::AngleAxisf(d.angle() * w, d.axis())));
   for (int k = 0; k < 3; ++k) a.position.v[k] += std::clamp(w, 0.f, 1.f) * (b.position.v[k] - a.position.v[k]);
 }
-float Smooth(float lo, float hi, float x) {
-  const float t = std::clamp((x - lo) / (hi - lo), 0.f, 1.f);
-  return t * t * (3 - 2 * t);
-}
-
 // 0x27ce90 mode 0: Schlick's bias.
 float Bias(float x, float b) { return x / ((1.f / b - 2.f) * (1.f - x) + 1.f); }
 // 0x27d080: v from [lo, hi] onto [out0, out1], clamped.
@@ -107,8 +102,14 @@ std::array<Eigen::Isometry3f, 26> Globals(const Bones& out) {
 }
 
 // Recomputes the aux (fingertip summary) bones from the finger chains.
-void FixAux(Bones& out) {
+void FixAux(Bones& out, HandSkeleton::Joints* joints = nullptr) {
   const auto global = Globals(out);
+  if (joints) {
+    // Wrist origin, preserving the mirrored axes of the submitted skeleton.
+    for (int i = 1; i <= 25; ++i)
+      for (int k = 0; k < 3; ++k)
+        (*joints)[i-1][k] = global[i].translation()[k] - global[1].translation()[k];
+  }
   for (int f = 0; f < 5; ++f) {
     const auto tip = global[f == 0 ? 5 : 10 + (f - 1) * 5];
     SetQ(out[26 + f], Eigen::Quaternionf(tip.rotation()));
@@ -290,7 +291,8 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
   const float dt = std::isfinite(seconds) ? float(std::clamp(seconds, 0.0, 0.25)) : 0.f;
   State& s = state_;
   auto finite = [](double v) { return std::isfinite(v) ? std::clamp(float(v), 0.f, 1.f) : 0.f; };
-  const float fingers[4] = {finite(in.fingerIndex), finite(in.fingerMiddle), finite(in.fingerRing), finite(in.fingerPinky)};
+  const float index = experimental_ && binaryIndex_ ? index_splay_estimation::BinaryIndexCurl(in) : finite(in.fingerIndex);
+  const float fingers[4] = {index, finite(in.fingerMiddle), finite(in.fingerRing), finite(in.fingerPinky)};
   static constexpr float kBias[4] = {0.5f, 0.25f, 0.3f, 0.3f};
   for (int f = 0; f < 4; ++f) {
     Spring(fingers[f], dt, 250, &s.curl[f], &s.curlV[f]);
@@ -364,7 +366,10 @@ void HandSkeleton::Update(const ControllerInput& in, double seconds) {
     s.fade = 0;
   }
   s.fade = std::min(1.f, s.fade + dt / 0.2f);
-  UpdateExperimental(fingers, force, dt);
+  if (experimental_) {
+    s.splayEstimation = s.splayEstimationSolver.Update(in, dt, 0.4f, splayScale_, true, true, true, true, true,
+                                                        profile_ ? &*profile_ : nullptr, binaryIndex_);
+  }
 }
 
 // The splay axes from the open glove pose: for each finger the palm's normal, square to the
@@ -392,61 +397,7 @@ void HandSkeleton::BuildRig() {
   rigOk_ = true;
 }
 
-void HandSkeleton::UpdateExperimental(const float fingers[4], float force, float dt) {
-  State& s = state_;
-  // Curls: the sensors rarely reach 0 or 1 exactly, so the ends are widened a little; then a
-  // one-euro filter: heavy smoothing while a finger is still (the sensors are noisy near the
-  // grip), light while it moves, so a fast curl isn't late.
-  constexpr float kMinCutoff = 1.6f, kBeta = 2.5f, kSpeedCutoff = 2.f;
-  auto alpha = [](float cutoff, float dt) { const float r = 2 * 3.14159265f * cutoff * dt; return r / (r + 1); };
-  float c[4];
-  for (int f = 0; f < 4; ++f) {
-    const float x = std::clamp((fingers[f] - 0.04f) / (0.93f - 0.04f), 0.f, 1.f);
-    if (!s.exInit) { s.exCurl[f] = x; s.exSpeed[f] = 0; }
-    else if (dt > 0) {
-      const float speed = (x - s.exCurl[f]) / dt;
-      s.exSpeed[f] += alpha(kSpeedCutoff, dt) * (speed - s.exSpeed[f]);
-      s.exCurl[f] += alpha(kMinCutoff + kBeta * std::abs(s.exSpeed[f]), dt) * (x - s.exCurl[f]);
-    }
-    c[f] = s.exCurl[f];
-  }
-  Spring(force > 0 ? Smooth(0.f, 0.8f, force) : 0.f, dt, 20, &s.exSqueeze, &s.exSqueezeV);
-  // Joints: the knuckle closes first, the middle joint later, the end joint follows the middle one
-  // (tendons tie them, about 2:3). An open hand at rest isn't flat: each finger toward the pinky
-  // stays a little more curled. Squeezing presses the fingertips into the grip.
-  static constexpr float kRest[4] = {0.f, 0.05f, 0.09f, 0.14f};
-  static constexpr float kRate[3] = {38, 32, 26};
-  for (int f = 0; f < 4; ++f) {
-    const float knuckle = Smooth(0.f, 0.78f, c[f]), middle = Smooth(0.12f, 1.f, c[f]);
-    float target[3] = {std::max(knuckle, 0.5f * kRest[f]), std::max(middle, kRest[f]),
-                       std::max(std::pow(middle, 1.25f), 1.2f * kRest[f])};
-    target[1] += 0.10f * s.exSqueeze * c[f];
-    target[2] += 0.14f * s.exSqueeze * c[f];
-    for (int k = 0; k < 3; ++k) {
-      if (!s.exInit || !(dt > 0)) { if (!s.exInit) s.exJoint[f][k] = target[k]; continue; }
-      Spring(target[k], dt, kRate[k], &s.exJoint[f][k], &s.exJointV[f][k]);
-    }
-  }
-  // Splay: the gap between two neighbours opens as both of them open, so an open hand fans out,
-  // a pointing index stays straight beside the curled middle, and a fist closes together. The
-  // middle finger barely moves; the index goes one way, ring and pinky the other.
-  float open[4];
-  for (int f = 0; f < 4; ++f) open[f] = Smooth(0.2f, 0.95f, 1 - c[f]);
-  auto gap = [&](int a, int b, float most) {
-    const float lo = std::min(open[a], open[b]), hi = std::max(open[a], open[b]);
-    return most * lo * (0.65f + 0.35f * hi);
-  };
-  const float im = gap(0, 1, 0.09f), mr = gap(1, 2, 0.045f), rp = gap(2, 3, 0.1f);
-  const float target[4] = {-im - 0.02f * open[0], 0.2f * (mr - im), mr, mr + rp};
-  for (int f = 0; f < 4; ++f) {
-    const float t = splayScale_ * target[f];
-    if (!s.exInit) s.exSplay[f] = t;
-    else Spring(t, dt, 18, &s.exSplay[f], &s.exSplayV[f]);
-  }
-  s.exInit = true;
-}
-
-// The experimental fingers over the stock thumb: each joint by its own closure, then the splay.
+// Curl each joint as before, then apply the estimated sideways rotation.
 void HandSkeleton::ExperimentalFingers(Bones& out, bool withController) const {
   const State& s = state_;
   if (withController) {
@@ -456,14 +407,13 @@ void HandSkeleton::ExperimentalFingers(Bones& out, bool withController) const {
     const Bones& open = glove_[kOpen];
     for (int f = 0; f < 4; ++f) {
       const int meta = 6 + 5 * f;
-      if (f == 0 && s.trigger > 0) {
-        Blend(out, Lerp(held, glove_[kTriggerCurl], s.trigger), 1, kIndex);
-        continue;
-      }
-      BoneTo(out[meta], open[meta], 1 - s.exJoint[f][0]);
-      for (int k = 0; k < 3; ++k) BoneTo(out[meta + 1 + k], open[meta + 1 + k], 1 - s.exJoint[f][k]);
-      BoneTo(out[meta + 4], open[meta + 4], 1 - s.exJoint[f][2]);
+      BoneTo(out[meta], open[meta], 1 - s.splayEstimation.jointCurl[f][0]);
+      for (int k = 0; k < 3; ++k) BoneTo(out[meta + 1 + k], open[meta + 1 + k], 1 - s.splayEstimation.jointCurl[f][k]);
+      BoneTo(out[meta + 4], open[meta + 4], 1 - s.splayEstimation.jointCurl[f][2]);
     }
+    // Fade into the trigger pose as it starts to move, rather than snapping to it.
+    if(s.trigger>0.02f)
+      Blend(out,Lerp(held,glove_[kTriggerCurl],s.trigger),index_splay_estimation::Smooth(.02f,.12f,s.trigger),kIndex);
   } else if (!hand_.empty()) {
     // Along the fist clip (squeezing, the squeeze clip), each joint at its own time.
     auto fist = [&](float t) { return squeeze_.empty() ? Sample(close_, t) : Lerp(Sample(close_, t), Sample(squeeze_, t), s.squeeze); };
@@ -471,20 +421,42 @@ void HandSkeleton::ExperimentalFingers(Bones& out, bool withController) const {
       const int meta = 6 + 5 * f;
       for (int k = 0; k < 3; ++k) {
         // A pulled trigger closes the index as stock does.
-        float t = std::clamp(s.exJoint[f][k], 0.f, 1.f);
-        if (f == 0 && s.trigger > 0) t = std::max(t, s.indexClose);
+        float t = std::clamp(s.splayEstimation.jointCurl[f][k], 0.f, 1.f);
+        if (f == 0 && s.trigger > 0.02f) t = std::max(t, index_splay_estimation::Normalize(s.trigger,0.02f,1.f));
         const Bones pose = fist(t);
         if (k == 0) BoneTo(out[meta], pose[meta], t);
         BoneTo(out[meta + 1 + k], pose[meta + 1 + k], t);
         if (k == 2) BoneTo(out[meta + 4], pose[meta + 4], t);
       }
     }
+  } else {
+    const Bones& closed=glove_[1];
+    for(int f=0;f<4;++f){
+      const int meta=6+5*f;
+      for(int k=0;k<3;++k){
+        float t=std::clamp(s.splayEstimation.jointCurl[f][k],0.f,1.f);
+        if(f==0&&s.trigger>0.02f)t=std::max(t,index_splay_estimation::Normalize(s.trigger,0.02f,1.f));
+        if(k==0)BoneTo(out[meta],closed[meta],t);
+        BoneTo(out[meta+1+k],closed[meta+1+k],t);
+        if(k==2)BoneTo(out[meta+4],closed[meta+4],t);
+      }
+    }
   }
   if (!rigOk_) return;
   for (int f = 0; f < 4; ++f) {
     auto& prox = out[size_t(7 + 5 * f)];
-    SetQ(prox, Eigen::Quaternionf(Eigen::AngleAxisf(s.exSplay[f], splayAxis_[size_t(f)])) * Q(prox));
+    SetQ(prox, Eigen::Quaternionf(Eigen::AngleAxisf(s.splayEstimation.splay[f], splayAxis_[size_t(f)])) * Q(prox));
   }
+}
+
+void HandSkeleton::ExperimentalThumb(Bones& out, bool withController) const {
+  const auto& s = state_.splayEstimation;
+  if (s.thumbWeight <= 0.0001f) return;
+  const auto& straight = (!withController && !hand_.empty()) ? hand_[0] : glove_[kOpen];
+  const auto& bent = (!withController && !close_.empty()) ? close_.back() : glove_[35];
+  // Only bend the thumb tip; keep the base and controller contact pose. FixAux updates the fingertip.
+  const auto target = Q(straight[4]).slerp(s.thumbTip, Q(bent[4]));
+  SetQ(out[4], Q(out[4]).slerp(s.thumbWeight, target));
 }
 
 Bones HandSkeleton::ThumbPose(const State& s, bool blended) const {
@@ -500,7 +472,7 @@ Bones HandSkeleton::Rest(const State& s) const {
   return Lerp(Lerp(hand_[0], hand_[8], s.restUp), hand_[9], s.restSide);
 }
 
-Bones HandSkeleton::Current(bool withController) const {
+Bones HandSkeleton::Current(bool withController, Joints* joints) const {
   if (glove_.empty()) return {};
   const State& s = state_;
   Bones out;
@@ -523,7 +495,7 @@ Bones HandSkeleton::Current(bool withController) const {
     const Bones rest = Rest(s);
     out = rest;
     // The index goes back to frame 0 as the other three close (their mean closure).
-    Blend(out, hand_[0], std::clamp((s.fist[1] + s.fist[2] + s.fist[3]) / 3, 0.f, 1.f), kIndex);
+    if (!experimental_) Blend(out, hand_[0], std::clamp((s.fist[1] + s.fist[2] + s.fist[3]) / 3, 0.f, 1.f), kIndex);
     auto fist = [&](float t) { return squeeze_.empty() ? Sample(close_, t) : Lerp(Sample(close_, t), Sample(squeeze_, t), s.squeeze); };
     if (experimental_) ExperimentalFingers(out, false);
     else {
@@ -541,10 +513,12 @@ Bones HandSkeleton::Current(bool withController) const {
   } else {
     // No shared animations installed: close onto the glove library's grip.
     out = glove_[kOpen];
-    for (int f = 0; f < 4; ++f) Blend(out, glove_[1], f == 0 ? s.indexClose : s.fist[f], Mask(kIndex + f));
+    if (experimental_) ExperimentalFingers(out, false);
+    else for (int f = 0; f < 4; ++f) Blend(out, glove_[1], f == 0 ? s.indexClose : s.fist[f], Mask(kIndex + f));
     Blend(out, ThumbPose(s, true), 1, kThumb);
   }
-  FixAux(out);
+  if (experimental_) ExperimentalThumb(out, withController);
+  FixAux(out, joints);
   return out;
 }
 

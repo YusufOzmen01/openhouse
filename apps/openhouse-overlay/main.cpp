@@ -336,8 +336,10 @@ int RunOverlay() {
     releaseNextFrame.clear();
     pressedThisFrame.fill(false);
     const auto flushPointer = [&] { if (pointer) io.AddMousePosEvent(pointer->x, pointer->y); pointer.reset(); };
+    bool hidden = false;
     while (overlay->PollNextOverlayEvent(main, &event, sizeof event)) {
       switch (event.eventType) {
+        case vr::VREvent_OverlayHidden: hidden = true; break;
         case vr::VREvent_MouseMove: pointer = ImVec2(event.data.mouse.x, MouseY(event.data.mouse.y)); break;
         case vr::VREvent_MouseButtonDown:
         case vr::VREvent_MouseButtonUp: {
@@ -370,7 +372,8 @@ int RunOverlay() {
     if (wheelX != 0 || wheelY != 0) io.AddMouseWheelEvent(wheelX, wheelY);
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
-    ui.Poll(seconds);
+    const bool visible = overlay->IsOverlayVisible(main);
+    ui.Poll(seconds, hidden || !visible);
     // Alerts go out with the dashboard closed too: an interference warning matters mid-game
     for (const auto& a : ui.TakeAlerts()) {
 #ifdef _WIN32
@@ -386,7 +389,7 @@ int RunOverlay() {
 #endif
     }
     // Drawn only while the dashboard shows it; otherwise it keeps reading the driver, slowly.
-    if (!overlay->IsOverlayVisible(main)) {
+    if (!visible) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
       last = std::chrono::steady_clock::now();
       continue;

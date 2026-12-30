@@ -17,6 +17,12 @@
 
 namespace lh::usb {
 
+// Private delivery metadata. Public input reports keep their device timestamps.
+struct InputDelivery {
+  virtual void OnUsbInput(const DeviceId&, const InputReport&, double readTime) = 0;
+  virtual void OnRadioIdentity(const DeviceId&, bool confirmed) = 0;
+};
+
 // State shared by all endpoints of one physical device.
 struct DeviceState {
   DeviceId id;
@@ -97,7 +103,7 @@ class WirelessReportParser {
   void SeedSubProtocols(int opticalSub, int controllerSub);
 
  private:
-  bool DecodePacket(const uint8_t* pkt, int64_t* imuTicks);
+  bool DecodePacket(const uint8_t* pkt, int64_t* imuTicks, double hostTime);
   void NoteSubProtocols(const Wv2Decoder& d);
   int knownOptical_ = 0xff, knownController_ = 0xff;
   uint64_t lightPackets_ = 0, imuPackets_ = 0;

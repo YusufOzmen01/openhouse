@@ -1,3 +1,4 @@
+#include <limits>
 #include "telemetry_client.hpp"
 
 #include "common/tracker_names.hpp"
@@ -88,6 +89,7 @@ void TelemetryClient::Handle(const std::string& line) {
     while (logs_.size() > kMaxLogs) logs_.pop_front();
   } else if (type == "state") {
     State s;
+    s.fingerTracking = j.contains("fingerTracking") && j.at("fingerTracking") == true;
     s.time = j.value("t", 0.0);
     if (const auto r = j.find("room"); r != j.end() && r->is_object()) {
       s.room.id = r->value("id", "");
@@ -119,6 +121,7 @@ void TelemetryClient::Handle(const std::string& line) {
     }
     for (const auto& d : j.value("devices", json::array())) {
       Device x;
+      if (d.contains("fingers")) x.fingers = FingerState::Parse(d.at("fingers"));
       x.serial = d.value("serial", "");
       x.role = d.value("role", "");
       x.name = lh::telemetry::TrackerDisplayName(j, x.serial);   // trackers from the overlay, any device from its dongle
@@ -188,6 +191,22 @@ void TelemetryClient::Handle(const std::string& line) {
     r.id = j.value("id", 0ull);
     r.ok = j.value("ok", false);
     r.error = j.value("error", "");
+    r.touchMapStatus = j.value("touchMapStatus", "");
+    if (const auto m = j.find("touchMap"); m != j.end() && m->is_object()) {
+      const auto a = m->find("pads"), f = m->find("frames");
+      if (a != m->end() && a->is_array() && a->size() == 42 &&
+          f != m->end() && f->is_number_unsigned() && f->get<uint64_t>() > 0) {
+        lh::TouchMapSample sample;
+        sample.frames = f->get<uint64_t>();
+        bool valid = true;
+        for (size_t i = 0; i < 42; ++i) {
+          const auto& v = (*a)[i];
+          if (!v.is_number_integer() || v.get<double>() < std::numeric_limits<int>::min() || v.get<double>() > std::numeric_limits<int>::max()) { valid = false; break; }
+          sample.pads[i] = v.get<int>();
+        }
+        if (valid) r.touchMap = std::make_shared<lh::TouchMapSample>(sample);
+      }
+    }
     replies_.push_back(std::move(r));
     if (replies_.size() > 256) replies_.erase(replies_.begin());
   }

@@ -69,6 +69,7 @@ bool ControllerInputDecoder::Apply(const InputReport& r, double hostTime) {
   }
   if (!s.trackpadTouch) s.trackpadX = s.trackpadY = 0;
   if (r.hasExtended && r.extended[0] == 0xa1) {
+    ++fingerSequence_;
     const uint8_t touch = r.extended[1];
     s.triggerTouch = touch & 0x01;
     s.systemTouch = touch & 0x08;
