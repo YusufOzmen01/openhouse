@@ -571,7 +571,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   void QueueSave();
   void SaverMain();
   // Here, waiting for the disk: a reset, the end. unlessDeleted: a file deleted meanwhile stays deleted.
-  bool SaveRoomNow(std::string* error, bool unlessDeleted = false);
+  // reset: the old room doesn't come back through the last good copy (RoomMap::Load).
+  bool SaveRoomNow(std::string* error, bool unlessDeleted = false, bool reset = false);
+  void DropCopy();
   uint64_t RoomResets() const override { std::lock_guard lock(mutex_); return roomResets_; }
   void ReplayMain();
   DevicePose MakePose(const Device& d) const;
@@ -590,6 +592,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   // Held while the file is touched, by either thread. The saver never takes mutex_, so waiting for this under it is safe.
   std::mutex fileMutex_;
   bool roomFileSeen_ = false;                   // fileMutex_
+  bool dropCopy_ = false;                       // fileMutex_; the next save that gets through removes the copy
   std::mutex saverMutex_;                       // the four below; never held while waiting for anything
   std::condition_variable saverWake_;
   std::optional<std::string> pendingSave_;      // the map's text, the newest one
@@ -838,7 +841,16 @@ void SessionImpl::Stop() {
       unsaved = pendingSave_ || saveFailed_;   // taken, never written
       deleted = roomFileDeleted_;              // found deleted, not yet acted on
     }
-    if (!deleted && (room_.Dirty() || unsaved)) SaveRoomNow(&err, true);
+    // No later save makes up for this one: a file another program holds is waited for.
+    const auto until = std::chrono::steady_clock::now() + RoomMap::kFileWait;
+    if (!deleted && (room_.Dirty() || unsaved))
+      while (!SaveRoomNow(&err, true) && !err.empty()) {
+        if (std::chrono::steady_clock::now() >= until) {
+          Emit(SessionEventType::Log, "", err, LogLevel::Error);
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
   }
   {
     std::lock_guard lock(saverMutex_);
@@ -2361,12 +2373,25 @@ void SessionImpl::QueueSave() {
   saverWake_.notify_all();
 }
 
-bool SessionImpl::SaveRoomNow(std::string* error, bool unlessDeleted) {
+void SessionImpl::DropCopy() {
+  if (!dropCopy_) return;
+  std::error_code ec;
+  std::filesystem::remove(roomPath_ + ".bak", ec);
+  dropCopy_ = bool(ec);
+}
+
+bool SessionImpl::SaveRoomNow(std::string* error, bool unlessDeleted, bool reset) {
   std::lock_guard file(fileMutex_);
+  if (reset) {
+    dropCopy_ = true;
+    std::lock_guard lock(saverMutex_);
+    pendingSave_.reset();   // the room from before it
+  }
   if (options_.beforeRoomWrite) options_.beforeRoomWrite();
   bool deleted = false;
   if (!room_.Save(roomPath_, error, unlessDeleted && roomFileSeen_ ? &deleted : nullptr)) return false;
   room_.ClearDirty();
+  DropCopy();
   roomFileSeen_ = true;   // only once it's written: a failed write looked like the file being deleted
   std::lock_guard lock(saverMutex_);
   pendingSave_.reset();   // older than this one
@@ -2400,6 +2425,7 @@ void SessionImpl::SaverMain() {
         bool gone = false;   // deleted while it was being written
         const bool ok = RoomMap::Write(roomPath_, *text, &error, roomFileSeen_ ? &gone : nullptr);
         if (ok || gone) roomFileSeen_ = ok;
+        if (ok) DropCopy();
         std::lock_guard l(saverMutex_);
         if (gone) {
           roomFileDeleted_ = true;
@@ -2944,7 +2970,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
   for (auto& [serial, b] : bases_) b.seen = false;
   if (persist_) {
     std::string err;
-    if (!SaveRoomNow(&err)) Emit(SessionEventType::Log, "", "saving the room map: " + err, LogLevel::Warn);
+    if (!SaveRoomNow(&err, false, true)) Emit(SessionEventType::Log, "", "saving the room map: " + err, LogLevel::Warn);
   }
   Emit(SessionEventType::RoomChanged, "", "room reset (" + why + "): every base station is relearned");
   CollectLogs(nullptr);

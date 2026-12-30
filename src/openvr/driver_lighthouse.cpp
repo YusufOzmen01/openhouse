@@ -1695,6 +1695,7 @@ class Provider : public IServerTrackedDeviceProvider {
       radioSession_ = nullptr;
     }
     if (session_) session_->Stop();
+    if (session_) for (const auto& e : session_->PollEvents()) Log(e.level, e.text, e.serial);   // a last save that failed
     step("session");
     session_.reset();
     g_recorder.Close();

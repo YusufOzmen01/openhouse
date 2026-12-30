@@ -15,6 +15,8 @@ Settings are in `~/.config/lh/` on Linux and `%APPDATA%\lh\` on Windows.
 | File | What it is |
 |---|---|
 | `roommap.json` | Delete it to learn the room from scratch. You can delete it while openhouse is running too, it notices and starts learning again right away (same as **Reset room** in openhouse-overlay) |
+| `roommap.json.bak` | The room map as it was one save earlier. openhouse uses it by itself if `roommap.json` is damaged, for example after a power cut |
+| `roommap.json.bad-<number>` | A room map openhouse couldn't read at the start and set aside. It can still be a good one if another program only held it. You can delete it once your room is right |
 | `hostframe.json` | Where your play area is anchored. Delete it to re-anchor |
 | `lastroom.json` | The room you were last in, so SteamVR starts in it |
 | `settings.json` | openhouse's settings, see below |

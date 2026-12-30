@@ -71,7 +71,11 @@ EKF (the oracle tests in `tests/oracle`).
 * Persistence: `$XDG_CONFIG_HOME/lh/roommap.json` (`~/.config/lh/roommap.json`),
   written atomically at most every 10 s when dirty and on `Stop()`. Replays use an
   in-memory map unless `roomMapPath` is given. The file also stores base
-  calibrations and one OOTX frame per base for fast identification.
+  calibrations and one OOTX frame per base for fast identification. A save is flushed
+  to the disk before it takes the file's name; the file it replaces, if it still parses,
+  stays as `roommap.json.bak`, which `Load` uses when `roommap.json` can't be read (that
+  one is kept as `roommap.json.bad-<time>`). A missing file is a new room, copy or not,
+  and a reset's save removes the copy.
 
 ## Room solver (`src/runtime/room_solver.*`)
 

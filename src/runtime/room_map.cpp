@@ -11,6 +11,10 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 namespace lh::runtime {
 namespace {
@@ -48,6 +52,31 @@ json ConfigJson(const BaseConfig& c, const BaseDynamicState& d) {
 
 double Angle(const Eigen::Matrix3d& a, const Eigen::Matrix3d& b) {
   return Eigen::AngleAxisd(a.transpose() * b).angle();
+}
+
+// Writes the file and waits until the disk has it. Renamed before that, a file came out of a crash with its new name
+// and size and nothing but zeros in it: MOVEFILE_WRITE_THROUGH is about the name.
+bool WriteFlushed(const std::filesystem::path& path, const std::string& text) {
+#ifdef _WIN32
+  std::FILE* out = _wfopen(path.c_str(), L"w");
+  const auto flush = [](std::FILE* f) { return _commit(_fileno(f)) == 0; };
+#else
+  std::FILE* out = std::fopen(path.c_str(), "w");
+  const auto flush = [](std::FILE* f) { return fsync(fileno(f)) == 0; };
+#endif
+  if (!out) return false;
+  const bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size() && std::fflush(out) == 0 && flush(out);
+  return std::fclose(out) == 0 && ok;
+}
+
+// The whole file; nothing when it's missing or another program holds it (or a part of it, which reads like its end).
+std::optional<std::string> ReadWhole(const std::filesystem::path& path) {
+  std::error_code ec;
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in || !std::filesystem::is_regular_file(path, ec)) return std::nullopt;
+  std::string text(size_t(in.tellg()), '\0');   // the open file's size: its name may be another file's by now
+  if (!in.seekg(0).read(text.data(), std::streamsize(text.size()))) return std::nullopt;
+  return text;
 }
 }  // namespace
 
@@ -95,10 +124,41 @@ double RoomMap::Now() {
 }
 
 bool RoomMap::Load(const std::string& path, std::string* error) {
+  if (error) error->clear();
+  const auto until = std::chrono::steady_clock::now() + kFileWait;
+  const std::string aside = ".bad-" + std::to_string(std::time(nullptr));
+  std::string line = "room map ";
+  bool broken = false;
+  for (const std::string& name : {path, path + ".bak"}) {
+    const auto file = platform::FsPath(name);
+    std::error_code ec;
+    auto text = ReadWhole(file);
+    for (; !text && std::filesystem::exists(file, ec) && std::chrono::steady_clock::now() < until; text = ReadWhole(file))
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Deleted, to learn a new room: the copy doesn't bring the old one back.
+    if (!text && !std::filesystem::exists(file, ec)) { if (name == path) return true; break; }
+    std::string why = "another program holds it";
+    if (text && Parse(*text, &why)) {
+      if (name != path) {
+        Log(line + "using the last good copy, " + name);
+        dirty_ = broken;   // the next save puts it right; one that's only held is left alone
+      }
+      return true;
+    }
+    // Kept, or the next save replaced it with an empty map and every stored room was lost: its rooms can still be
+    // taken back by hand. A second name, not a move: to the next start a missing file is a deleted one.
+    std::filesystem::create_hard_link(file, platform::FsPath(name + aside), ec);
+    if (ec && text) std::filesystem::rename(file, platform::FsPath(name + aside), ec);   // a disk without them
+    line += name + " cannot be read (" + why + "), " + (ec ? "nor kept (" + ec.message() + ")" : "kept as " + name + aside) + "; ";
+    broken = text.has_value();
+  }
+  if (error) *error = line + "starting a new map";
+  return false;
+}
+
+bool RoomMap::Parse(const std::string& text, std::string* why) {
   try {
-    std::ifstream in(platform::FsPath(path));
-    if (!in) { if (error) error->clear(); return true; }
-    const json j = json::parse(in);
+    const json j = json::parse(text);
     std::vector<Room> rooms;
     for (const auto& r : j.at("rooms")) {
       Room room;
@@ -180,17 +240,9 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
     for (auto& [serial, c] : configs) configs_[serial] = c;
     for (auto& [serial, f] : frames) frames_[serial] = std::move(f);
     active_ = -1;
-    if (error) error->clear();
     return true;
   } catch (const std::exception& e) {
-    // Moved aside, or the next save replaced it with an empty map and every stored
-    // room was lost. Its rooms can still be taken back from that copy by hand.
-    const std::string kept = path + ".bad-" + std::to_string(std::time(nullptr));
-    std::error_code ec;
-    std::filesystem::rename(path, kept, ec);
-    if (error)
-      *error = std::string("room map ") + path + ": " + e.what() +
-               (ec ? std::string(" (could not move it aside: ") + ec.message() + ")" : "; kept as " + kept + ", starting a new map");
+    if (why) *why = e.what();
     return false;
   }
 }
@@ -240,23 +292,35 @@ bool RoomMap::Save(const std::string& path, std::string* error, bool* deleted) c
 
 bool RoomMap::Write(const std::string& path, const std::string& text, std::string* error, bool* deleted) {
   try {
-    const std::filesystem::path target(path);
+    const std::filesystem::path target(path), copy(path + ".bak"), nextCopy(path + ".bak.tmp");
     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
     const std::string temp = path + ".tmp";
-    {
-      std::ofstream out(platform::FsPath(temp));
-      out << text;
-      out.close();  // a write error can show only when the buffer goes out
-      if (!out) throw std::runtime_error("write failed");
+    if (!WriteFlushed(platform::FsPath(temp), text)) throw std::runtime_error("write failed");
+    // The file it replaces becomes the last good copy, if it still reads as a room map. By a second name: nothing is
+    // written, its data has long been on the disk.
+    std::error_code ec;
+    const auto old = ReadWhole(target);
+    bool good = old && RoomMap().Parse(*old, nullptr);
+    if (good) {
+      std::filesystem::remove(nextCopy, ec);
+      std::filesystem::create_hard_link(target, nextCopy, ec);
+      good = !ec;
     }
     // Looked at last, after the slow part: the file can be deleted while it's written.
-    if (std::error_code ec; deleted && !std::filesystem::exists(target, ec) && !ec) {
+    if (deleted && !std::filesystem::exists(target, ec) && !ec) {
       std::filesystem::remove(platform::FsPath(temp), ec);
       *deleted = true;
       if (error) error->clear();
       return false;
     }
     platform::ReplaceFile(temp, target);
+    if (good) try { platform::ReplaceFile(nextCopy, copy); } catch (const std::exception&) {}   // held: the older one stays
+#ifndef _WIN32
+    if (const int folder = ::open(target.parent_path().c_str(), O_RDONLY); folder >= 0) {   // the new name, too
+      ::fsync(folder);
+      ::close(folder);
+    }
+#endif
     if (error) error->clear();
     return true;
   } catch (const std::exception& e) {

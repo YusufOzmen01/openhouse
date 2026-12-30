@@ -14,6 +14,7 @@
 
 #include <Eigen/Geometry>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <limits>
@@ -67,7 +68,10 @@ class RoomMap {
   // the test executable, one Now() never reads.
   static void SetClockForTest(double (*clock)());
   static constexpr int kMinLocateKeyframes = 12;  // keyframes before the solver first places a base
-  // Persistence (own format). Missing file = empty map, not an error.
+  // How long a file another program holds (a virus scanner, a backup) is waited for, where there's no later.
+  static constexpr std::chrono::seconds kFileWait{3};
+  // Persistence (own format). Missing file = empty map, not an error. One that can't be read is kept as <path>.bad-<time>,
+  // and <path>.bak is used, which the save before the last left (Write): true, and the log says so.
   bool Load(const std::string& path, std::string* error = nullptr);
   // `deleted`, when given, says the file was there: gone by the time it would be replaced, it stays gone (deleting it
   // resets the room), nothing is written, *deleted is set and the result is false.
@@ -209,6 +213,7 @@ class RoomMap {
   void SetFrozen(bool frozen) { frozen_ = frozen; }
 
  private:
+  bool Parse(const std::string& text, std::string* why);   // false: not a room map, nothing taken from it
   Room* ActiveRoom() { return active_ < 0 ? nullptr : &rooms_[size_t(active_)]; }
   void Log(std::string text) { logs_.push_back(std::move(text)); }
   // The origin seen for the first time this session: the room re-levelled from its

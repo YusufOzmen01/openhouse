@@ -858,6 +858,7 @@ TEST(RoomMap, SmallTurnKeepsTheSavedLevel) {
   }
   EXPECT_NEAR(savedTilt(), 5.4, 0.05);
   std::filesystem::remove(path);
+  std::filesystem::remove(path + ".bak");
 }
 
 TEST(RoomMap, TurnedOriginStartsANewRoom) {
@@ -2033,6 +2034,170 @@ TEST(RoomMap, PersistsRoomsConfigsAndOotxFrames) {
 }
 
 namespace {
+// Another program with a file open that lets nobody else at it: a virus scanner, a backup.
+class HeldFile {
+ public:
+  explicit HeldFile(const std::string& path) {
+#ifdef _WIN32
+    handle_ = CreateFileW(lh::platform::FsPath(path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+#else
+    (void)path;
+#endif
+  }
+  ~HeldFile() { Release(); }
+  bool Held() const { return handle_ != Nobody(); }
+  void Release() {
+#ifdef _WIN32
+    if (Held()) CloseHandle(handle_);
+#endif
+    handle_ = Nobody();
+  }
+ private:
+#ifdef _WIN32
+  static HANDLE Nobody() { return INVALID_HANDLE_VALUE; }
+  HANDLE handle_ = Nobody();
+#else
+  static int Nobody() { return -1; }
+  int handle_ = -1;
+#endif
+};
+
+std::string Bytes(const std::filesystem::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// A room map in a folder of its own, saved twice with base 0x11 as the origin: the file and the copy beside it.
+struct SavedRoom {
+  std::filesystem::path dir;
+  std::string path;
+
+  explicit SavedRoom(const std::string& name) {
+    dir = std::filesystem::temp_directory_path() / lh::platform::FsPath("lh-test-" + name + "-" + std::to_string(lh::platform::ProcessId()));
+    std::filesystem::remove_all(dir);
+    path = lh::platform::PathUtf8(dir / "roommap.json");
+    RoomMap room;
+    room.OnBaseSeen(Config(0x11), {});
+    room.EstablishOrigin(0x11, {0.1, -0.2}, 1e-6);
+    std::string error;
+    EXPECT_TRUE(room.Save(path, &error)) << error;
+    EXPECT_TRUE(room.Save(path, &error)) << error;
+  }
+  ~SavedRoom() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+  std::filesystem::path File() const { return lh::platform::FsPath(path); }
+  std::filesystem::path Copy() const { return lh::platform::FsPath(path + ".bak"); }
+  void Put(const std::string& bytes) const { std::ofstream(File(), std::ios::binary) << bytes; }
+  // What was set aside.
+  std::vector<std::string> Kept() const {
+    std::vector<std::string> out;
+    for (const auto& e : std::filesystem::directory_iterator(dir))
+      if (lh::platform::PathUtf8(e.path().filename()).starts_with("roommap.json.bad-")) out.push_back(Bytes(e.path()));
+    return out;
+  }
+  // Loads it as the next start does: is the room there?
+  bool Loads(RoomMap* room, std::string* said = nullptr) const {
+    std::string error;
+    room->Load(path, &error);
+    if (said) {
+      *said = error.empty() ? "" : error + "\n";
+      for (const auto& line : room->TakeLogs()) *said += line + "\n";
+    }
+    room->OnBaseSeen(Config(0x11), {});
+    return room->Base(0x11) != nullptr;
+  }
+};
+}  // namespace
+
+// A crash or power cut left the room map empty, cut off or all zeros (a room of weeks was lost to that): the copy of
+// the save before it is used, one line says so, and the broken file is kept.
+TEST(RoomMap, ABrokenFileGivesWayToTheLastGoodCopy) {
+  for (const int kind : {0, 1, 2}) {
+    SavedRoom saved("broken");
+    const std::string good = Bytes(saved.File());
+    ASSERT_GT(good.size(), 100u);
+    const std::string broken = kind == 0 ? std::string(good.size(), '\0') : kind == 1 ? "" : good.substr(0, good.size() / 2);
+    SCOPED_TRACE("broken file of " + std::to_string(broken.size()) + " bytes");
+    saved.Put(broken);
+    RoomMap room;
+    std::string said;
+    EXPECT_TRUE(saved.Loads(&room, &said)) << said;
+    EXPECT_NE(said.find("last good copy"), std::string::npos) << said;
+    EXPECT_EQ(std::count(said.begin(), said.end(), '\n'), 1) << said;
+    EXPECT_EQ(saved.Kept(), std::vector<std::string>{broken});
+    EXPECT_TRUE(std::filesystem::exists(saved.File())) << "a missing file is a deleted one: a new room";
+    // The next save puts the file right, and doesn't make the broken one the copy.
+    EXPECT_TRUE(room.Dirty());
+    EXPECT_TRUE(room.Save(saved.path));
+    EXPECT_EQ(Bytes(saved.Copy()), good);
+    RoomMap again;
+    EXPECT_TRUE(saved.Loads(&again, &said));
+    EXPECT_EQ(said, "");
+  }
+}
+
+// Without a copy that reads, a new room as ever: both files are kept.
+TEST(RoomMap, ABrokenFileAndCopyAreKept) {
+  SavedRoom saved("broken-both");
+  saved.Put("{");
+  std::ofstream(saved.Copy(), std::ios::binary) << "[";
+  RoomMap room;
+  std::string error;
+  EXPECT_FALSE(room.Load(saved.path, &error));
+  EXPECT_NE(error.find("starting a new map"), std::string::npos) << error;
+  EXPECT_EQ(saved.Kept(), std::vector<std::string>{"{"});
+  EXPECT_TRUE(room.Save(saved.path));
+  EXPECT_TRUE(room.Save(saved.path));
+  bool kept = false;
+  for (const auto& e : std::filesystem::directory_iterator(saved.dir)) kept |= Bytes(e.path()) == "[";
+  EXPECT_TRUE(kept);
+}
+
+// Deleting the file asks for a new room: the copy beside it doesn't bring the old one back.
+TEST(RoomMap, ADeletedFileStaysDeletedBesideItsCopy) {
+  SavedRoom saved("deleted");
+  std::filesystem::remove(saved.File());
+  RoomMap room;
+  std::string said;
+  EXPECT_FALSE(saved.Loads(&room, &said));
+  EXPECT_EQ(said.find("last good copy"), std::string::npos) << said;
+}
+
+#ifdef _WIN32
+// A virus scanner has the file just as SteamVR starts: it's waited for, not taken for a missing one, whose place a new
+// room's would take.
+TEST(RoomMap, AFileHeldAtTheStartIsWaitedFor) {
+  SavedRoom saved("held");
+  HeldFile held(saved.path);
+  ASSERT_TRUE(held.Held());
+  std::thread release([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)); held.Release(); });
+  RoomMap room;
+  std::string said;
+  EXPECT_TRUE(saved.Loads(&room, &said));
+  release.join();
+  EXPECT_EQ(said, "");
+  EXPECT_TRUE(saved.Kept().empty());
+}
+
+// Held for longer: the copy is used, and what's in the file is still there after the next saves.
+TEST(RoomMap, AFileHeldThroughTheStartIsKept) {
+  SavedRoom saved("held-long");
+  const std::string good = Bytes(saved.File());
+  HeldFile held(saved.path);
+  ASSERT_TRUE(held.Held());
+  RoomMap room;
+  std::string said, error;
+  EXPECT_TRUE(saved.Loads(&room, &said)) << said;
+  EXPECT_NE(said.find("last good copy"), std::string::npos) << said;
+  EXPECT_FALSE(room.Save(saved.path, &error)) << "replaced a file it couldn't read";
+  EXPECT_NE(error, "");
+  held.Release();
+  EXPECT_TRUE(room.Save(saved.path, &error)) << error;
+  EXPECT_TRUE(room.Save(saved.path, &error)) << error;
+  EXPECT_EQ(saved.Kept(), std::vector<std::string>{good});
+}
+#endif
+
+namespace {
 double testNow = 1e9;
 double TestClock() { return testNow; }
 
@@ -2268,6 +2433,7 @@ TEST(SessionReplay, BootstrapsDespiteOneBadSensor) {
   std::filesystem::remove(room);
   const auto r = Replay(room, capture);
   std::filesystem::remove(room);
+  std::filesystem::remove(room + ".bak");
   for (const char* serial : {"LHR-0AC3E7C8", "LHR-13DA81D1"}) {
     EXPECT_TRUE(HasEvent(r, std::string(serial) + ": ----- BOOTSTRAPPED")) << serial;
     EXPECT_GT(r.valid.count(serial) ? r.valid.at(serial) : 0, 0) << serial;
@@ -2408,6 +2574,7 @@ TEST(SessionReplay, TracksBothDevicesInTheSharedRoom) {
   }
   EXPECT_TRUE(identifiedBeforeAnyDecode || HasEvent(second, "LHR-0704E07A: identified base"));
   std::filesystem::remove(room);
+  std::filesystem::remove(room + ".bak");
 }
 
 }  // namespace
@@ -2873,6 +3040,7 @@ TEST(RoomMap, RoomLearnedWithoutModelScalesIsRefinedOnce) {
   RoomMap again;
   ASSERT_TRUE(again.Load(path));
   std::filesystem::remove(path);
+  std::filesystem::remove(path + ".bak");
   for (const auto& line : again.TakeLogs()) EXPECT_EQ(line.find("model scales"), std::string::npos);
 }
 
@@ -3020,7 +3188,7 @@ TEST(SessionReplay, ASlowDiskDoesntStopThePoses) {
   EXPECT_TRUE(reset) << "the deleted file wasn't noticed";
   session->Stop();
   EXPECT_TRUE(std::filesystem::exists(room));
-  std::filesystem::remove(room);
+  for (const char* end : {"", ".bak"}) std::filesystem::remove(room + end);
 }
 #endif
 
@@ -3039,7 +3207,7 @@ struct HeldSaves {
   ~HeldSaves() {
     release = true;
     session.reset();
-    std::filesystem::remove(room);
+    for (const char* end : {"", ".bak", ".tmp"}) std::filesystem::remove(room + end);
   }
   bool Start(const std::string& capture) {
     SessionOptions options;
@@ -3101,4 +3269,96 @@ TEST(SessionReplay, ADeletionBeforeTheEndStaysDeleted) {
   stop.join();
   EXPECT_FALSE(std::filesystem::exists(s.room));
 }
+
+namespace {
+// A session that never sees a base station (its capture is empty), on this room file.
+std::unique_ptr<Session> Blind(const SavedRoom& saved) {
+  SessionOptions options;
+  options.replayPath = lh::platform::PathUtf8(saved.dir / "empty.lhraw");
+  std::ofstream(saved.dir / "empty.lhraw").close();
+  options.roomMapPath = saved.path;
+  auto session = Session::Create(options);
+  std::string error;
+  EXPECT_TRUE(session->Start(&error)) << error;
+  return session;
+}
+}  // namespace
+
+// The old room doesn't come back after a reset, by the copy of it: not when the reset's file breaks before the next save.
+TEST(SessionReplay, AResetLeavesNoCopyOfTheOldRoom) {
+  for (const bool held : {false, true}) {   // held: it's a later save that gets through
+    SCOPED_TRACE(held);
+    SavedRoom saved("reset");
+    auto session = Blind(saved);
+    {
+      std::optional<HeldFile> other;
+      if (held) other.emplace(saved.path);
+      session->ResetRoom();
+    }
+    std::string error;
+    if (held) EXPECT_TRUE(session->SaveRoom(&error)) << error;
+    session->Stop();
+    saved.Put("");
+    RoomMap room;
+    EXPECT_FALSE(saved.Loads(&room));
+  }
+}
+
+#ifdef _WIN32
+// Another program holds what there is of the room through the start only, and no base station is seen before the end:
+// nothing was learned, so nothing is saved over it, and the next start has the room.
+TEST(SessionReplay, AHeldRoomIsntSavedOverByAnEmptyOne) {
+  for (const std::string now : {"no copy yet", "copy held too", "file broken, copy held"}) {
+    SCOPED_TRACE(now);
+    SavedRoom saved("held-blind");
+    if (now == "no copy yet") std::filesystem::remove(saved.Copy());
+    if (now == "file broken, copy held") saved.Put("");
+    std::unique_ptr<Session> session;
+    {
+      HeldFile file(saved.path), copy(saved.path + ".bak");
+      if (now == "file broken, copy held") file.Release();
+      session = Blind(saved);
+    }
+    session->Stop();
+    RoomMap room;
+    std::string said;
+    EXPECT_TRUE(saved.Loads(&room, &said)) << said;
+  }
+}
+
+// Another program has the room map as the session ends: the last save waits for it.
+TEST(SessionReplay, TheLastSaveWaitsForAHeldFile) {
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  HeldSaves s("held-at-end");
+  ASSERT_TRUE(s.Start(capture));
+  HeldFile held(s.room);
+  ASSERT_TRUE(held.Held());
+  s.session->SetBaseBluetooth("LHB-00000001", "LHB-latest", "1");
+  std::thread release([&] { std::this_thread::sleep_for(std::chrono::seconds(1)); held.Release(); });
+  s.session->Stop();
+  release.join();
+  EXPECT_NE(ReadFile(s.room).find("LHB-latest"), std::string::npos) << "what the session learned last is lost";
+}
+
+// Held for longer than SteamVR would wait: the end comes, the saved room is untouched and the log says so.
+TEST(SessionReplay, AFileHeldPastTheEndIsSaid) {
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  HeldSaves s("held-past-end");
+  ASSERT_TRUE(s.Start(capture));
+  s.session->PollEvents();
+  HeldFile held(s.room);
+  ASSERT_TRUE(held.Held());
+  s.session->SetBaseBluetooth("LHB-00000001", "LHB-latest", "1");
+  const auto start = std::chrono::steady_clock::now();
+  s.session->Stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(6));
+  held.Release();
+  EXPECT_NE(ReadFile(s.room).find("\"rooms\""), std::string::npos);
+  bool said = false;
+  for (const auto& e : s.session->PollEvents()) said |= e.level == LogLevel::Error && e.text.find("saving room map") != std::string::npos;
+  EXPECT_TRUE(said);
+}
+#endif
 #endif
