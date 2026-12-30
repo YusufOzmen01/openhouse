@@ -40,3 +40,17 @@ lifecycleScope.launch {
 
 manager.close()
 ```
+
+## CI and releases
+The `android` job in `.github/workflows/build.yml` builds the release APK on every push and uploads it as the `openhouse-android` artifact (`openhouse-android.apk`), next to the Linux and Windows packages. Release builds (`build-and-sign.yml`) sign it with the key in these repository secrets:
+
+| Secret | What it is |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | the keystore (`.jks`), base64 encoded: `base64 -i release.jks` |
+| `ANDROID_KEYSTORE_PASSWORD` | the keystore's password |
+| `ANDROID_KEY_ALIAS` | the key's alias |
+| `ANDROID_KEY_PASSWORD` | the key's password |
+
+Without them (and on every non-release build), the APK is signed with the runner's debug key. That key changes on every run, so installing a newer build over an older one needs the older one uninstalled first.
+
+Locally, `./gradlew :app:assembleRelease` signs the same way: set `ANDROID_KEYSTORE_FILE` (a path) and the three variables above, or it falls back to the debug key. Build with JDK 17 or 21: the release lint step fails on JDK 25.
