@@ -22,6 +22,7 @@
 #include <thread>
 
 #include "platform/platform.hpp"
+#include "platform/settings_file.hpp"
 #include "lh/input_sink.hpp"
 #include "lh/session.hpp"
 #include "lh/tracker.hpp"
@@ -487,12 +488,13 @@ int SessionCommand(int argc, char** argv) {
   auto session = lh::Session::Create(options);
   // Before Start: a file replay processes samples as soon as it starts.
   if (!options.settingsPath.empty()) {  // the covered-hold keys the driver reads from SteamVR's settings
-    std::ifstream in(options.settingsPath);
-    const auto j = nlohmann::json::parse(in, nullptr, false);
-    if (j.is_object())
+    const auto settings = lh::platform::ReadSettingsFile(options.settingsPath);
+    if (settings) {
+      const auto& j = *settings;
       session->SetHoldCovered(j.value("holdCoveredTrackers", false), j.value("holdCoveredControllers", false),
                               1e9,   // as the driver: held for as long as they're connected
                               j.value("moveCoveredBody", j.value("moveCoveredLegs", false)), j.value("moveCoveredArms", false));
+    }
   }
   session->SetBodyRoles(roles);
   session->SetBodyHeight(bodyHeight);
