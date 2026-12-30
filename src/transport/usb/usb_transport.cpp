@@ -484,23 +484,11 @@ void UsbTransport::TakeLateOpens() {
 }
 
 void UsbTransport::SetCapture(const std::string& path) {
-  std::lock_guard lock(captureMutex_);
-  captureRequest_ = path;
-  haveCaptureRequest_ = true;
+  capture_.Request(path);
 }
 
 bool UsbTransport::FinishCapture(double timeout) {
-  const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
-  while (true) {
-    {
-      std::lock_guard lock(captureMutex_);
-      if (!haveCaptureRequest_) break;
-    }
-    if (std::chrono::steady_clock::now() > until) return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  capture_.Drain();
-  return true;
+  return capture_.Drain(timeout) && capture_.Healthy();
 }
 
 bool UsbTransport::Start() {
@@ -1113,7 +1101,11 @@ void UsbTransport::Stop() {
   for (auto& o : pending_) hid_close(o.dev);
   pending_.clear();
   std::set<DeviceId> detached;
-  for (auto& o : open_) { hid_close(o.dev); if (!o.disconnected) detached.insert(o.info.serial); }
+  for (auto& o : open_) {
+    hid_close(o.dev);
+    capture_.RemoveEndpoints({o.info.ep});
+    if (!o.disconnected) detached.insert(o.info.serial);
+  }
   open_.clear();
   {
     std::lock_guard lock(pathsMutex_);
@@ -1240,23 +1232,6 @@ void UsbTransport::Run() {
         if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
         open_.push_back(o);
       }
-    }
-    if (haveCaptureRequest_) {
-      // Queued before the request counts as taken (FinishCapture).
-      std::lock_guard lock(captureMutex_);
-      if (captureRequest_) {
-        capture_.Request(*captureRequest_);
-        if (!captureRequest_->empty()) {
-          for (const auto& o : open_) capture_.WriteEndpoint(o.info);
-          // Doorman Dongle devices too: they wrote theirs when they attached, before this
-          // file existed, and without them every report of theirs in it was unreadable (a
-          // recording started mid-session had no Doorman devices at all).
-          for (const auto& dongle : DoormanDongles())
-            for (const auto& e : dongle->Endpoints()) capture_.WriteEndpoint(e);
-        }
-      }
-      captureRequest_.reset();
-      haveCaptureRequest_ = false;
     }
     if (capture_.TakeOpenFailure()) Log(LogLevel::Error, "cannot open the capture file\n");
     std::vector<HapticCommand> commands;
@@ -1464,6 +1439,7 @@ void UsbTransport::Run() {
       Log(LogLevel::Info, "%s: unplugged (%s)\n", it->info.serial.c_str(), it->path.c_str());
       if (!it->receiver.empty()) DropReceiver(it->receiver);
       hid_close(it->dev);
+      capture_.RemoveEndpoints({it->info.ep});
       decoder_.RemoveEndpoint(it->info.ep);
       if (it->info.kind == EndpointKind::Imu && it->receiver.empty()) doormanCarriers_.RemoveWired(it->info.serial);
       {

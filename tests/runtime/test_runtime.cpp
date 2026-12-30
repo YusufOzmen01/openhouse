@@ -2741,6 +2741,39 @@ TEST(MixedLight, TheCommandLineWins) {
   EXPECT_TRUE(MixedFromSettings(R"({"mixedLight": false})", true).enabled);
 }
 
+#ifdef LH_TEST_USB
+TEST(RawCapture, LaterRecordingReplaysOnlyCurrentEndpoints) {
+  const auto root = std::filesystem::temp_directory_path() / ("lh-members-" + std::to_string(lh::platform::ProcessId()));
+  std::filesystem::create_directories(root);
+  usb::RawCaptureWriter writer;
+  usb::EndpointInfo e;
+  e.serial = "LHR-A";
+  e.configJson = kTestTrackerConfig;
+  writer.WriteEndpoint(e);
+  writer.Request((root / "first.lhraw").string());
+  writer.RemoveEndpoints({e.ep});
+  writer.Request("");
+  ++e.ep;
+  e.serial = "LHR-B";
+  writer.WriteEndpoint(e);
+  writer.Request((root / "second.lhraw").string());
+  writer.Close();
+  for (const auto& [file, id] : std::map<std::string, std::string>{{"first.lhraw", "LHR-A"}, {"second.lhraw", "LHR-B"}}) {
+    SessionOptions options;
+    options.replayPath = (root / file).string();
+    options.replayRealtime = false;
+    auto session = Session::Create(options);
+    ASSERT_TRUE(session->Start());
+    for (int i = 0; i < 100 && !session->Finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto snapshot = session->Snapshot();
+    session->Stop();
+    ASSERT_EQ(snapshot.devices.size(), 1u);
+    EXPECT_EQ(snapshot.devices.front().info.serial, id);
+  }
+  std::filesystem::remove_all(root);
+}
+#endif
+
 // Per-device opt-out of the covered hold: settings.json "holdCoveredExcept", read, and saved only
 // when non-empty or already there.
 TEST(CoveredHold, ExceptListIsReadAndSaved) {

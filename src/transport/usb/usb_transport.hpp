@@ -197,7 +197,7 @@ class UsbTransport {
   // Starts (a path) or stops (empty) a .lhraw capture while running; every open device is
   // written first, so the file replays like one started with the session.
   void SetCapture(const std::string& path);
-  // Waits until the file of a SetCapture before is written (false: the reader didn't take it in time).
+  // Waits until the file of a SetCapture before is written (false on timeout or writer failure).
   bool FinishCapture(double timeout = 10);
   bool SaveRecentCapture(const std::string& path, std::string* error) { return capture_.SaveRecent(path, error); }
   // Queued to the HID reader: never issue feature reports from host callbacks.
@@ -372,9 +372,6 @@ class UsbTransport {
   std::vector<Open> pending_;
   std::mutex pendingMutex_;
   std::atomic<bool> havePending_{false};
-  std::mutex captureMutex_;
-  std::optional<std::string> captureRequest_;
-  std::atomic<bool> haveCaptureRequest_{false};
   std::thread probe_;
   // Paths of every interface open (or idle) now; the reader thread drops a path when
   // its interface goes away, so a replugged receiver is opened again.

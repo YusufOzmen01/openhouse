@@ -214,6 +214,7 @@ struct UsbTransportTestAccess {
     endpoint.info.ep = t.nextEp_++;
     endpoint.info.kind = kind;
     endpoint.info.serial = serial;
+    t.capture_.WriteEndpoint(endpoint.info);
     t.decoder_.AddEndpoint(endpoint.info);
     t.open_.push_back(std::move(endpoint));
   }
@@ -414,6 +415,18 @@ class Doorman : public testing::Test {
     for (const auto& r : transport->Receivers())
       if (r.kind == "openhouse") out[r.serial] = r.connected;
     return out;
+  }
+  void CheckRecordingEndpoints() {
+    const auto file = (configs / "current.lhraw").string();
+    transport->SetCapture(file);
+    transport->SetCapture("");
+    ASSERT_TRUE(transport->FinishCapture());
+    std::map<uint16_t, std::string> actual, expected;
+    for (const auto& e : transport->Endpoints()) expected[e.ep] = e.serial;
+    lh::usb::RawCaptureReader reader;
+    ASSERT_TRUE(reader.Open(file));
+    ASSERT_TRUE(reader.ReadAll([&](const auto& e) { actual.emplace(e.ep, e.serial); }, [](const auto&) {}));
+    EXPECT_EQ(actual, expected);
   }
   size_t EndpointsOf(const std::string& device) const {
     const auto eps = transport->Endpoints();
@@ -1100,6 +1113,7 @@ TEST_F(Doorman, UnplugOneOfTwoKeepsTheOtherAndReplugReopensIt) {
   EXPECT_FALSE(transport->SetPairing("OHDG-TESTA", 5000));
   EXPECT_EQ(EndpointsOf(Serial(kA1)), 0u);
   EXPECT_EQ(EndpointsOf(Serial(kB1)), 3u);
+  CheckRecordingEndpoints();
   // B carries on: its data is read, its device takes commands.
   Queue("B0", Imu(0, 1));
   transport->Haptic(Serial(kB1), 160, 1.0, 0.01);
@@ -1115,6 +1129,20 @@ TEST_F(Doorman, UnplugOneOfTwoKeepsTheOtherAndReplugReopensIt) {
   EXPECT_EQ(sink.Count(Serial(kA1) + ": connected on Doorman Dongle OHDG-TESTA slot 0"), 2u);
   EXPECT_EQ(Slots().at("OHDG-TESTA/0"), Serial(kA1));
   EXPECT_EQ(EndpointsOf(Serial(kA1)), 3u);
+}
+
+TEST_F(Doorman, NewCapturesForgetUnpluggedUsbEndpoints) {
+  fake::plugged.push_back({"watchman-b", L"WATCHMAN-B", 0});
+  Access::AddEndpoint(*transport, "watchman-b", Serial(kB1));
+  for (int i = 0; i < 2; ++i) {
+    fake::plugged.push_back({"watchman-a", L"WATCHMAN-A", 0});
+    Access::AddEndpoint(*transport, "watchman-a", Serial(kA1));
+    CheckRecordingEndpoints();
+    fake::Unplug("watchman-a");
+    Access::Pass(*transport);
+    EXPECT_EQ(EndpointsOf(Serial(kA1)), 0u);
+    CheckRecordingEndpoints();
+  }
 }
 
 TEST_F(Doorman, SameDeviceOnTwoDonglesIsSetUpOnce) {
@@ -1150,6 +1178,7 @@ TEST_F(Doorman, SameDeviceOnTwoDonglesIsSetUpOnce) {
   EXPECT_EQ(EndpointsOf(Serial(kA1)), 3u);
   EXPECT_EQ(sink.CountContaining("no config"), 0u);   // set up on B with the config it waited with
   EXPECT_NE(ImuConfigOf(Serial(kA1)), "");
+  CheckRecordingEndpoints();
   const auto after = transport->Endpoints();
   for (const auto& e : after)
     for (const auto& b : before) EXPECT_NE(e.ep, b.ep);   // new endpoint ids, never reused
