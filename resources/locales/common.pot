@@ -87,7 +87,7 @@ msgstr ""
 #: apps/doorman-dongle-manager/ui.cpp:739
 #: apps/doorman-dongle-manager/ui.cpp:4711
 #: apps/openhouse-overlay/ui.cpp:373
-#: apps/openhouse-overlay/ui.cpp:1865
+#: apps/openhouse-overlay/ui.cpp:2048
 msgid "About"
 msgstr ""
 
@@ -332,18 +332,18 @@ msgstr ""
 #: apps/openhouse-installer/ui.cpp:1934
 #: apps/openhouse-installer/ui.cpp:2570
 #: apps/openhouse-installer/ui.cpp:2603
-#: apps/openhouse-overlay/ui.cpp:2607
+#: apps/openhouse-overlay/ui.cpp:2799
 msgid "Next"
 msgstr ""
 
 #: apps/openhouse-installer/ui.cpp:1957
-#: apps/openhouse-overlay/ui.cpp:2600
+#: apps/openhouse-overlay/ui.cpp:2792
 msgid "Skip"
 msgstr ""
 
 #: apps/openhouse-installer/ui.cpp:2002
 #: apps/openhouse-installer/ui.cpp:2064
-#: apps/openhouse-overlay/ui.cpp:1885
+#: apps/openhouse-overlay/ui.cpp:2068
 msgid "Reinstall"
 msgstr ""
 
@@ -380,7 +380,7 @@ msgstr ""
 #: apps/openhouse-installer/ui.cpp:2461
 #: apps/openhouse-installer/ui.cpp:2483
 #: apps/openhouse-installer/ui.cpp:3108
-#: apps/openhouse-overlay/ui.cpp:2487
+#: apps/openhouse-overlay/ui.cpp:2679
 msgid "Recommended"
 msgstr ""
 

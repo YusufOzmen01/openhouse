@@ -185,7 +185,7 @@ int Usage() {
           "  lhtool track IN.lhraw [--db DATABASE.json]\n"
           "  lhtool track live [SECONDS] [--db DATABASE.json]\n"
           "  lhtool session IN.lhraw|live [--seconds N] [--rate HZ] [--room ROOM.json] [--realtime] [--disable SERIAL]... [--settings SETTINGS.json] [--steam-db DB.json|-] [--preinit DIR|-]\n"
-          "      [--from S] [--to S] [--only SERIAL]... [--trace OUT.jsonl] [--smoothing S] [--no-acceleration] [--mixed-light]\n"
+          "      [--from S] [--to S] [--only SERIAL]... [--trace OUT.jsonl] [--trace-health] [--smoothing S] [--no-acceleration] [--mixed-light]\n"
           "      [--mixed-no-rotor-reference] [--mixed-switch S]... [--hide-light SERIAL:FROM:TO]... [--role SERIAL=ROLE]...\n"
           "      [--body-height M]\n"
           "      replay window (capture seconds), devices, and every pose at 100 Hz of capture time;\n"
@@ -450,6 +450,7 @@ int SessionCommand(int argc, char** argv) {
     else if (a == "--from" && i + 1 < argc) options.replayFrom = std::atof(argv[++i]);
     else if (a == "--to" && i + 1 < argc) options.replayTo = std::atof(argv[++i]);
     else if (a == "--only" && i + 1 < argc) options.replayOnly.push_back(argv[++i]);
+    else if (a == "--trace-health") options.replayTraceHealth = true;
     else if (a == "--trace" && i + 1 < argc) options.replayTracePath = argv[++i];
     else if (a == "--mixed-light") options.mixedLight.enabled = true;
     else if (a == "--mixed-rotor-reference") options.mixedLight.rotorReference = true;  // the default

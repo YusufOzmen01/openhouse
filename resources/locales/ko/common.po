@@ -98,7 +98,7 @@ msgstr "리피터"
 #: apps/doorman-dongle-manager/ui.cpp:739
 #: apps/doorman-dongle-manager/ui.cpp:4711
 #: apps/openhouse-overlay/ui.cpp:373
-#: apps/openhouse-overlay/ui.cpp:1865
+#: apps/openhouse-overlay/ui.cpp:2048
 msgid "About"
 msgstr "정보"
 
@@ -343,18 +343,18 @@ msgstr "firmwares 폴더에서 펌웨어를 찾을 수 없습니다"
 #: apps/openhouse-installer/ui.cpp:1934
 #: apps/openhouse-installer/ui.cpp:2570
 #: apps/openhouse-installer/ui.cpp:2603
-#: apps/openhouse-overlay/ui.cpp:2607
+#: apps/openhouse-overlay/ui.cpp:2799
 msgid "Next"
 msgstr "다음"
 
 #: apps/openhouse-installer/ui.cpp:1957
-#: apps/openhouse-overlay/ui.cpp:2600
+#: apps/openhouse-overlay/ui.cpp:2792
 msgid "Skip"
 msgstr "건너뛰기"
 
 #: apps/openhouse-installer/ui.cpp:2002
 #: apps/openhouse-installer/ui.cpp:2064
-#: apps/openhouse-overlay/ui.cpp:1885
+#: apps/openhouse-overlay/ui.cpp:2068
 msgid "Reinstall"
 msgstr "다시 설치"
 
@@ -391,7 +391,7 @@ msgstr "Tundra 수신기"
 #: apps/openhouse-installer/ui.cpp:2461
 #: apps/openhouse-installer/ui.cpp:2483
 #: apps/openhouse-installer/ui.cpp:3108
-#: apps/openhouse-overlay/ui.cpp:2487
+#: apps/openhouse-overlay/ui.cpp:2679
 msgid "Recommended"
 msgstr "권장"
 

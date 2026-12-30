@@ -32,6 +32,7 @@ class RoomSettle {
     bool learned = false;  // BaseStationState::learned
     bool Good() const { return placed && learned; }
   };
+  static Base Station(const BaseStationState& b, const Eigen::Isometry3d& rawFromWorld);
   // Returns whether the room is settled now; epoch() bumps on a new settled room.
   bool Update(const std::vector<Base>& bases, double now);
   // The room was reset: unsettled, and the next settled room is a new epoch.
