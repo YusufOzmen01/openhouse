@@ -23,7 +23,7 @@ else()
   # The filter is a quarter faster with AVX2, which every PC that runs VR has. Eigen keeps the 16-byte
   # alignment it has without AVX, so matrices still match a Ceres built without it (a distro's).
   # The package triplets (cmake/triplets) build Ceres with the same flags.
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT ANDROID)
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mavx2> $<$<COMPILE_LANGUAGE:C,CXX>:-mfma>
                         # Only Eigen uses FMA. GCC would also merge a*b+c everywhere else, which rounds the light's
                         # timing differently from the stock driver's.
@@ -80,9 +80,16 @@ if(WIN32)
   enable_language(RC)
 endif()
 include(cmake/windows/lh_windows_resources.cmake)
-find_package(Eigen3 REQUIRED NO_MODULE)
-find_package(Ceres REQUIRED)
-find_package(nlohmann_json REQUIRED)
+# A parent project (apps/openhouse-android) may provide these itself.
+if(NOT TARGET Eigen3::Eigen)
+  find_package(Eigen3 REQUIRED NO_MODULE)
+endif()
+if(NOT TARGET Ceres::ceres)
+  find_package(Ceres REQUIRED)
+endif()
+if(NOT TARGET nlohmann_json::nlohmann_json)
+  find_package(nlohmann_json REQUIRED)
+endif()
 find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -155,6 +162,20 @@ if(LH_BUILD_USB)
     find_package(hidapi CONFIG REQUIRED)
     set(LH_HIDAPI_TARGET hidapi::hidapi)
     find_path(HIDAPI_PARENT_DIR NAMES "hidapi/hidapi.h")
+  elseif(ANDROID)
+    # hidapi over usbdevfs, on file descriptors the app gets from Android's UsbManager
+    # (third_party/hidapi/android/hid_android.h, apps/openhouse-android).
+    # hidapi.h is copied out on its own: third_party/hidapi has a VERSION file, which <version>
+    # finds on a case-insensitive disk (a Mac or Windows host building for Android).
+    configure_file(third_party/hidapi/hidapi/hidapi.h ${CMAKE_CURRENT_BINARY_DIR}/hidapi_include/hidapi/hidapi.h COPYONLY)
+    add_library(lh_hidapi STATIC third_party/hidapi/android/hid_android.cpp)
+    set_target_properties(lh_hidapi PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(lh_hidapi PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/hidapi_include>
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/hidapi/android>)
+    target_link_libraries(lh_hidapi PUBLIC log)
+    install(TARGETS lh_hidapi EXPORT lighthouseTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    set(LH_HIDAPI_TARGET lh_hidapi)
   else()
     # hidapi's hidraw backend, built in with hidden symbols (third_party/hidapi/README.md):
     # a host's own hidapi (monado-service: libusb backend) must not replace it.
