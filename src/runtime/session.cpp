@@ -1,5 +1,5 @@
 // lh::Session implementation: transport -> per-device trackers + shared room map.
-#include "lh/session.hpp"
+#include "runtime/driver_session.hpp"
 #include "platform/platform.hpp"
 
 #include <nlohmann/json.hpp>
@@ -198,7 +198,7 @@ ControllerType ControllerTypeFromConfig(const std::string& configJson) {
   return IsMappedInput(j) ? ControllerType::Mapped : ControllerType::Index;
 }
 
-class SessionImpl final : public Session, public InputSinkBase {
+class SessionImpl final : public DriverSession, public InputSinkBase {
  public:
   void OnTransportLog(LogLevel level, const std::string& text) override {
     std::lock_guard lock(mutex_);
@@ -282,9 +282,12 @@ class SessionImpl final : public Session, public InputSinkBase {
     return false;
 #endif
   }
-  void FinishCapture() override {
+  void FinishCapture() override { FinishRecording(); }
+  bool FinishRecording() override {
 #ifdef LH_RUNTIME_USB
-    if (usb_) usb_->FinishCapture();
+    return usb_ && usb_->FinishCapture();
+#else
+    return false;
 #endif
   }
   bool SaveRecentCapture(const std::string& path, std::string* error) override {
@@ -2990,10 +2993,14 @@ bool SessionImpl::SaveRoom(std::string* error) {
   return SaveRoomNow(error);
 }
 
+std::unique_ptr<DriverSession> DriverSession::Create(const SessionOptions& options) {
+  return std::make_unique<SessionImpl>(options);
+}
+
 }  // namespace runtime
 
 std::unique_ptr<Session> Session::Create(const SessionOptions& options) {
-  return std::make_unique<runtime::SessionImpl>(options);
+  return runtime::DriverSession::Create(options);
 }
 
 }  // namespace lh
