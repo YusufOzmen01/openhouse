@@ -1665,6 +1665,24 @@ TEST(SettingsCache, ASlowReadDoesntHoldUpTheReader) {
 
 // The driver can write a file before it first reads it (moving old settings over at start): edits from outside, as
 // the overlay makes them, are still picked up.
+TEST(SettingsCache, UnreadableFirstFileRetriesWithoutEnablingDefaults) {
+  std::atomic<bool> bad{true};
+  lh::openvr::SettingsCache cache([&](const std::string&) -> std::optional<nlohmann::json> {
+    if (bad) return {};
+    return nlohmann::json{{"vrchatCalibration", false}};
+  }, std::chrono::milliseconds(5));
+  bool loaded;
+  EXPECT_TRUE(cache.Get("prefs", &loaded).empty());
+  EXPECT_FALSE(loaded);
+  bad = false;
+  for (int i = 0; i < 400 && !loaded; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    cache.Get("prefs", &loaded);
+  }
+  EXPECT_TRUE(loaded);
+  EXPECT_FALSE(cache.Get("prefs").value("vrchatCalibration", true));
+}
+
 TEST(SettingsCache, AFileWrittenBeforeItsFirstReadIsStillWatched) {
   using namespace std::chrono_literals;
   std::atomic<int> value{1};
