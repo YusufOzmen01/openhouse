@@ -729,12 +729,12 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   auto readLines = [&](int want) {
     std::vector<nlohmann::json> out;
     std::string buf;
-    for (int i = 0; i < 200 && int(out.size()) < want; ++i) {
-      char chunk[4096];
+    for (int i = 0; i < 1000 && int(out.size()) < want; ++i) {
+      char chunk[65536];
       const long n = lh::net::RecvSome(s, chunk, sizeof chunk);
       if (n > 0) buf.append(chunk, size_t(n));
       for (size_t nl; (nl = buf.find('\n')) != std::string::npos; buf.erase(0, nl + 1)) out.push_back(nlohmann::json::parse(buf.substr(0, nl)));
-      if (int(out.size()) < want) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if (n <= 0 && int(out.size()) < want) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return out;
   };
@@ -787,6 +787,65 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   EXPECT_EQ(dj[1]["main"], "OHDG-A");
   EXPECT_EQ(dj[1]["heard"], nlohmann::json::parse(R"([{"slot":2,"perSec":100.0,"rssi":-62}])"));
   EXPECT_EQ(next[1]["level"], "DEBUG");
+
+  // The server reads commands on the same pass that sends this log. Leave the command queued at Stop.
+  const std::string command = "{\"type\":\"command\",\"cmd\":\"detectRoles\"}\n";
+  ASSERT_EQ(lh::net::SendSome(s, command.data(), command.size()), long(command.size()));
+  server.Log(2.2, lh::LogLevel::Info, "", "before restart");
+  ASSERT_EQ(readLines(1).size(), 1u);
+  lh::net::Close(s);
+  s = lh::net::ConnectLoopback(port);
+  ASSERT_NE(s, lh::net::kInvalid);
+  const auto reconnect = readLines(4);
+  ASSERT_EQ(reconnect.size(), 4u);
+  EXPECT_EQ(reconnect.back()["text"], "before restart");
+  lh::net::Close(s);
+  server.Stop();
+
+  ASSERT_TRUE(server.Start(port + 1, "second-host", &error)) << error;
+  EXPECT_TRUE(server.TakeCommands().empty());
+  s = lh::net::ConnectLoopback(port + 1);
+  ASSERT_NE(s, lh::net::kInvalid);
+  server.Log(3, lh::LogLevel::Info, "", "current");
+  const auto again = readLines(2);
+  ASSERT_EQ(again.size(), 2u);
+  EXPECT_EQ(again.front()["host"], "second-host");
+  EXPECT_EQ(again.back()["text"], "current");
+  server.PublishState(3.0, {}, {}, {}, {}, {});
+  const auto fresh = readLines(1);
+  ASSERT_EQ(fresh.size(), 1u);
+  EXPECT_EQ(fresh.front()["settings"], nlohmann::json::object());
+
+  std::string burst;
+  for (size_t i = 0; i <= server.kMaxPending; ++i) burst += command;
+  ASSERT_EQ(lh::net::SendSome(s, burst.data(), burst.size()), long(burst.size()));
+  char byte;
+  long received = 0;
+  for (int i = 0; i < 100 && received == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    received = lh::net::RecvSome(s, &byte, 1);
+  }
+  EXPECT_LT(received, 0);
+  EXPECT_EQ(server.TakeCommands().size(), server.kMaxPending);
+  lh::net::Close(s);
+
+  for (int i = 0; i < 9; ++i) server.Log(4, lh::LogLevel::Info, "", std::string(1 << 20, 'x'));
+  server.Log(5, lh::LogLevel::Info, "", "newest");
+  s = lh::net::ConnectLoopback(port + 1);
+  ASSERT_NE(s, lh::net::kInvalid);
+  const auto recent = readLines(9);  // hello, seven full lines and the last small line
+  ASSERT_EQ(recent.size(), 9u);
+  EXPECT_EQ(recent.front()["host"], "second-host");
+  EXPECT_EQ(recent.back()["text"], "newest");
+
+  const std::string prefix(60 << 10, 'x'), suffix = std::string(5 << 10, 'y') + "\n";
+  ASSERT_EQ(lh::net::SendSome(s, prefix.data(), prefix.size()), long(prefix.size()));
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  ASSERT_EQ(lh::net::SendSome(s, suffix.data(), suffix.size()), long(suffix.size()));
+  for (int i = 0; i < 100 && lh::net::RecvSome(s, &byte, 1) == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_LT(lh::net::RecvSome(s, &byte, 1), 0);
+  EXPECT_TRUE(server.TakeCommands().empty());
   lh::net::Close(s);
   server.Stop();
 }
