@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Valve: headsets, controllers, trackers, Watchman dongles -->
+    <usb-device vendor-id="10462" /> <!-- 0x28de -->
+    <!-- openhouse Doorman Dongle -->
+    <usb-device vendor-id="26471" /> <!-- 0x6767 -->
+</resources>

@@ -5,6 +5,7 @@
 - [The library](#the-library)
 - [Tools](#tools)
 - [Building](#building)
+- [Android](#android)
 
 ## The library
 All of the tracking is in a C++ library (`liblh`), separate from the SteamVR driver, so you can use it in your own app without SteamVR. `lh::Session` (`include/lh/session.hpp`) opens the devices, tracks them and gives you their poses, inputs and the base stations.
@@ -32,3 +33,6 @@ For the release packages:
 - `scripts/build-firmware.sh` builds, tests and packages the lhbs firmware (needs `arm-none-eabi-gcc`)
 
 The package scripts build their own Ceres through vcpkg, since the distro Ceres usually comes with SuiteSparse, which has GPL parts that can't be shipped with openhouse.
+
+## Android
+`apps/openhouse-android` is a Gradle project with the library for Android (`:openhouse`, JNI and a Kotlin API) and a small demo app (`:app`). USB devices are opened through Android's `UsbManager` and handed to an hidapi backend that works on their file descriptors (`third_party/hidapi/android`). See [its README](../apps/openhouse-android/README.md).
