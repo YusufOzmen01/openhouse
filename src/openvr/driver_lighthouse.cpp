@@ -42,6 +42,7 @@
 #include <thread>
 #include <vector>
 #ifndef _WIN32
+#include <cerrno>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -64,16 +65,36 @@ constexpr const char* kStockFile = "driver_lighthouse.dll.stock";
 constexpr const char* kStockFile = "driver_lighthouse.so.stock";
 #endif
 
-// openhouse-updater (installed with the overlay), started on its own: the host's session gives it the
-// desktop (vrserver and monado-service run in it). Detached, so it outlives neither waits on the host.
-// A desktop notification (Linux, notify-send; nothing elsewhere): under Monado, where no SteamVR app can show
-// one. Detached, never waited for.
+#ifndef _WIN32
+// Reap only the short launcher. The desktop app may outlive the host and the driver module.
+// Pass every argument positionally, never as shell source.
+bool StartDetached(const std::string& exe, const std::vector<std::string>& args) {
+  std::vector<std::string> argv{"/bin/sh", "-c", "\"$@\" &", "openhouse", exe};
+  argv.insert(argv.end(), args.begin(), args.end());
+  std::vector<char*> cargv;
+  for (auto& a : argv) cargv.push_back(a.data());
+  cargv.push_back(nullptr);
+  posix_spawn_file_actions_t files;
+  posix_spawn_file_actions_init(&files);
+  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+  pid_t pid = 0;
+  const bool ok = posix_spawn(&pid, cargv[0], &files, &attr, cargv.data(), environ) == 0;
+  posix_spawnattr_destroy(&attr);
+  posix_spawn_file_actions_destroy(&files);
+  if (!ok) return false;
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0)
+    if (errno != EINTR) return errno == ECHILD;  // the host may reap children itself
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
 void DesktopNotify(const std::string& text) {
 #ifndef _WIN32
-  std::string q = "'";
-  for (char c : text) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
-  q += "'";
-  std::thread([cmd = "notify-send -a openhouse openhouse " + q + " >/dev/null 2>&1"] { [[maybe_unused]] int r = std::system(cmd.c_str()); }).detach();
+  StartDetached("notify-send", {"-a", "openhouse", "openhouse", text});
 #else
   (void)text;
 #endif
@@ -99,24 +120,7 @@ bool StartApp(const std::string& name, const std::vector<std::string>& args) {
   return false;
 #else
   const std::string exe = lh::platform::DataDirectory() + "/" + name;
-  if (access(exe.c_str(), X_OK) != 0) return false;
-  std::vector<std::string> argv{exe};
-  argv.insert(argv.end(), args.begin(), args.end());
-  std::vector<char*> cargv;
-  for (auto& a : argv) cargv.push_back(a.data());
-  cargv.push_back(nullptr);
-  posix_spawn_file_actions_t files;
-  posix_spawn_file_actions_init(&files);
-  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-  pid_t pid = 0;
-  const bool ok = posix_spawn(&pid, cargv[0], &files, &attr, cargv.data(), environ) == 0;
-  posix_spawnattr_destroy(&attr);
-  posix_spawn_file_actions_destroy(&files);
-  if (ok) std::thread([pid] { int status = 0; waitpid(pid, &status, 0); }).detach();   // reaped, no zombie
-  return ok;
+  return access(exe.c_str(), X_OK) == 0 && StartDetached(exe, args);
 #endif
 }
 bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("openhouse-updater", args); }
