@@ -349,6 +349,8 @@ std::string NewerRelease() {
   return state == lh::UpdateState::Newer ? tag : std::string();
 }
 
+std::string g_offered;   // the release last offered (g_mutex)
+
 void Set(NoticeKind kind, const std::string& tag) {
   std::lock_guard lock(g_mutex);
   if (g_notice.kind != NoticeKind::None && !g_notice.handled) return;  // the one up stays until it's dealt with
@@ -357,6 +359,7 @@ void Set(NoticeKind kind, const std::string& tag) {
   g_notice.generation = generation;
   g_notice.kind = kind;
   g_notice.tag = tag;
+  if (kind == NoticeKind::Newer) g_offered = tag;
 }
 }  // namespace
 
@@ -413,6 +416,11 @@ std::string ClosingText(bool underSteamVR) {
 void OfferUpdate(const std::string& tag) {
   // OPENHOUSE_TEST_REPLACED (testing): as if the driver had been replaced.
   if (std::getenv("OPENHOUSE_TEST_REPLACED")) Set(NoticeKind::Replaced, {});
+  // Called every frame: offered again once it was answered, Ignore did nothing, and why Update failed was gone at once.
+  {
+    std::lock_guard lock(g_mutex);
+    if (tag == g_offered) return;
+  }
   Set(NoticeKind::Newer, tag);
 }
 

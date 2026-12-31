@@ -522,8 +522,13 @@ TileSpec DoneSpec(bool guided) {
   return {Icon::Check, TR("Done"), guided ? TR("Back to the setup") : TR("Back to the main menu"), Tint::Green};
 }
 
-int DoneTiles(TileSpec first, const char* again_label = nullptr) {
+// failed: another go at it is the way on, and nothing says Done.
+int DoneTiles(TileSpec first, const char* again_label = nullptr, bool failed = false) {
   TileSpec again{Icon::Refresh, again_label ? again_label : TR("Flash another device"), nullptr, Tint::None};
+  if (failed) {
+    again = {Icon::Refresh, TR("Try again"), nullptr, Tint::Green};
+    first = {Icon::Restore, first.subtitle, nullptr, Tint::None};
+  }
   first.outlined = again.outlined = true;
   ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.4f));
   switch (TileGrid({again, first}, 2, ImGui::GetFontSize() * 64)) {   // the way on at the right
@@ -880,7 +885,7 @@ uint16_t NekoVersion() {   // both NekoVR builds come from the same firmware: ei
 // Where a NekoVR receiver's radios are, from the Index page.
 const char* NekoVrPageHint(bool restoreOnly) {
   return restoreOnly ? TR("NekoVR and Tundra receivers have their own page in Restore Stock Firmware")
-                     : TR("NekoVR and Tundra receivers have their own page in Doorman");
+                     : TR("NekoVR and Tundra receivers have their own page in Other Receivers");
 }
 
 // A NekoVR radio's state, as its row shows it.
@@ -1360,8 +1365,8 @@ void Ui::ShowForTest(const std::string& page) {
   else if (page == "setup") StartGuide();
   else if (page == "choose") { StartGuide(); guideStep_ = GuideStep::Choose; }
   else if (page == "doormanmenu") { inSetupGuide_ = true; guideStep_ = GuideStep::Choose; Go(Page::DoormanMenu); }
-  else if (page == "dongleguide") { inSetupGuide_ = true; guideStep_ = GuideStep::Choose; Go(Page::DoormanMenu); doormanAccepted_ = true; }
-  else if (page == "devicesguide") { inSetupGuide_ = true; Go(Page::DevicesGuide); }
+  else if (page == "dongleguide") { inSetupGuide_ = true; guideStep_ = GuideStep::Choose; doormanAccepted_ = true; Go(Page::ReceiverMenu); }
+  else if (page == "devicesguide") { inSetupGuide_ = true; Go(Page::RadioMenu); }
   else if (page == "valvedfu") Go(Page::ValveDfu);
   else if (page == "valvedfu-pick") { Go(Page::ValveDfu); valveDfuStep_ = ValveDfuStep::Pick; valveDfu_.Start(FindValveDfuDevices, 2.0); }
   else if (page == "valvedfu-kind") { Go(Page::ValveDfu); valveDfuStep_ = ValveDfuStep::Kind; }
@@ -1374,6 +1379,12 @@ void Ui::ShowForTest(const std::string& page) {
     radioStep_ = RadioStep::Done;
     job_.Start([](Job&) { return true; });
   }
+  else if (page == "wiredfailed") {
+    inSetupGuide_ = true;
+    Go(Page::RadioWired);
+    radioStep_ = RadioStep::Done;
+    job_.Start([](Job& j) { j.Fail(NOTR("test")); return false; });
+  }
   else if (page == "dongledone") {   // a dongle just flashed (nothing written)
     Go(Page::Dongle);
     dongleStep_ = DongleStep::Flashing;
@@ -1384,6 +1395,8 @@ void Ui::ShowForTest(const std::string& page) {
   else if (page == "advanced" || page == "tools") Go(Page::Advanced);
   else if (page == "flash") Go(Page::FlashMenu);
   else if (page == "doorman") Go(Page::DoormanMenu);
+  else if (page == "doormanpick") { Go(Page::DoormanMenu); doormanAccepted_ = true; }
+  else if (page == "receiver") Go(Page::ReceiverMenu);
   else if (page == "radio") Go(Page::RadioMenu);
   else if (page == "wireless") Go(Page::RadioWireless);
   else if (page == "wired") Go(Page::RadioWired);
@@ -1501,10 +1514,10 @@ void Ui::Draw(float width, float height) {
     case Page::FlashMenu: FlashMenu(); break;
     case Page::BaseStation: BaseStationPage(false); break;
     case Page::DoormanMenu: DoormanMenu(); break;
+    case Page::ReceiverMenu: ReceiverMenu(); break;
     case Page::MultiDongleMenu: MultiDongleMenu(); break;
     case Page::Dongle: DonglePage(); break;
     case Page::RadioMenu: RadioMenu(); break;
-    case Page::DevicesGuide: DevicesGuidePage(); break;
     case Page::ValveDfu: ValveDfuPage(); break;
     case Page::PairGuide: PairGuidePage(); break;
     case Page::RadioWired: RadioWiredPage(false); break;
@@ -1761,7 +1774,7 @@ void Ui::Home() {
   }
   Prompt(TR("What would you like to do?"));
   const char* driverBadge = (!installed || replaced) ? TR("Required") : nullptr;
-  const TileSpec flashTile{Icon::Chip, TRC("home tile", "Flash Firmware"), TR("Doorman and lhbs"), Tint::None, TR("Optional")};
+  const TileSpec flashTile{Icon::Chip, TRC("home tile", "Flash Firmware"), TR("Doorman for dongles and devices, lhbs for 1.0 base stations"), Tint::None, TR("Optional")};
   const TileSpec updateTile{Icon::Update, TR("Update Devices"), dongleSub, outdated ? Tint::Yellow : Tint::None};
   const TileSpec managerTile{Icon::Dongle, TR("Dongle Manager"), TR("Pair trackers and manage dongles running Doorman firmware")};
   const TileSpec advTile{Icon::Settings, TR("Advanced"),
@@ -2018,7 +2031,9 @@ void Ui::InstallPage(bool install) {
       ImGui::PushFont(nullptr, lh::ui::kTitleSize);
       ImGui::TextColored(kBad, "%s", install ? kFailed[a] : TR("Uninstall failed"));
       ImGui::PopFont();
-      ImGui::TextUnformatted(job_.Error().c_str());
+      Wrapped(job_.Error().c_str());
+      ImGui::Spacing();
+      if (BigButton(TR("Try again"), ImGui::GetFontSize() * 14)) job_.Reset();
     }
     InstallBack(install);
     return;
@@ -2388,41 +2403,42 @@ void Ui::DoormanMenu() {
     if (GreenButton(TR("Continue"), fs * 12)) {
       doormanAccepted_ = true;
       acceptShown_.clear();
+      if (inSetupGuide_) Go(Page::ReceiverMenu);   // one step at a time there: the receiver, then the devices
     }
     ImGui::EndDisabled();
     Back(out);
     return;
   }
-  // Then what the dongle is: one big choice, nothing to read. How to flash it is on the page that does it.
-  Title(TR("Doorman Dongle"));
+  // Both ends need Doorman: the receiver, then what connects to it.
+  Title(TR("Flash Doorman"));
   ImGui::Dummy(ImVec2(0, fs));
-  Prompt(TR("What do you have?"));
-  switch (Tiles({{Icon::Dongle, TR("Dongle"), TR("Holyiot, Nordic, ProMicro and more")},
-                 {Icon::Headset, TR("Receiver"), TR("Valve Index, NekoVR or Tundra")},
-                 {Icon::Check, TR("Already flashed"), TR("Go to your devices"), Tint::Green}})) {
-    case 0: Go(Page::Dongle); break;
-    case 1: Go(Page::MultiDongleMenu); break;
-    case 2: Go(Page::DevicesGuide); break;
+  Prompt(TR("What do you want to flash?"));
+  switch (Tiles({{Icon::Dongle, TR("Flash Receiver"), TR("The dongle or headset your devices connect to. Flash this first")},
+                 {Icon::Tracker, TR("Flash Controller/Tracker"), TR("The devices that connect to your Doorman receiver")}})) {
+    case 0: Go(Page::ReceiverMenu); break;
+    case 1: Go(Page::RadioMenu); break;
   }
   Back(out);
+}
+
+void Ui::ReceiverMenu() {
+  Title(TR("Flash Receiver"));
+  ImGui::Dummy(ImVec2(0, ImGui::GetFontSize()));
+  Prompt(inSetupGuide_ ? TR("First, flash the receiver your devices will connect to") : TR("Which receiver do you have?"));
+  std::vector<TileSpec> tiles{{Icon::Dongle, TR("Dongle"), TR("Holyiot, Nordic, ProMicro and more")},
+                              {Icon::Headset, TR("Other Receivers"), TR("Valve Index, NekoVR or Tundra")}};
+  if (inSetupGuide_) tiles.push_back({Icon::Check, TR("Already flashed"), TR("Go to the next step"), Tint::Green});
+  switch (Tiles(tiles)) {
+    case 0: Go(Page::Dongle); break;
+    case 1: Go(Page::MultiDongleMenu); break;
+    case 2: Go(Page::RadioMenu); break;
+  }
+  Back(inSetupGuide_ ? Page::SetupGuide : Page::DoormanMenu);
 }
 
 void Ui::FinishFlashing() {
   if (inSetupGuide_) { Go(Page::SetupGuide); guideStep_ = GuideStep::Choose; }
   else Go(Page::Home);
-}
-
-// After the dongle: its trackers and controllers, flashed (the wired page says how) or already done.
-void Ui::DevicesGuidePage() {
-  Title(TR("Trackers and Controllers"));
-  ImGui::Dummy(ImVec2(0, ImGui::GetFontSize()));
-  Prompt(TR("Flash your Trackers and Controllers"));
-  switch (Tiles({{Icon::Wire, TR("Flash devices"), TR("With USB cables"), Tint::None, TR("Recommended")},
-                 {Icon::Check, TR("Already flashed"), TR("Pair them"), Tint::Green}})) {
-    case 0: Go(Page::RadioWired); break;
-    case 1: Go(Page::PairGuide); break;
-  }
-  Back(Page::DoormanMenu);
 }
 
 void Ui::MultiDongleMenu() {
@@ -2436,15 +2452,24 @@ void Ui::MultiDongleMenu() {
     case 1: Go(Page::Dongle); indexRestoreOnly_ = false; receiverTundra_ = false; nekoPicked_.reset(); WatchNekoVr(); break;
     case 2: Go(Page::Dongle); indexRestoreOnly_ = false; receiverTundra_ = true; WatchNekoVr(); break;
   }
-  Back(Page::DoormanMenu);
+  Back(Page::ReceiverMenu);
 }
 
 void Ui::RadioMenu() {
-  Title(TR("Trackers & Controllers"));
+  Title(TR("Flash Controller/Tracker"));
   ImGui::Dummy(ImVec2(0, ImGui::GetFontSize()));
+  const TileSpec wired{Icon::Wire, TR("Wired"), TR("Plug the device in with a USB cable"), Tint::None, TR("Recommended")};
+  if (inSetupGuide_) {   // no wireless here: it only works on devices that run Doorman already
+    Prompt(TR("Next, flash your trackers and controllers"));
+    switch (Tiles({wired, {Icon::Check, TR("Already flashed"), TR("How to pair your devices"), Tint::Green}})) {
+      case 0: Go(Page::RadioWired); break;
+      case 1: Go(Page::PairGuide); break;
+    }
+    Back(Page::ReceiverMenu);
+    return;
+  }
   Prompt(TR("How are your devices connected?"));
-  switch (Tiles({{Icon::Wire, TR("Wired"), TR("Plug the device in with a USB cable"), Tint::None, TR("Recommended")},
-                 {Icon::Wireless, TR("Wireless"), kWirelessHint}})) {
+  switch (Tiles({wired, {Icon::Wireless, TR("Wireless"), kWirelessHint}})) {
     case 0: Go(Page::RadioWired); break;
     case 1: Go(Page::RadioWireless); break;
   }
@@ -2464,7 +2489,7 @@ void Ui::RestoreRadioMenu() {
 }
 
 void Ui::RestoreMenu() {
-  Title(TR("Restore Firmware"));
+  Title(TR("Restore Stock Firmware"));
   ImGui::Dummy(ImVec2(0, ImGui::GetFontSize()));
   Prompt(TR("What do you want to restore?"));
   switch (Tiles({{Icon::BaseStation, TR("1.0 Base Stations"), TR("Puts Valve's base station firmware back")},
@@ -2516,7 +2541,7 @@ void Ui::PairGuidePage() {
     StartApp(manager);
   }
   ImGui::EndDisabled();
-  Back(Page::DevicesGuide);
+  Back(Page::RadioMenu);
 }
 
 // ---- Flash Valve DFU (Advanced) ----
@@ -2679,7 +2704,7 @@ void Ui::ValveDfuPage() {
       } else {
         ImGui::TextColored(kBad, TR("Failed: %s"), job_.Error().c_str());
       }
-      switch (DoneTiles({Icon::Check, TR("Done"), TR("Back to Advanced"), Tint::Green})) {
+      switch (DoneTiles({Icon::Check, TR("Done"), TR("Back to Advanced"), Tint::Green}, nullptr, !job_.Ok())) {
         case 0: Go(Page::Advanced); break;
         case 1:
           checked_.clear();
@@ -2760,7 +2785,7 @@ void Ui::BaseStationPage(bool restore) {
         ImGui::TextColored(kGood, TR("Base station found (%s)"), baseDrive_.name.c_str());
         ImGui::Text(TR("Firmware: %s"), baseImageName_.c_str());
         ImGui::Spacing();
-        if (GreenButton(TR("Flash"), ImGui::GetFontSize() * 12)) {
+        if (GreenButton(restore ? TR("Restore") : TR("Flash"), ImGui::GetFontSize() * 12)) {
           baseDrives_.Stop();
           baseStep_ = BaseStep::Writing;
           const Drive drive = baseDrive_;
@@ -2818,6 +2843,7 @@ void Ui::BaseStationPage(bool restore) {
         });
       } else {
         ImGui::TextColored(kMuted, sawUnplug_ ? TR("Waiting for the base station...") : TR("Waiting for it to be unplugged..."));
+        RegisterBack([this] { baseDrives_.Stop(); baseStep_ = BaseStep::Warning; });
       }
       return;
     }
@@ -2836,7 +2862,7 @@ void Ui::BaseStationPage(bool restore) {
       } else {
         ImGui::TextColored(kBad, TR("Failed: %s"), job_.Error().c_str());
       }
-      switch (DoneTiles(DoneSpec(inSetupGuide_ && !restore))) {
+      switch (DoneTiles(DoneSpec(inSetupGuide_ && !restore), restore ? TR("Restore another device") : nullptr, !job_.Ok())) {
         case 0: if (restore) Go(Page::Home); else FinishFlashing(); break;
         case 1: Go(restore ? Page::RestoreBase : Page::BaseStation); break;
       }
@@ -3057,8 +3083,18 @@ void Ui::DetectedSlimeVrReceivers() {
   ImGui::EndTable();
 }
 
+// The dongle page's title: the receiver it's about.
+const char* Ui::DongleTitle() const {
+  if (dongleStep_ == DongleStep::Neko || (dongleStep_ == DongleStep::Flashing && nekoJob_))
+    return receiverTundra_ ? TR("Tundra Receiver") : TR("NekoVR Receiver");
+  if (dongleStep_ == DongleStep::IndexWarning ||
+      (dongleBoard_ == 4 && (dongleStep_ == DongleStep::Detect || dongleStep_ == DongleStep::Flashing)))
+    return TR("Valve Index");
+  return TR("Dongle Firmware");
+}
+
 void Ui::DonglePage() {
-  Title(TR("Dongle Firmware"));
+  Title(DongleTitle());
   switch (dongleStep_) {
     case DongleStep::Board: {
       ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.5f));
@@ -3079,7 +3115,7 @@ void Ui::DonglePage() {
       if (tile == 4) dongleStep_ = DongleStep::SlimeVr;
       else if (tile == 5) dongleStep_ = DongleStep::Other;
       else if (tile >= 0) watch(kBoards[tile]);
-      Back(Page::DoormanMenu);
+      Back(Page::ReceiverMenu);
       return;
     }
     case DongleStep::Other:
@@ -3194,6 +3230,7 @@ void Ui::DonglePage() {
               : dongleBoard_ == 0 ? TR("If it doesn't show up, short the RST and GND pins twice to put it in DFU mode")
               : PickedNordicDfu(dongleBoard_) ? TR("If it doesn't show up, press its RESET button to put it in DFU mode")
                                               : TR("If it doesn't show up, press its RESET button twice to put it in DFU mode"));
+      if (!indexRestoreOnly_) Step(3, TR("Click it when it shows up below to flash it"));
       if (dongleBoard_ == 1 || dongleBoard_ == 2) {
         ImGui::Spacing();
         if (dongleBoard_ == 1) HolyiotMagnet();
@@ -3276,7 +3313,7 @@ void Ui::DonglePage() {
         ImGui::TextColored(kWarn, TR("Only for the Valve Index. Don't use it on any other headset"));
         if (!indexRestoreOnly_)
         {
-          ImGui::TextColored(kWarn, "%s", TR("Restore Firmware puts SteamVR's firmware on it"));
+          ImGui::TextColored(kMuted, "%s", TR("You can put SteamVR's firmware back later from Advanced > Restore Stock Firmware"));
         }
         if (!seen.neko.empty())
           ImGui::TextColored(kMuted, "%s", NekoVrPageHint(indexRestoreOnly_));
@@ -3638,16 +3675,19 @@ void Ui::DonglePage() {
         const bool next = job_.Ok() && !indexRestore_ && inSetupGuide_;   // the guided setup only
         const TileSpec first = next ? TileSpec{Icon::Next, TR("Go to the next step"), TR("Flash your trackers and controllers"), Tint::Green}
                                     : DoneSpec(inSetupGuide_ && !indexRestore_);
-        switch (DoneTiles(first, TR("Flash another dongle"))) {
+        switch (DoneTiles(first, indexRestore_ ? TR("Restore another device") : TR("Flash another receiver"), !job_.Ok())) {
           case 0:
-            if (next) Go(Page::DevicesGuide);
+            if (next) Go(Page::RadioMenu);
             else if (indexRestore_) Go(Page::Home);
             else FinishFlashing();
             break;
           case 1: {
-            const bool neko = nekoJob_;   // back to the NekoVR list, in the same mode
+            // NekoVR or Tundra: back to its list, in the same mode. Others: failed, the same page again. Done, where it was picked.
+            const bool failed = !job_.Ok(), neko = nekoJob_, restoreOnly = indexRestoreOnly_;
+            if (!neko && !failed && dongleBoard_ == 4) { Go(restoreOnly ? Page::RestoreMenu : Page::MultiDongleMenu); break; }
             Go(Page::Dongle);
             if (neko) WatchNekoVr();
+            else if (failed) { WatchDongles(dongleBoard_); indexRestoreOnly_ = restoreOnly; }
             break;
           }
         }
@@ -3659,8 +3699,8 @@ void Ui::DonglePage() {
 // ---- radios, wired ----
 
 void Ui::RadioWiredPage(bool restore) {
-  Title(restore ? TR("Restore Tracker/Controller Radio Firmware") : TR("Flash Radio Firmware: Wired"));
-  const Page back = restore ? Page::RestoreRadioMenu : inSetupGuide_ ? Page::DevicesGuide : Page::FlashMenu;
+  Title(restore ? TR("Restore Tracker/Controller Radio Firmware") : TR("Flash Controller/Tracker"));
+  const Page back = restore ? Page::RestoreRadioMenu : Page::RadioMenu;
   if (steamvr_.root.empty()) {
     ImGui::TextColored(kBad, TR("SteamVR not found"));
     if (BigButton(TR("Choose SteamVR folder"))) askSteamVR_ = true;
@@ -3679,7 +3719,7 @@ void Ui::RadioWiredPage(bool restore) {
     ImGui::Spacing();
     if (job_.Ok()) {
       ImGui::PushFont(nullptr, lh::ui::kTitleSize);
-      ImGui::TextColored(kGood, TR("Flashed"));
+      ImGui::TextColored(kGood, "%s", restore ? TR("Stock firmware has been restored") : TR("Flashed"));
       ImGui::PopFont();
       ImGui::TextUnformatted(TR("Unplug the devices and turn them on"));
     } else {
@@ -3687,8 +3727,10 @@ void Ui::RadioWiredPage(bool restore) {
     }
     // Doorman on the devices: how to pair them is next. A restore only ends here.
     // (the guided setup only: elsewhere it ends here)
-    switch (DoneTiles(restore || !inSetupGuide_ ? DoneSpec(false) : TileSpec{Icon::Check, TR("Finish installing Doorman"), TR("How to pair your devices"), Tint::Green})) {
-      case 0: Go(restore || !inSetupGuide_ ? Page::Home : Page::PairGuide); break;
+    const bool guided = inSetupGuide_ && !restore, next = guided && job_.Ok();
+    switch (DoneTiles(next ? TileSpec{Icon::Next, TR("Go to the next step"), TR("How to pair your devices"), Tint::Green} : DoneSpec(guided),
+                      restore ? TR("Restore another device") : nullptr, !job_.Ok())) {
+      case 0: if (next) Go(Page::PairGuide); else if (guided) FinishFlashing(); else Go(Page::Home); break;
       case 1: Go(restore ? Page::RestoreRadio : Page::RadioWired); break;
     }
     return;
@@ -3696,7 +3738,7 @@ void Ui::RadioWiredPage(bool restore) {
   ImGui::PushFont(nullptr, lh::ui::kTitleSize);
   ImGui::TextUnformatted(TR("Plug them in with USB cables"));
   ImGui::PopFont();
-  ImGui::TextColored(kMuted, "%s", TR("Several at once is fine. Tick them and click Flash"));
+  ImGui::TextColored(kMuted, "%s", restore ? TR("Several at once is fine. Tick them and click Restore") : TR("Several at once is fine. Tick them and click Flash"));
   if (!RuntimesClosed() || !DeviceAccess()) { Back(back); return; }
   const auto devices = wired_.Value();
   ImGui::Spacing();
@@ -3751,7 +3793,7 @@ void Ui::RadioWiredPage(bool restore) {
   if (trackers10 > 1 && chosen10 > 0)
     ImGui::TextColored(kWarn, TR("Only one VIVE Tracker 1.0 or VIVE Controller can be plugged in while flashing"));
   ImGui::BeginDisabled(chosen.empty() || (trackers10 > 1 && chosen10 > 0));
-  if (GreenButton(TR("Flash"), ImGui::GetFontSize() * 12)) {
+  if (GreenButton(restore ? TR("Restore") : TR("Flash"), ImGui::GetFontSize() * 12)) {
     wired_.Stop();
     radioStep_ = RadioStep::Flashing;
     total_ = int(chosen.size());
@@ -3778,8 +3820,8 @@ void Ui::RadioWiredPage(bool restore) {
 // ---- radios, wireless ----
 
 void Ui::RadioWirelessPage(bool restore) {
-  Title(restore ? TR("Restore Radio Firmware: Wireless") : TR("Flash Radio Firmware: Wireless"));
-  const Page back = restore ? Page::RestoreRadioMenu : inSetupGuide_ ? Page::DevicesGuide : Page::FlashMenu;
+  Title(restore ? TR("Restore Radio Firmware: Wireless") : TR("Flash Controller/Tracker"));
+  const Page back = restore ? Page::RestoreRadioMenu : Page::RadioMenu;
   if (restore && steamvr_.root.empty()) {
     ImGui::TextColored(kBad, TR("SteamVR not found"));
     if (BigButton(TR("Choose SteamVR folder"))) askSteamVR_ = true;
@@ -3808,7 +3850,7 @@ void Ui::RadioWirelessPage(bool restore) {
     ImGui::Spacing();
     if (job_.Ok()) {
       ImGui::PushFont(nullptr, lh::ui::kTitleSize);
-      ImGui::TextColored(kGood, TR("Flashed"));
+      ImGui::TextColored(kGood, "%s", restore ? TR("Stock firmware has been restored") : TR("Flashed"));
       ImGui::PopFont();
       ImGui::TextUnformatted(restore ? TR("Turn the devices back on. Pair them to their original dongle again") : TR("Turn the devices back on. You can pair them to a Doorman Dongle now"));
     } else {
@@ -3816,8 +3858,10 @@ void Ui::RadioWirelessPage(bool restore) {
     }
     // Doorman on the devices: how to pair them is next. A restore only ends here.
     // (the guided setup only: elsewhere it ends here)
-    switch (DoneTiles(restore || !inSetupGuide_ ? DoneSpec(false) : TileSpec{Icon::Check, TR("Finish installing Doorman"), TR("How to pair your devices"), Tint::Green})) {
-      case 0: Go(restore || !inSetupGuide_ ? Page::Home : Page::PairGuide); break;
+    const bool guided = inSetupGuide_ && !restore, next = guided && job_.Ok();
+    switch (DoneTiles(next ? TileSpec{Icon::Next, TR("Go to the next step"), TR("How to pair your devices"), Tint::Green} : DoneSpec(guided),
+                      restore ? TR("Restore another device") : nullptr, !job_.Ok())) {
+      case 0: if (next) Go(Page::PairGuide); else if (guided) FinishFlashing(); else Go(Page::Home); break;
       case 1: Go(restore ? Page::RestoreRadioWireless : Page::RadioWireless); break;
     }
     return;
@@ -3866,7 +3910,7 @@ void Ui::RadioWirelessPage(bool restore) {
   const bool missing = std::any_of(chosen.begin(), chosen.end(), [](const auto& c) { return c.second.empty(); });
   if (missing) ImGui::TextColored(kWarn, TR("Pick the device type for each selected device"));
   ImGui::BeginDisabled(chosen.empty() || missing);
-  if (GreenButton(TR("Flash"), ImGui::GetFontSize() * 12)) {
+  if (GreenButton(restore ? TR("Restore") : TR("Flash"), ImGui::GetFontSize() * 12)) {
     wireless_.Stop();
     radioStep_ = RadioStep::Flashing;
     total_ = int(chosen.size());

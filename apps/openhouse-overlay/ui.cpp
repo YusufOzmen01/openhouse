@@ -1539,7 +1539,8 @@ void Ui::Dongles() {
     if (open && repeating) {
       // In use as a repeater (shown above too): how to have it back as a dongle.
       Dot(kInfo, em * 0.28f);
-      if (info->autoRole) ImGui::TextColored(kInfo, TR("Working as a repeater. Turn on a paired device to use it as a dongle"));
+      if (info->autoRole && !paired) ImGui::TextColored(kInfo, TR("Working as a repeater. Pair a device to use it as a dongle"));
+      else if (info->autoRole) ImGui::TextColored(kInfo, TR("Working as a repeater. Turn on a paired device to use it as a dongle"));
       else ImGui::TextColored(kInfo, TR("Set up as a repeater."));
       if (info->autoRole && empty) {
         ImGui::PushID("empty");

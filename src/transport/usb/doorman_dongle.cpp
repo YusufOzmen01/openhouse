@@ -342,6 +342,7 @@ bool DoormanDongle::TakeOpened() {
   const uint8_t on = 1;
   Send(kCmdPacked, &on, 1);   // full stream reports; a dongle without it ignores the command and sends whole frames
   slotCount_ = 8;
+  sharesChannels_ = false;
   sentHome_ = -1;               // it may still have a home from before (until it's unplugged): told again
   haveSentTuning_ = false;
   chLogLastMask_ = 0; chLogSamples_ = 0; chLogLossSum_ = {}; chLogOnCount_ = {};
@@ -438,7 +439,11 @@ void DoormanDongle::Close() {
     featureWaits_.clear();
   }
   cv_.notify_all();
-  for (auto& s : slots_) if (s.worker.joinable()) s.worker.join();
+  for (auto& s : slots_) {
+    if (s.lookup.valid()) s.lookup.get();
+    if (s.worker.joinable()) s.worker.join();
+    s.workerDone = false;   // joined here: the next Pump, once it's open again, must not join it again
+  }
 }
 
 void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
@@ -500,15 +505,16 @@ void DoormanDongle::Pump(double now) {
     Send(kCmdChannels, nullptr, 0);
   }
   if (firmware_ >= 0x002F && int(wantHome_) != sentHome_) {
-    uint16_t home = wantHome_;
+    const uint32_t want = wantHome_;
+    uint16_t home = uint16_t(want);
     int channels = 0;
     for (int k = 0; k < 16; ++k) channels += (home >> k) & 1;
     if (!TakesHome(channels)) home = 0xFFFF;   // an older dongle: the transport warns about it
-    const uint8_t args[2] = {uint8_t(home), uint8_t(home >> 8)};
-    Send(kCmdHome, args, 2);
-    sentHome_ = wantHome_;
+    const uint8_t args[3] = {uint8_t(home), uint8_t(home >> 8), uint8_t(want >> 16)};
+    Send(kCmdHome, args, 3);
+    sentHome_ = int(want);
     char b[96];
-    std::snprintf(b, sizeof b, ": home channels %04X", unsigned(home));
+    std::snprintf(b, sizeof b, ": home channels %04X%s", unsigned(home), want >> 16 ? " unless shared with other PCs" : "");
     log_(LogLevel::Info, "Doorman Dongle " + serial_ + b);
   }
   if (firmware_ > 0) {
@@ -701,7 +707,8 @@ void DoormanDongle::Pump(double now) {
     Slot& s = slots_[i];
     WatchSilent(i, now);
     WatchLight(i, now);
-    if (s.workerDone) {
+    if (s.lookup.valid() && s.lookup.wait_for(std::chrono::seconds(0)) == std::future_status::ready) TakeLookup(i);
+    if (s.workerDone && !s.lookup.valid()) {   // a lookup's answer first
       s.worker.join();
       s.workerDone = false;
       if (s.serial.empty() && !s.fetchedSerial.empty()) {
@@ -711,14 +718,13 @@ void DoormanDongle::Pump(double now) {
       }
       if (s.sensorType < 0) s.sensorType = s.fetchedSensorType;
       if (s.active && !s.serial.empty() && !s.attached) {
-        std::string config = s.fetchedConfig;
-        if (config.empty()) config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
-        Attach(i, config);
+        const DeviceId& whose = s.workerSerial.empty() ? s.fetchedSerial : s.workerSerial;
+        if (!whose.empty() && whose != s.serial) StartConfigFetch(i);   // another device took the slot meanwhile
+        else Attach(i, s.fetchedConfig);
       }
     }
     if (s.attached && carriers_ && carriers_->Wired(s.serial)) {   // plugged in by USB: the cable carries it
-      std::string config = s.fetchedConfig;
-      if (config.empty()) config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
+      const std::string config = s.config;
       Detach(i, /*handedOver=*/true);
       Attach(i, config);   // waits (Take says USB) until it's unplugged
     }
@@ -752,9 +758,9 @@ void DoormanDongle::Pump(double now) {
     uint8_t buf[2][64];
     int n[2] = {0, 0}, cur = 0;
     n[cur] = hid_read(dev, buf[cur], 64);
-    for (int count = 0; n[cur] > 0 && count < 64; ++count) {
+    for (int count = 1; n[cur] > 0; ++count) {
       const int next = cur ^ 1;
-      n[next] = hid_read(dev, buf[next], 64);
+      n[next] = count < 64 ? hid_read(dev, buf[next], 64) : 0;   // what is left waits for the next pass, unread
       OnReport(now, buf[cur], n[cur], n[next] <= 0);
       cur = next;
     }
@@ -1019,6 +1025,8 @@ void DoormanDongle::OnReport(double t, const uint8_t* r, int n, bool last) {
     }
     std::lock_guard lock(channelsMutex_);
     channels_ = c;
+  } else if (r[0] == kCmdHome && r[2] == 0) {
+    sharesChannels_ = (r[9] | r[10]) != 0;   // the home in use: only firmware that shares says it
   } else if (r[0] == kCmdHome && r[2] != 0) {
     log_(LogLevel::Warn, "Doorman Dongle " + serial_ + ": home channels refused (status " + std::to_string(r[2]) + ")");
   } else if (r[0] == kCmdHopTuning && r[2] != 0) {
@@ -1146,7 +1154,7 @@ void DoormanDongle::OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8
       if (firmware_ >= 0x0032 && d[52 + k]) x.heardRssi = -int(d[52 + k]);
       if (x.wireless) {   // what page 2 said last, if it's the same repeater
         const auto& w = autoInfo_[size_t(k)];
-        if (w.base == Rd32(d + 39 + 4 * k)) { x.serial = w.serial; x.board = w.board; x.firmware = w.firmware; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
+        if (w.base == Rd32(d + 39 + 4 * k)) { x.serial = w.serial; x.board = w.board; x.firmware = w.firmware; x.paired = w.paired; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
       }
       rep_.repeaters.push_back(x);
     }
@@ -1163,8 +1171,9 @@ void DoormanDongle::OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8
       std::snprintf(b, sizeof b, "%08X", unsigned(Rd32(e + 4)));
       if (Rd32(e + 4)) w.serial = b;
       w.board = e[12]; w.firmware = e[13] | e[14] << 8; w.state = e[16]; w.hearsMain = e[15] ? -int(e[15]) : 0;
+      w.paired = d[41 + k] == 0 ? -1 : d[41 + k] == 1 ? 0 : 1;
       for (auto& x : rep_.repeaters)
-        if (x.id == k && x.wireless) { x.serial = w.serial; x.board = w.board; x.firmware = w.firmware; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
+        if (x.id == k && x.wireless) { x.serial = w.serial; x.board = w.board; x.firmware = w.firmware; x.paired = w.paired; x.state = w.state; x.hearsMainRssi = w.hearsMain; }
     }
   } else if (cmd == kCmdRelay && kind == 2 && rep_.role == 0) {   // 0x3E page 1: 6 slots from relayFirst_
     const int first = relayFirst_;
@@ -1442,8 +1451,23 @@ void DoormanDongle::OnIdent(int slot, const uint8_t* f, int n) {
   s.accel = int8_t(f[7]);
   const uint32_t hw = Rd32(f + 8);
   s.sensorType = (hw & 0xff) <= 11 && hw ? int(hw & 0xff) : -1;
-  std::string config = UsbTransport::LoadSteamConfig(steamConfigDir_, s.serial);
-  if (!config.empty()) Attach(slot, config);
+  StartLookup(slot);
+}
+
+void DoormanDongle::StartLookup(int slot) {
+  Slot& s = slots_[slot];
+  if (s.lookup.valid()) return;   // one at a time: Pump looks up again if this one was for another device
+  s.lookupSerial = s.serial;
+  s.lookup = std::async(std::launch::async, [dir = steamConfigDir_, serial = s.serial] { return UsbTransport::LoadSteamConfig(dir, serial); });
+  if (g_doormanInlineIo) TakeLookup(slot);
+}
+
+void DoormanDongle::TakeLookup(int slot) {
+  Slot& s = slots_[slot];
+  const std::string config = s.lookup.get();
+  if (s.serial.empty() || s.attached || s.waiting) return;   // it went meanwhile
+  if (s.serial != s.lookupSerial) StartLookup(slot);
+  else if (!config.empty()) Attach(slot, config);
   else if (!s.worker.joinable()) StartConfigFetch(slot);
 }
 
@@ -1453,6 +1477,7 @@ void DoormanDongle::StartConfigFetch(int slot) {
   s.workerDone = false;
   s.fetchedSerial.clear();
   const std::string serial = s.serial;
+  s.workerSerial = serial;
   const std::string who = serial.empty() ? serial_ + " slot " + std::to_string(slot) : serial;
   log_(LogLevel::Info, who + ": reading device config over the radio");
   s.worker = std::thread([this, slot, serial, who] {
@@ -1513,6 +1538,7 @@ void DoormanDongle::StartConfigFetch(int slot) {
                                                : ""));
     } else {
       log_(LogLevel::Warn, who + ": device config unavailable (" + error + ")");
+      if (!serial.empty()) w.fetchedConfig = UsbTransport::LoadSteamConfig(steamConfigDir_, serial);   // cached meanwhile?
     }
     w.workerDone = true;
   });
@@ -1564,6 +1590,7 @@ void DoormanDongle::Attach(int slot, const std::string& configIn) {
   std::string config = configIn;   // before the clear below: configIn may be s.waitConfig
   s.waiting = false;
   s.waitConfig.clear();
+  s.config = config;
   if (s.sensorType >= 0 && !config.empty()) AddSensorType(&config, s.sensorType);
   if (config.empty()) log_(LogLevel::Warn, s.serial + ": no config (plug it in by USB once, or check the radio link)");
   EndpointInfo imu;

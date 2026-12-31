@@ -58,6 +58,7 @@ inline constexpr Board kBoards[] = {
   {"nekovr", 23, true, "NekoVR Receiver (Index HMD)", "An Index HMD NekoVR receiver's radio", "nrf52840", "valve_serial", false, true, false, false, false, ""},
   {"nekovr_sync", 24, true, "NekoVR Receiver (Valve VR Radio)", "A synced NekoVR receiver's radio", "nrf52840", "valve_serial", false, true, true, false, false, ""},
   {"tundra", 25, true, "Tundra Receiver", "A Tundra Labs SW receiver's radio", "nrf52840", "valve_serial", false, true, false, true, false, ""},
+  {"90dongle_52833", 26, false, "GE90 90dongle nRF52833", "Nordic bootloader (AT2401C FEM)", "nrf52833", "nordic_dfu", false, false, false, false, false, ""},
 };
 
 // The board a dongle runs: by its id, and for boards sharing one, whether its bootloader keeps a SoftDevice.

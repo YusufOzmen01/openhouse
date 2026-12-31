@@ -188,6 +188,7 @@ switches were removed for the release). Details and numbers are in `tracking_imp
 |---|---|
 | `~/.config/lh/roommap.json` | Rooms and base poses |
 | `~/.config/lh/hostframe.json` | Host frame anchors per room. Delete to re-anchor |
+| `~/.config/lh/lastroom.json` | The last SteamVR universe reported; reported from the start of the next session when it has Room Setup (`StartUniverse`) |
 | `~/.config/lh/settings.json` | `roles`, `controllers`, `disabledDevices`, `mixedLight` (SteamVR's page wins under vrserver) |
 | `~/.config/lh/overlay.json` | openhouse-overlay settings |
 

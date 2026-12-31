@@ -103,6 +103,11 @@ enum { DML_POLL = 0x01, DML_RESP = 0x02, DML_JOIN = 0x03, DML_JREQ = 0x04 };
    only see each other as dongles on their own. */
 #define DML_SYNC_F_FOLLOW  0x04               /* in step with another dongle's beacon */
 #define DML_SYNC_F_LEAD    0x08               /* others follow it: [31] [32] are the shared cycle */
+/* Channels shared out between dongles in step, on any PC (each PC's driver only knows its own dongles). SPLIT: this
+   dongle has devices and no channels set by its host. With LEAD, bits 4-5: how many share, less one (0: nobody). */
+#define DML_SYNC_F_SPLIT   0x80
+#define DML_SYNC_N_SHIFT   4
+#define DML_SPLIT_MAX      4                  /* shares, 4 channels each; with more dongles two take the same one */
 /* Tagged feature reads: the host sends [0xC5][tag][report id]; the radio asks the main MCU with
    ['P'][report id] and sends the answer back as [0xC4][tag][answer without the 'P']. The main MCU's
    answers carry no id, so without the tag a late answer was taken for the next request. */
@@ -122,6 +127,7 @@ enum { DML_POLL = 0x01, DML_RESP = 0x02, DML_JOIN = 0x03, DML_JREQ = 0x04 };
 #define DML_JF_CHECK       0x02               /* JREQ: can add the codec CRC-8; JOIN: do (for the assigned id) */
 #define DML_JF_BATCH       0x04               /* JREQ: can send batches (doorman_lh2p.h); JOIN: do (for the assigned id) */
 #define DML_JF_BATCH32      0x08               /* with BATCH: wide batches, up to 32 frames (doorman_lh2p.h DMC_BATCH_W) */
+#define DML_JF_STANDBY     0x10               /* JREQ: in standby; JOIN: wake the slots in [6..7] (u16 mask, no assignment) */
 /* Repeater dongles: NEED / SREP (see above). */
 enum { DML_NEED = 0x06, DML_SREP = 0x07, DML_SREQ = 0x08, DML_SBYE = 0x09 };
 /* SBYE [type][repeater net base x4][main net base x4][sat id | 0x80 if set by hand, else 0]: a repeater leaving its
@@ -133,8 +139,12 @@ enum { DML_NEED = 0x06, DML_SREP = 0x07, DML_SREQ = 0x08, DML_SBYE = 0x09 };
 #define DML_SREQ_LEN       9
 /* From 0x0032 it goes on with the repeater's status, for the host to show (a repeater on a charger has no USB):
    [9..16] its device id (FICR DEVICEID[1], [0]: the USB serial), [17] board (cmd 0x30 byte 57), [18..19]
-   firmware, [20] -dBm it hears the main at, [21] its LED state (link_led). */
+   firmware, [20] -dBm it hears the main at, [21] its LED state (link_led). From 0x0060 [22]: DML_SREQ_*, whether
+   devices are paired to it (then it's somebody's dongle, and no main updates it). */
 #define DML_SREQ_LEN_X     22
+#define DML_SREQ_LEN_P     23
+#define DML_SREQ_UNPAIRED  1                  /* (0: older firmware, not known) */
+#define DML_SREQ_PAIRED    2
 #define DML_SAT_PREFIX     0xC0u              /* + repeater id */
 #define DML_SAT_MAX        2
 #define DML_SAT_LISTEN     7                  /* slots a repeater listens to (radio addresses 1-7) */
@@ -152,6 +162,13 @@ enum { DML_NEED = 0x06, DML_SREP = 0x07, DML_SREQ = 0x08, DML_SBYE = 0x09 };
 /* Top bit set in every byte: never a network base (they have it clear) or the join base. */
 #define DML_SAT_BASE(net)  ((net) ^ 0x80808080u)
 
+/* Share i of n: every n-th channel, not a block of them. Wi-Fi covers 4 or 5 neighbours, so each gets clean ones. */
+static inline uint16_t dml_share(int n, int i)
+{
+  uint16_t m = 0;
+  for (int k = i; k < DML_NHOP; k += n) m |= (uint16_t)(1u << k);
+  return m;
+}
 /* channel for a cycle: the (cycle % n)-th allowed hop channel */
 static inline uint8_t dml_channel(uint8_t cycle, uint16_t mask)
 {

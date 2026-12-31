@@ -218,9 +218,11 @@ std::vector<std::pair<DWORD, std::string>> Hosts() {
   if (snap == INVALID_HANDLE_VALUE) return found;
   PROCESSENTRY32W e{};
   e.dwSize = sizeof e;
-  for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
+  for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+    if (e.cntThreads == 0) continue;  // already exited, still listed while something holds a handle to it: can't be closed
     for (const wchar_t* name : kHosts)
       if (_wcsicmp(e.szExeFile, name) == 0) found.emplace_back(e.th32ProcessID, Utf8(fs::path(e.szExeFile)));
+  }
   CloseHandle(snap);
   return found;
 }

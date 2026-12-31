@@ -64,10 +64,17 @@ class RawCaptureWriter {
   ~RawCaptureWriter();
   bool Open(const std::string& path);
   void Close();
+  // As Open (a path) or Close (empty), but only queued: the USB reader never waits for the disk. What's written
+  // after it goes into the new file.
+  void Request(const std::string& path);
+  // Whether a Request couldn't open its file, once.
+  bool TakeOpenFailure() { return openFailed_.exchange(false); }
+  // Waits until everything queued so far is written.
+  void Drain();
   void WriteEndpoint(const EndpointInfo& e);
   void WriteReport(double hostTime, uint16_t ep, bool last, const uint8_t* data, size_t len);
   bool IsOpen() const;
-  // WriteEndpoint and WriteReport only queue: the compressing and any file writes are a thread of the
+  // WriteEndpoint, WriteReport and Request only queue: the compressing and any file writes are a thread of the
   // writer's own, so a reader thread never waits on the disk. Past kMaxQueued bytes behind, reports are
   // dropped (the recording has a hole; the devices' reads don't stop).
   static constexpr size_t kMaxQueued = 64u << 20;
@@ -78,7 +85,7 @@ class RawCaptureWriter {
   // memory, each starting with every endpoint seen so far. seconds <= 0: off.
   void SetRecent(double seconds = 60, int keep = 6);
   // The recent capture so far (oldest segment first), as one file; false when there's none. The file is
-  // written with no lock held: recording goes on meanwhile.
+  // written with no lock held: recording goes on meanwhile. What's kept stays as it was, for the next save.
   bool SaveRecent(const std::string& path, std::string* error = nullptr);
 
  private:
@@ -89,14 +96,16 @@ class RawCaptureWriter {
   };
   struct Segment;  // one gzip member being compressed into memory
   struct Item {  // one queued record
-    bool endpoint = false;
+    bool endpoint = false, request = false;
     EndpointInfo e;     // endpoint
+    std::string path;   // request
     double hostTime = 0;  // report
     std::string record;   // report: the encoded record
   };
   void Run();
-  void Drain();  // waits until the thread has written everything queued so far
   void Apply(Item& item);  // under mutex_
+  bool OpenFile(const std::string& path);  // under mutex_
+  void CloseFile();                        // under mutex_
   void Put(File& f, const void* data, size_t n);
   void Rotate(double hostTime);
   void EndSegment();
@@ -104,7 +113,8 @@ class RawCaptureWriter {
   std::condition_variable queueCv_, drainedCv_;
   std::vector<Item> queue_;
   size_t queuedBytes_ = 0;
-  bool busy_ = false, stop_ = false;
+  uint64_t queued_ = 0, written_ = 0;  // items, ever
+  bool stop_ = false;
   std::atomic<bool> active_{false};  // a file open or the recent capture on: worth queueing
   std::thread thread_;
   mutable std::mutex mutex_;  // what's recorded: the writer's thread, and Open/Close/SetRecent/SaveRecent
@@ -114,7 +124,7 @@ class RawCaptureWriter {
   double recentSeconds_ = 0, recentStart_ = -1;
   int recentKeep_ = 6;
   std::deque<std::shared_ptr<const std::string>> recentDone_;  // finished segments, oldest first
-  std::atomic<bool> failed_{false};
+  std::atomic<bool> failed_{false}, openFailed_{false};
 };
 
 class RawCaptureReader {

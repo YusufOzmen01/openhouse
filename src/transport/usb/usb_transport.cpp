@@ -491,6 +491,20 @@ void UsbTransport::SetCapture(const std::string& path) {
   haveCaptureRequest_ = true;
 }
 
+bool UsbTransport::FinishCapture(double timeout) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
+  while (true) {
+    {
+      std::lock_guard lock(captureMutex_);
+      if (!haveCaptureRequest_) break;
+    }
+    if (std::chrono::steady_clock::now() > until) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  capture_.Drain();
+  return true;
+}
+
 bool UsbTransport::Start() {
   if (thread_.joinable() || !open_.empty()) return false;
   decoder_.Reset();  // no stale unwrap/protocol state after Stop/Start
@@ -674,9 +688,12 @@ std::vector<UsbTransport::Receiver> UsbTransport::Receivers() const {
   // Each slot of a Doorman Dongle shows as a receiver of its own, empty ones too, so SteamVR's
   // pairing page sees what's free: empty slots first (pairing takes the first one offered free),
   // then paired ones, whose device may be off (pairing into one of those replaces it). With
-  // several dongles, every dongle's empty slots come before any paired one, each by dongle serial.
+  // several dongles, every dongle's empty slots come before any paired one, each by dongle serial. The empty slots of
+  // a dongle in use as a repeater come after the others': pairing there ends its relaying.
   std::vector<Receiver> slots;
+  std::set<std::string> repeating;
   for (const auto& dongle : DoormanDongles()) {
+    const bool repeater = dongle->Repeater().role == 1;
     for (const auto& st : dongle->SlotStats()) {   // none while the dongle isn't open
       Receiver r;
       r.serial = dongle->Serial() + "/" + std::to_string(st.slot);
@@ -694,10 +711,12 @@ std::vector<UsbTransport::Receiver> UsbTransport::Receivers() const {
       r.updateProgress = st.updateProgress;
       r.updateError = st.updateError;
       r.diag = st.diag;
+      if (repeater) repeating.insert(r.serial);
       slots.push_back(r);
     }
   }
-  std::stable_sort(slots.begin(), slots.end(), [](const auto& a, const auto& b) { return !a.paired && b.paired; });
+  const auto order = [&](const Receiver& r) { return r.paired ? 2 : repeating.count(r.serial) ? 1 : 0; };
+  std::stable_sort(slots.begin(), slots.end(), [&](const auto& a, const auto& b) { return order(a) < order(b); });
   out.insert(out.end(), slots.begin(), slots.end());
   return out;
 }
@@ -845,9 +864,15 @@ void UsbTransport::PlanDoormanHomes(const std::vector<std::shared_ptr<DoormanDon
     DoormanDongle::ChannelReport report;
     if (d->TakeChannels(&report)) homePlanner_.Observe(d->Serial(), report.mask, report.loss, now);
   }
+  // Each dongle here gets channels of its own at once. Ones that can share them out over the air do so only when a
+  // dongle of another PC is there too (firmware: home_split). Left to share from the start, dongles that kept losing
+  // step never agreed and all of them hopped on all 16 (upstream issue 330).
+  const bool shared = DoormanChannelsAutomatic(policy) &&
+                      std::all_of(open.begin(), open.end(), [](const DoormanDongle* d) { return d->SharesChannels(); });
   const std::vector<uint16_t> homes = homePlanner_.Homes(serials, now);
+  const int own = shared ? std::min(int(open.size()), homePlanner_.HomesMax()) : 0;
   if (!homePlanner_.Change().empty()) Log(LogLevel::Info, "Doorman channels: %s\n", homePlanner_.Change().c_str());
-  for (size_t i = 0; i < open.size(); ++i) open[i]->SetHome(homes[i]);
+  for (size_t i = 0; i < open.size(); ++i) open[i]->SetHome(homes[i], own);
   if (int(open.size()) != homesPlannedFor_) {
     homesPlannedFor_ = int(open.size());
     if (open.size() > size_t(homePlanner_.HomesMax()))
@@ -895,7 +920,9 @@ bool UsbTransport::SetPairing(const std::string& receiver, int milliseconds) {
     const std::string rest = receiver.substr(serial.size());
     const bool slotted = rest.size() == 2 && rest[0] == '/' && rest[1] >= '0' && rest[1] < '0' + DoormanDongle::kSlots;
     if (!rest.empty() && !slotted) continue;   // another dongle whose serial starts with this one's
-    if (dongle->Repeater().role == 1) return false;   // a repeater has no devices of its own
+    // One set up as a repeater takes no devices. One that became a repeater on its own is a dongle again once
+    // pairing opens on it.
+    if (const auto rep = dongle->Repeater(); rep.role == 1 && !rep.autoRole) return false;
     return dongle->Pair(milliseconds, slotted ? rest[1] - '0' : -1);
   }
   {
@@ -1151,7 +1178,7 @@ void UsbTransport::TrackHealth(double passStart) {
       "USB (%.0f s): reader paused up to %.0f ms, %llu full reads; decoding up to %.0f ms behind, queue up to %zu, "
       "busy %.0f %%%s; host: %s\n",
       h.seconds, h.longestPauseMs, (unsigned long long)h.fullReads, h.decodeLagMs, h.queueMax, h.decodeBusyPercent,
-      h.dropped || h.stale ? (", " + std::to_string(h.dropped + h.stale) + " reports lost").c_str() : "",
+      h.dropped || h.stale ? (", " + std::to_string(h.dropped + h.stale) + " reports lost (" + std::to_string(h.stale) + " over a second old, " + std::to_string(h.dropped) + " with the queue full)").c_str() : "",
       host::Format(h.load).c_str());
   std::lock_guard lock(healthMutex_);
   lastMinute_ = h;
@@ -1234,27 +1261,23 @@ void UsbTransport::Run() {
       }
     }
     if (haveCaptureRequest_) {
-      std::optional<std::string> path;
-      {
-        std::lock_guard lock(captureMutex_);
-        path.swap(captureRequest_);
-        haveCaptureRequest_ = false;
-      }
-      if (path) {
-        capture_.Close();
-        if (!path->empty()) {
-          if (!capture_.Open(*path)) Log(LogLevel::Error, "cannot open capture %s\n", path->c_str());
-          else {
-            for (const auto& o : open_) capture_.WriteEndpoint(o.info);
-            // Doorman Dongle devices too: they wrote theirs when they attached, before this
-            // file existed, and without them every report of theirs in it was unreadable (a
-            // recording started mid-session had no Doorman devices at all).
-            for (const auto& dongle : DoormanDongles())
-              for (const auto& e : dongle->Endpoints()) capture_.WriteEndpoint(e);
-          }
+      // Queued before the request counts as taken (FinishCapture).
+      std::lock_guard lock(captureMutex_);
+      if (captureRequest_) {
+        capture_.Request(*captureRequest_);
+        if (!captureRequest_->empty()) {
+          for (const auto& o : open_) capture_.WriteEndpoint(o.info);
+          // Doorman Dongle devices too: they wrote theirs when they attached, before this
+          // file existed, and without them every report of theirs in it was unreadable (a
+          // recording started mid-session had no Doorman devices at all).
+          for (const auto& dongle : DoormanDongles())
+            for (const auto& e : dongle->Endpoints()) capture_.WriteEndpoint(e);
         }
       }
+      captureRequest_.reset();
+      haveCaptureRequest_ = false;
     }
+    if (capture_.TakeOpenFailure()) Log(LogLevel::Error, "cannot open the capture file\n");
     std::vector<HapticCommand> commands;
     { std::lock_guard lock(hapticMutex_); commands.swap(haptics_); }
     for (const auto& command : commands) {

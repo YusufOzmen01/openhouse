@@ -36,6 +36,7 @@ struct DeviceRow {
   int slot = 0;
   std::string pairId;          // the radio's id: a spare taking the slot is another device
   bool on = false;
+  bool ready = false;          // on for a few seconds
   std::string name;
   std::string serial;          // the device's (LHR-...), when the driver knows it
   uint32_t radio = 0;          // its radio, or what the dongle remembers while it's off (0 unknown)
@@ -137,6 +138,7 @@ class Ui {
   std::map<std::string, DongleJob> dongleJobs_;                 // by dongle serial
   std::map<std::string, std::array<LocalRadioJob, dongle::kSlots>> radioJobs_;   // by dongle serial
   std::map<std::string, Run> runs_;
+  std::map<std::string, double> onSince_;   // when a device turned on, by dongle serial and pair id
   std::shared_ptr<std::mutex> jobMutex_ = std::make_shared<std::mutex>();   // dongleJobs_/radioJobs_ (worker callbacks)
   // Wireless repeater updates, by repeater serial: "", "sending", "done", "failed"
   struct RepJob { std::string state, error; float progress = 0; };

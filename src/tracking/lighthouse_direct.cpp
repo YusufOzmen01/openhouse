@@ -133,6 +133,18 @@ bool LighthouseDirect::PredictTo(double time) {
   return true;
 }
 
+// The filter's own reading of this sample: pushed up hard (kImpactAccel) while it moves down.
+bool LighthouseDirect::StopsAFall(const ImuSample& s) const {
+  const double* x = filter_.x;
+  const auto rotation = [](const Eigen::Vector3d& r) {
+    return r.norm() > 1e-12 ? Eigen::AngleAxisd(r.norm(), r.normalized()).toRotationMatrix() : Eigen::Matrix3d(Eigen::Matrix3d::Identity());
+  };
+  const Eigen::Vector3d gravity = rotation({x[16], 0, x[17]}) * Eigen::Vector3d(0, x[18], 0), up = gravity.normalized();
+  const Eigen::Vector3d scaled((s.accel[0] - x[22]) * x[25], (s.accel[1] - x[23]) * x[26], (s.accel[2] - x[24]) * x[27]);
+  const Eigen::Vector3d a = Eigen::Quaterniond(x[9], x[10], x[11], x[12]) * (rotation({x[28], x[29], x[30]}).transpose() * scaled) - gravity;
+  return Eigen::Vector3d(x[3], x[4], x[5]).dot(up) < 0 && a.dot(up) > kImpactAccel;
+}
+
 bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
   if (!slots_[0]) return false;
   const double dt = sample.time - time_;
@@ -157,6 +169,7 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
   // was worse on both. Gyro saturation is left alone (it added rotation spikes).
   if (swing_ && (sample.saturated & 0x7)) filter_.Q.topLeftCorner(9, 9) *= kSaturatedJerkScale;
   if (sample.saturated & 0x7) accelClippedAt_ = sample.time;
+  if (impactStops_ && (sample.saturated & 0x7) && StopsAFall(sample)) landedAt_ = sample.time;   // for PredictNow
   // Not stock: a device falling when its accelerometer clips was stopped by something (a foot stamping down):
   // the clipped reading says only part of how hard, so the filter kept most of the fall and went on through the
   // floor, 15-60 cm, until the light (2.0 bases: ~60 ms behind) pulled it back over most of a second. Its velocity
@@ -788,6 +801,7 @@ LighthouseDirect::Predicted LighthouseDirect::PredictNow() const {
   const Eigen::Vector3d gravity = tiltRot * Eigen::Vector3d(0, x[18], 0);
   double t = time_;
   Eigen::Vector3d lastA(x[6], x[7], x[8]);
+  bool landed = false;
   for (const auto& s : imu_) {
     const double dt = s.time - t;
     if (dt <= 0) continue;
@@ -807,15 +821,31 @@ LighthouseDirect::Predicted LighthouseDirect::PredictNow() const {
       a = q * (imuRot.transpose() * scaled) - gravity;
     }
     p += v * dt + 0.5 * a * dt * dt;
+    const Eigen::Vector3d before = v;
     v += a * dt;
     // Not stock, trackers only: a landing. A stomp hits ~13 g against the accelerometer's 8 g range for ~16 ms,
     // so the clipped reading takes off only part of the downward speed, and the foot carried on 4-7 cm into the
-    // floor until the light (~65 ms late) pulled it back. A clipped sample pushing up hard (kImpactAccel) while
-    // the foot still moves down ends the downward motion; sideways motion is kept. Controllers are left out:
-    // hands carry on after a clipped flick. A lower threshold catches dance steps and makes them jump.
-    if (impactStops_ && (s.saturated & 0x7)) {
+    // floor until the light (~65 ms late) pulled it back. From a clipped sample pushing up hard (kImpactAccel) while
+    // the foot moves down, it sinks no faster than kLandingSink and doesn't rise; sideways motion is kept.
+    // Controllers are left out: hands carry on after a clipped flick. A lower threshold catches dance steps.
+    // It used to stop dead at that first sample: the rest of the same push, clipped or not, then threw it up, and a
+    // real foot sinks on for ~0.1 s (upstream issue 357: 28 of 38 landings over 20 mm too high).
+    // Once the filter has taken the landing in (~55 ms), it's no longer among these samples, but the filter still has
+    // part of the fall the clipped reading didn't show: the foot sank again, lowest 80-140 ms after it. So for
+    // kLandingHold it still sinks no faster than kLandingHoldSink; it may rise. 45 real landings, median largest
+    // error: 41 mm stopped dead, 24 without the hold, 17 with it.
+    if (impactStops_) {
       const Eigen::Vector3d up = gravity.normalized();
-      if (v.dot(up) < 0 && a.dot(up) > kImpactAccel) v -= v.dot(up) * up;
+      if (!landed && (s.saturated & 0x7) && before.dot(up) < 0 && a.dot(up) > kImpactAccel) landed = true;
+      if (const double u = v.dot(up); !landed && s.time - landedAt_ < kLandingHold && u < -kLandingHoldSink) {
+        v += (-kLandingHoldSink - u) * up;
+        p += (-kLandingHoldSink - u) * dt * up;   // it began this step falling as fast
+      }
+      if (landed) {
+        const double pushed = std::clamp(v.dot(up), -kLandingSink, 0.0) - v.dot(up);
+        v += pushed * up;
+        p += 0.5 * pushed * dt * up;   // the way since the last sample too, or each push still lifts it a little
+      }
     }
     lastA = a;
     const Eigen::Vector3d half = 0.5 * dt * w;

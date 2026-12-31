@@ -741,6 +741,19 @@ class Manager {
     } else if (adapterTries_++ > 0) {
       adapterCheck_ = now + std::chrono::seconds(60);   // none yet: looked for less often
     }
+#ifdef __linux__
+    // Without an adapter the kernel has no such folder, or an empty one: nothing to ask BlueZ for (each time leaks a
+    // system bus connection, and starts a bluetooth.service that has nothing to do; upstream issues 318, 334).
+    std::error_code ec;
+    const bool empty = std::filesystem::is_empty("/sys/class/bluetooth", ec);
+    if (!adapter_ && (empty || ec)) {
+      adapterCheck_ = now + std::chrono::seconds(10);   // (cheap: one plugged in later is found soon)
+      adapterTries_ = 0;
+      if (error_.empty()) dirty_ = true;
+      error_ = "No Bluetooth adapter found";
+      return;
+    }
+#endif
     Handle list[8]{};
     uint32_t n = 8;
     const bool had = adapter_ != 0;

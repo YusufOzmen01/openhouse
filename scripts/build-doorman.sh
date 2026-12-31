@@ -13,9 +13,11 @@ command -v cc >/dev/null || { echo 'Install a host C compiler (cc): the dongle b
 command -v python3 >/dev/null || { echo 'Install python3: the build packs images with the scripts in doorman/tools' >&2; exit 1; }
 make -s -C "$dm/dongle-fw" clean
 make -s -C "$dm/radio-fw" clean
-make -s -C "$dm/dongle-fw"
-make -s -C "$dm/radio-fw"
-make -s -C "$dm/radio-fw" TARGET=idx
+# Every image at once: each is one compiler run, its link (LTO) on one core.
+jobs=$(python3 -c 'import os; print(os.cpu_count() or 4)')
+make -s -j"$jobs" -C "$dm/dongle-fw"
+make -s -j"$jobs" -C "$dm/radio-fw"
+make -s -j"$jobs" -C "$dm/radio-fw" TARGET=idx
 # The emulator drives each radio image's updater (SPI and over the air) before it can reach a device.
 if command -v uv >/dev/null; then
   # --python 3: uv provides an interpreter even when there is no `python` on PATH (Windows, a

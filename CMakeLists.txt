@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(liblighthouse VERSION 1.0.5 LANGUAGES CXX)
+project(liblighthouse VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -545,6 +545,7 @@ if(LH_BUILD_TESTS)
     tests/unit/test_platform.cpp
     tests/unit/test_version.cpp
     tests/unit/test_tracker_names.cpp
+    tests/unit/test_device_health.cpp
     tests/unit/test_tracking_source.cpp
     tests/unit/test_pose_solver.cpp
     tests/unit/test_tracker.cpp

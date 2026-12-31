@@ -16,11 +16,11 @@ An improved, drop-in replacement for SteamVR's Lighthouse driver with an open so
 
 ---
 
-openhouse replaces SteamVR's stock lighthouse driver to track all of your lighthouse tracked devices. It works on SteamVR and Monado with support for both Windows and Linux. It can also be used standalone without any VR runtime. The base tracking library is a C++ library you can use in your own programs (for robotics or custom mocap systems, see [the example project](apps/example_app) and [Development](docs/development.md))
+openhouse replaces SteamVR's stock lighthouse driver to track all of your lighthouse tracked devices. It works on SteamVR and Monado with support for both Windows and Linux. It can also be used standalone without any VR runtime. The tracking itself is a C++ library, so you can use it in your own programs too (for robotics or custom mocap systems for example). Check out [the example project](apps/example_app) and [Development](docs/development.md) for that!
 
 Along with the driver, openhouse contains two extra things
-- **lhbs**, a custom firmware for 1.0 base stations that lets you use **up to 4 of them at the same time** instead of the stock 2. 
-- **Doorman**, a custom wireless protocol to use **up to 10 tracked devices with a single dongle**. Any nRF52840 or nRF52833 based dongle or a usb connected microcontroller board can be made to work with it, though only limited amount of dongles are tested (Check the compatibility list below). A spare dongle can also be used as a **repeater** to cover the spots your main dongle can't reach
+- **lhbs**, a custom firmware for 1.0 base stations that lets you use **up to 4 of them at the same time** instead of the stock 2
+- **Doorman**, a custom wireless protocol to use **up to 10 tracked devices with a single dongle**. Any nRF52840 or nRF52833 based dongle or a usb connected microcontroller board can be made to work with it, though only a limited amount of dongles are tested (check the compatibility list below). You can also use a spare dongle as a **repeater** to cover the spots your main dongle can't reach
 
 <div align="center">
 <img src="images/overlay-overview.png" width="800">
@@ -88,7 +88,7 @@ In any way, thanks to every contributor and user, along with people that did wor
 | Base stations | Status |
 |---|---|
 | Lighthouse 1.0 | Supported with the ability to use more than 2 1.0 lighthouses with the **lhbs** firmware |
-| Lighthouse 2.0 | Supported  |
+| Lighthouse 2.0 | Supported |
 | 1.0 and 2.0 in the same room | Supported though experimental, you need to enable the setting for it |
 
 ### Doorman
@@ -97,6 +97,13 @@ Doorman is a wireless protocol that replaces the watchman protocol with improved
 
 > [!IMPORTANT]
 > **To use Doorman, you need to flash BOTH your dongle AND every tracker and controller you want to use with it.** A Doorman dongle can't talk to devices that still run Valve/HTC's firmware, and devices with Doorman firmware can't talk to Watchman dongles. Flashing only the dongle will not work! See [Doorman dongles](#doorman-dongles) and [Doorman radio firmware for trackers and controllers](#doorman-radio-firmware-for-trackers-and-controllers)
+
+> [!WARNING]
+> **Check your region's radio regulations!** Doorman changes the way your device performs in the 2.4 GHz band. Your devices are certified with their original firmware, so that certification may not cover them after flashing Doorman
+>
+> In some countries, using a device like this can be against the law, even at home. Japan is one where this is a concern, and South Korea, Taiwan and China may have similar rules.
+>
+> Generally, this doesn't impose a problem for regular users. But do check your local radio regulatory laws about this if this is a concern you have!
 
 To read more about doorman, head to [docs/doorman.md](docs/doorman.md)!
 
@@ -108,10 +115,12 @@ To read more about doorman, head to [docs/doorman.md](docs/doorman.md)!
 | **Holyiot 21017** (recommended) | Nordic bootloader, flashed over USB by the installer |
 | Nordic nRF52840 Dongle (PCA10059) | Nordic bootloader, flashed over USB by the installer |
 | Pro Micro nRF52840 (and its clones) | Adafruit UF2 bootloader. Soldering an antenna to the board is highly recommended |
-| Kuroshin | Needs to be opened once to put it into DFU mode. Only the version with the anime character on the board is tested |
-| Generic nRF52840/nRF52833 dongles | With the Adafruit UF2 or Nordic DFU bootloader. Found under **Other Dongles** in the installer. Not every dongle is tested |
-| SlimeVR nRF52840/nRF52833 based dongles | SlimeVR receivers (Butterfly, FoxDongle, NekoNya, Dawn Tracker Receiver, SK Cheesecake, AeroRX, Estenova, Styria, etee and others). The installer finds them by itself and puts them into DFU mode |
-| Valve Index | One of the Index's two radios is used as a Doorman dongle, so you don't need a separate dongle. **Only for the Valve Index** |
+| Kuroshin | You need to open it once to put it into DFU mode. Only the version with the anime character on the board is tested |
+| Generic nRF52840/nRF52833 dongles | Works with the Adafruit UF2 or Nordic DFU bootloader. You can find them under **Other Dongles** in the installer. Not every dongle is tested |
+| SlimeVR nRF52840/nRF52833 based dongles | SlimeVR receivers (Butterfly, FoxDongle, NekoNya, Dawn Tracker Receiver, SK Cheesecake, AeroRX, Estenova, Styria, etee and others). The installer finds them and puts them into DFU mode for you |
+| NekoVR receivers | Every radio in the receiver works as its own Doorman dongle. You can find them under **Other Receivers** in the installer |
+| Tundra Labs SW receivers | Same as the NekoVR receivers |
+| Valve Index | One of the Index's two radios gets used as a Doorman dongle, so you don't need to buy a dongle. **Only for the Valve Index** |
 
 > [!NOTE]
 > **You can't flash Doorman to Vive Tracker dongles (or any other Watchman dongle)!** Their chip is too old to run it, so you need one of the dongles above. If you don't want to use Doorman, you can keep using your Vive dongles with openhouse without any change!
@@ -131,40 +140,50 @@ To read more about doorman, head to [docs/doorman.md](docs/doorman.md)!
 
 | Category | SteamVR | openhouse |
 |---|---|---|
-| Room learning | Each device solves the room by itself, which can cause situations where a device is at a completely different place than it actually is | Every device contributes to the same room and they all use the same base station poses. Once a base station is well learned, it's locked, so the room doesn't drift over time |
-| Tracking loss | After a tracking loss, the device only comes back after bootstrapping a base station again (on 1.0 base stations it has to be the master first), which can take many seconds in the worst cases | As soon as the device sees any base station in the learned room, tracking resumes without waiting for a bootstrap |
-| Non ideal tracking conditions | Reflections or poor sensor coverage can throw the device's pose off completely | Reflections are handled and bad light hits are rejected, which reduces jumps and keeps the device tracking in cases where SteamVR loses it entirely. Devices that only see a few sensors (sitting, lying down, a hand partly covered) no longer get thrown between base stations |
-| Covered trackers | A tracker that can't see the base stations, like one under a blanket or behind a desk, freezes in place and then disappears until it sees them again | Optional: a covered tracker stays for a set time (2 minutes by default, up to 5) and keeps turning with you instead of disappearing at once, and can move along with the rest of your body, so your legs keep up with you while you lie under a blanket or sit at a desk (see [Configuration](docs/configuration.md)) |
-| Fast motion | Swinging a device too fast can ruin the runtime IMU calibration or reach the limits of the IMU, causing the device to lose tracking | The filter holds back the slow parts of itself during violent motion, which reduces tracking loss immensely in games like Beat Saber |
-| Jitter and stutters | Tracking corrections cause jitter and sudden movements | Output is predicted and smoothed, late wireless light is used instead of dropped, and still devices are held still |
+| Room learning | Each device solves the room on its own, which can cause situations where a device is at a completely different place than it actually is | Every device helps with learning the same room and they all use the same base station positions. Once a base station is learned well, it gets locked so your room doesn't drift over time |
+| Tracking loss | When a device loses tracking, it has to bootstrap a base station again before it comes back (on 1.0 base stations it has to be the master first). This can take many seconds in the worst cases | Tracking comes back as soon as the device sees any base station in the room |
+| Non ideal tracking conditions | Reflections or not seeing enough sensors can throw the device off completely | Reflections and bad light hits are rejected, which reduces the jumps and keeps your devices tracking in cases where SteamVR loses them entirely. Devices that only see a few sensors (when you're sitting, lying down or covering them with your hand) also don't get thrown around between base stations anymore |
+| Covered trackers | A tracker that can't see the base stations (like when it's under a blanket or behind a desk) freezes in place and then disappears until it sees them again | You can also use the optional feature [Tracker estimation](docs/overlay.md#tracker-estimation) to have your trackers roughly stay tracked when they're covered. Estimation is not perfect but it is somewhat usable |
+| Fast motion | Swinging a device too fast can mess up the IMU calibration or hit the limits of the IMU, which makes the device lose tracking | Fast movements are handled separately so they don't mess up the calibration, which reduces tracking loss immensely in games like Beat Saber |
+| Jitter and stutters | Tracking corrections cause jitter and sudden movements | Movement is predicted and smoothed, light data that arrives late still gets used, and devices that aren't moving stay still |
 | Lighthouse 1.0 base stations | Up to 2 | Up to 4 with the lhbs firmware (included) |
-| Lighthouse 2.0 base stations | Up to 4 used actively | Still 4 actively used, but the switch when one base station isn't visible is immediate |
-| Base station power | SteamVR turns them on and off through the headset | openhouse turns them on and off over your PC's Bluetooth, and can change 2.0 channels too |
-| Mixed 1.0 and 2.0 base stations | Not supported. A room has to be all 1.0 or all 2.0 | Experimental: both kinds in one room (see [Base stations](docs/basestations.md#mixed-10-and-20-base-stations-experimental)) |
-| Wireless | Watchman has a lot of interference issues and only supports one device per dongle | A more interference resistant dongle protocol (doorman) that lets you use 10 devices per dongle, with repeaters for the spots it can't reach |
+| Lighthouse 2.0 base stations | Uses up to 4 at a time | Still uses 4 at a time, but it switches to another one immediately when a base station isn't visible |
+| Base station power | SteamVR turns them on and off through the headset | openhouse turns them on and off over your PC's Bluetooth, and it can change the channels of 2.0 base stations too |
+| Mixed 1.0 and 2.0 base stations | Not supported. Your base stations have to be all 1.0 or all 2.0 | You can use both in the same room, though it's experimental (see [Base stations](docs/basestations.md#mixed-10-and-20-base-stations-experimental)) |
+| Wireless | Watchman has a lot of interference issues and only supports one device per dongle | You can use Doorman, which handles interference a lot better and lets you use 10 devices per dongle, along with repeaters for the spots your dongle can't reach |
 
 ## Installing the driver
 
 **Close SteamVR (and Monado/WiVRn) before installing.**
 
 1. Download the package for your platform from the buttons at the top and extract it somewhere
-2. Run `openhouse-installer` (`openhouse-installer.exe` on Windows).
-3. Click **Install Driver**.
+2. Run `openhouse-installer` (`openhouse-installer.exe` on Windows)
+3. When you open it for the first time, the **guided setup** will walk you through installing the driver, and then flashing Doorman or lhbs if you want to use them. You can click **Skip Guided Setup** to skip the guided installer entirely and go to the main menu
+
+<div align="center">
+<img src="images/installer-setup.png" alt="The guided setup" width="640">
+</div>
+
+You can go through the guided setup again at any time from the installer's main page!
 
 <div align="center">
 <img src="images/installer-home.png" alt="The openhouse installer's main page" width="640">
 </div>
 
-The installer finds SteamVR by itself. If your SteamVR is in another Steam library, click **Change SteamVR folder** at the bottom right and pick it. On Linux, the installer also sets up a udev rule so openhouse can access your devices and dongles
+The installer finds SteamVR automatically. If it can't, or if it finds the wrong one, click **Change SteamVR folder** at the bottom right and pick it yourself. On Linux, the installer also sets up a udev rule so openhouse can access your devices and dongles
 
-You can uninstall openhouse by clicking **Uninstall Driver** on the same installer menu
+The **Advanced** page has everything else. You can reinstall and uninstall openhouse, restore device firmwares, convert device configs (for switching devices from controller to tracker and vice versa) and flash devices that use Valve's bootloader (only for advanced users!)
 
-To see which version you have, open `openhouse-overlay` (About) or look for `openhouse` in SteamVR's `vrserver.txt`.
+<div align="center">
+<img src="images/installer-tools.png" alt="The installer's Advanced page" width="640">
+</div>
 
-The installer also adds the apps (openhouse-overlay and the dongle manager) to your Start menu on Windows and your app menu on Linux.
+If you want to uninstall openhouse, go to **Advanced > Uninstall openhouse** in the installer
+
+The installer also adds the apps (openhouse-overlay and the dongle manager) to your Start menu and your desktop on Windows and your app menu on Linux!
 
 ### Monado / WiVRn
-Install openhouse into SteamVR's folder like above, then start Monado with its `steamvr_lh` driver (`STEAMVR_LH_ENABLE=1`). Monado only takes devices at startup, so turn them on before starting it (or see `preinit` in [Configuration](docs/configuration.md)).
+Install openhouse into SteamVR's folder like above, then start Monado with its `steamvr_lh` driver (`STEAMVR_LH_ENABLE=1`). Monado only takes devices at startup, so if you don't want to deal with that, check `preinit` in [Configuration](docs/configuration.md)
 
 ### NixOS
 Use the flake in this repository instead:
@@ -177,26 +196,32 @@ programs.openhouse.enable = true;
 Then run `openhouse-installer` to install the driver into SteamVR like above.
 
 ### Updating
-When a new version of openhouse is out, you'll get a warning on your desktop and a popup on the overlay when SteamVR starts, and the overlay keeps an "available" note at its top left. Clicking on **Update** opens the changelog and installs the new version for you automatically. SteamVR is closed while it installs (it tells you what will be closed first), so start it again once the installer says it's done.
+When a new version of openhouse is out, you'll get a warning on your desktop and a popup on the overlay when SteamVR starts. Clicking on **Update** opens the changelog and installs the new version for you automatically! SteamVR will be closed while it installs (it tells you what will be closed first), so start it again once the installer says it's done
+
+If you don't want to see these, you can enable **Disable openhouse updates** on the overlay's Settings page
 
 ### When a SteamVR update replaces openhouse
-SteamVR updates (and verifying SteamVR's files on Steam) put SteamVR's own lighthouse driver back over openhouse's. The next time SteamVR starts, you'll get a warning on your desktop, a notification in VR and a red bar on top of the overlay
+When SteamVR updates (or when you verify its files on Steam), it can put its own lighthouse driver back and replace openhouse. If that happens, you'll get a warning on your desktop, a notification in VR and a red bar on top of the overlay the next time SteamVR starts
 
 <div align="center">
 <img src="images/overlay-broken.png" alt="The overlay after a SteamVR update replaced openhouse" width="720">
 </div>
 
-- **Fix** puts openhouse back. The installer keeps a copy of your openhouse install for this, so it doesn't need to download anything
-- **Uninstall openhouse** removes what's left of openhouse and keeps SteamVR's driver
-- **Ignore** hides it until the next time SteamVR starts
+- **Fix** installs openhouse back. The installer keeps a copy of openhouse for this, so it doesn't need to download anything
+- **Uninstall openhouse** removes what's left of openhouse and keeps SteamVR's own driver
+- **Ignore** hides the warning until the next time you start SteamVR
 
-Both Fix and Uninstall close SteamVR first and show what will be closed. The installer shows **Repair Driver** on its main page in this case too, and **Uninstall Driver** cleans up what's left of openhouse.
+Fix and Uninstall both close SteamVR, and they show you what will be closed first. You can also do this from the installer. **Repair Driver** shows up on its main page when this happens, and **Advanced > Uninstall openhouse** removes what's left of openhouse
 
-Under Monado/WiVRn you only get the desktop warning, and only with one of the installer's update check options: **Update check with Envision** (an Envision plugin) or **Update check with systemd**.
+<div align="center">
+<img src="images/installer-repair.png" alt="Repair Driver in the installer" width="640">
+</div>
+
+On Monado/WiVRn, you only get the desktop warning. For that, you need to enable one of the update check options on the installer, which are **Update check with Envision** (an Envision plugin) and **Update check with systemd**
 
 ## Flashing firmware
 
-**You don't need to flash anything to use the openhouse driver.** Firmware is only for using more than two 1.0 base stations (lhbs) or for Doorman. Everything is flashed from the installer's **Install or Update Firmware** page, and **Restore Firmware** puts the original firmware back for each of them.
+**You don't need to flash anything to use the openhouse driver.** You only need to flash firmware if you want to use more than two 1.0 base stations (lhbs) or if you want to use Doorman. You can flash everything from the installer's **Flash Firmware** page, and if you want to go back, **Advanced > Restore Stock Firmware** puts the original firmware back
 
 <div align="center">
 <img src="images/installer-firmware.png" alt="The installer's firmware page" width="640">
@@ -207,32 +232,32 @@ Under Monado/WiVRn you only get the desktop warning, and only with one of the in
 > [!CAUTION]
 > **Only for Lighthouse 1.0 base stations** (the ones that came with the original HTC Vive). It will brick 2.0 base stations. **You only need it if you want to use more than two 1.0 base stations at the same time. Don't flash it if you don't own or plan to own more than 2 1.0 lighthouses!**
 
-lhbs is a custom open source firmware for HTC 1.0 basestations. It implements the base functionality such as using A/b/c channels and **using more than 2 basestations together with the multi-station mode**
+lhbs is a custom open source firmware for HTC 1.0 basestations. It does everything the original firmware does, like using the A/b/c channels, and lets you **use more than 2 basestations together with the multi-station mode**
 
-In the installer, go to **Flash Firmware > 1.0 Base Stations**:
+In the installer, go to **Flash Firmware > lhbs (1.0 Base Stations)** and then
 
-1. Confirm that it's a 1.0 base station.
-2. Unplug the base station's power cable.
-3. Hold the button on the back, plug the micro USB cable into your PC, then plug the power cable in and let go of the button.
-4. The installer finds it and writes the firmware.
-5. When it asks, hold the button again and plug the power back in, so it can check what was written.
+1. Confirm that it's a 1.0 base station
+2. Unplug the base station's power cable
+3. Hold the button on the back, plug the micro USB cable into your PC, then plug the power cable in and let go of the button
+4. The installer will find it and flash the firmware
+5. When it asks, hold the button again and plug the power back in so it can check if everything is written properly
 
-A 1.0 base station can't be bricked this way and **Advanced > Restore Stock Firmware > 1.0 Base Stations** restores the original firmware.
+You can't brick a 1.0 base station by doing this. If you want the original firmware back, go to **Advanced > Restore Stock Firmware > 1.0 Base Stations**
 
-After flashing, set the channels. One base station on `1` (the master) and the others on `2`, `3`, `4`. Every base station has to see the master's light. To read about it in more detail, check out [docs/basestations.md](docs/basestations.md)
+After flashing, you need to set the channels. Set one base station to `1` (this one is the master) and the others to `2`, `3` and `4`. Every base station has to see the master's light. To read about it in more detail, check out [docs/basestations.md](docs/basestations.md)
 
 ### Doorman dongles
 
 > [!IMPORTANT]
 > **You need to flash both your devices and your dongles!** First, flash your dongle and then flash your devices ([below](#doorman-radio-firmware-for-trackers-and-controllers)). Your devices won't connect to the Doorman dongle until both are flashed with Doorman firmware!
 
-1. In the installer, go to **Flash Firmware > Doorman > Dongle** and pick your dongle.
-2. Plug it in. If it doesn't show up by itself, put it into update mode the way the installer shows for that dongle:
+1. In the installer, go to **Flash Firmware > Doorman > Flash Receiver** and pick your dongle under **Dongle**. If you have a Valve Index, NekoVR or Tundra receiver, go to **Other Receivers** instead
+2. Plug it in. If it doesn't show up on its own, you need to put it into DFU mode. The installer shows you how to do it for each dongle
    - **Holyiot-21017:** bring a magnet (they come with one) close to the dongle's USB port while it is plugged in
    - **PCA10059:** press the RESET button
    - **Pro Micro:** short the RST and GND pins twice quickly
    - **Kuroshin:** open it by inserting something thin between the usb and the outer shell and briefly short pads 1 and 5 (the installer shows where they are)
-   - **Other Dongles:** pick yours from the list. SlimeVR receivers are found by themselves and put into DFU mode for you
+   - **Other Dongles:** pick yours from the list. SlimeVR receivers are detected automatically and the installer puts them into DFU mode for you
    - **Valve Index:** plug the headset in and close SteamVR. One of its two radios gets flashed with Doorman firmware while the other one is kept original to make sure the microphone keeps working
 3. The installer flashes it and checks that it works
 
@@ -240,55 +265,61 @@ After flashing, set the channels. One base station on `1` (the master) and the o
 <img src="images/installer-dongle-boards.png" alt="Choosing the dongle to flash" width="640">
 </div>
 
-You only have to do this once. After that, dongles update themselves over USB. When a new release has newer dongle firmware, **Update Devices** on the installer's main page opens `openhouse-updater`, which updates the dongles, their devices and their repeaters! See [Updating](docs/doorman.md#updating) for more detail
+**NekoVR and Tundra receivers** can be flashed under **Other Receivers**. Plug the receiver in, close SteamVR and click **Flash all**. For NekoVR, you'll be asked which version you have (Valve VR Radio or Index HMD) so it can be restored properly later
 
 ### Doorman radio firmware for trackers and controllers
 
-1. In the installer, go to **Flash Firmware > Doorman > Trackers & Controllers**.
-2. Pick **Wired** and plug your devices in with a USB cable.
-3. Select the devices and flash them.
+1. In the installer, go to **Flash Firmware > Doorman > Flash Controller/Tracker**
+2. Pick **Wired** and plug your devices in with a USB cable (if your devices already have Doorman firmware, you can also use the **Wireless** menu if your USB port is problematic, though this is not recommended)
+3. Select your devices and flash them
 
-Once a device runs Doorman firmware and is paired to a Doorman dongle, later updates are done wirelessly. openhouse tells you when a device needs one and `openhouse-updater` does it (see [Updating](docs/doorman.md#updating)).
+You only need to do this once! When there is an update for your dongles or devices, `openhouse-updater` opens by itself when SteamVR starts and updates your dongles, devices and repeaters! You can also open it with **Update Devices** on the installer's main page. See [Updating](docs/doorman.md#updating) for more detail
 
-If a device is not recognized, it will warn you. If you see that, I recommend opening an issue here and then let me know of the device type you have along with the version output through the lighthouse_console. 
+If a device is not recognized, the installer will warn you. If you see that, I recommend opening an issue here and letting me know which device you have, along with the output of the `version` command on lighthouse_console
 
-After flashing all of your devices, you can pair your devices with the dongle through either SteamVR's pairing menu or through `apps/doorman-dongle-manager` inside of the driver packages! To see more information about pairing, head over to [Pairing](docs/doorman.md#pairing)
+After flashing all of your devices, you can pair them with the dongle through either SteamVR's pairing menu or `apps/doorman-dongle-manager` inside of the package! To see more information about pairing, head over to [Pairing](docs/doorman.md#pairing)
 
-If you want to restore the firmware back, you can use the restore firmware section to restore your devices' radio firmware to use them with your existing watchman dongles again. 
+If you want to go back to your existing watchman dongles, you can restore the original radio firmware from **Advanced > Restore Stock Firmware**
 
 ## Using openhouse
 
-After installing, start SteamVR (or Monado). On the first launch, openhouse will learn your basestation placements to build a room map. This process could take a minute or two. But your devices will track while room learning is happening, although it could be subpar while learning process is happening. Once learning is complete, next time you launch SteamVR (or Monado), room learning process will not repeat unless you've moved your basestations.
+On the first launch, openhouse will learn your basestation placements to build a room map. This could take a minute or two. Your devices will still track while the room is being learned, although it could be subpar until it's done. Once it's learned, it won't happen again the next time you launch SteamVR (or Monado) unless you move your basestations
 
 ### openhouse-overlay
-`openhouse-overlay` is the app to manage everything about openhouse. It will auto launch after SteamVR launches. For Monado, you can open it as a normal window from the package's `apps` folder
+`openhouse-overlay` is the app to manage everything about openhouse. It launches automatically with SteamVR. For Monado, you can open it as a normal window from the package's `apps` folder
 
 <div align="center">
 <img src="images/overlay-room-map.png" alt="The room map in openhouse-overlay" width="720">
 </div>
 
-It shows your devices (tracking state, battery, which base stations see them), your base stations (placed, learning, locked), your watchman and Doorman dongles with their repeaters and a 3D map of the room. You can change the smoothing and the other settings, power devices off, turn your base stations on and off, record a session for a bug report and reset the room. Every page is explained in [docs/overlay.md](docs/overlay.md).
+You can see your devices, base stations, dongles and repeaters along with a 3D map of your room. You can also change the smoothing and other settings, name your trackers, turn off your devices, turn your base stations on and off, record a session for a bug report and reset the room. Every page is explained in [docs/overlay.md](docs/overlay.md)
 
-The apps can be used in English, Turkish, Japanese, Simplified Chinese, Russian and Korean. They pick your system's language by themselves, and you can change it from the language box at the bottom right (top right on the installer). Picking a language in one app changes it on the others too. To help translate openhouse, see [resources/locales](resources/locales/README.md)
+**Tracker estimation** estimates where your trackers are when they are covered. It's generally useful when you're lying down with a blanket on. Click **Enable** to enable it and then follow the on screen instructions. Use the **Automatic** setup if you're going to use it for VRChat
+
+<div align="center">
+<img src="images/overlay-estimation.png" alt="Tracker estimation in openhouse-overlay" width="720">
+</div>
+
+The apps can be used in English, Turkish, Japanese, Simplified Chinese, Russian and Korean! The language is picked automatically, but if it picks the wrong one, you can change it in any of openhouse's apps and the others will use it too! To help translate openhouse, see [resources/locales](resources/locales/README.md)
 
 ### Settings and files
-Your settings, the learned room and the rest are in `~/.config/lh/` on Linux and `%APPDATA%\lh\` on Windows. Most of the settings can be changed from the overlay. For the files themselves, device roles, disabling devices and the environment variables, see [docs/configuration.md](docs/configuration.md).
+Your settings and the learned room are in `~/.config/lh/` on Linux and `%APPDATA%\lh\` on Windows. You can change most of the settings from the overlay. To read about the files, device roles, disabling devices and the environment variables, see [docs/configuration.md](docs/configuration.md)
 
 ## Reporting a bug
-If the problem just happened, click **Save last 5 minutes** in openhouse-overlay. openhouse always keeps the last few minutes of tracking data, so the moment is already recorded.
+If the problem just happened, click **Save last 5 minutes** in openhouse-overlay. openhouse always keeps the last few minutes of tracking data, so it will be in there
 
-To record a longer session instead:
-1. Click **Record session** in openhouse-overlay.
-2. Play until the problem happens and keep using it for a minute after it.
-3. Click **Stop recording**. The overlay shows where the bug report was saved.
+If you want to record a longer session instead
+1. Click **Record session** in openhouse-overlay
+2. Play until the problem happens and keep playing for a minute after it
+3. Click **Stop recording**. The overlay shows you where the bug report was saved
 
-Either way, a zip is saved into `Documents/openhouse reports` with the recording, your room, openhouse's and SteamVR's settings for tracking, SteamVR's base station database and the logs. Send me the zip on GitHub issues or through Discord. If the problem happens right when SteamVR starts, see [Recording from the start](docs/configuration.md#recording-from-the-start).
+Both of them save a zip into `Documents/openhouse reports`. It has the recording, your room, the tracking settings of openhouse and SteamVR, SteamVR's base station database and the logs. Send me the zip on GitHub issues or through Discord. If the problem happens right when SteamVR starts, see [Recording from the start](docs/configuration.md#recording-from-the-start)
 
 ## More documentation
 
 | Document | What's in it |
 |---|---|
-| [Doorman](docs/doorman.md) | The protocol and dongles in detail, pairing, repeaters, flashing, updating and restoring |
+| [Doorman](docs/doorman.md) | Doorman and the dongles in detail, pairing, repeaters, flashing, updating and restoring |
 | [openhouse-overlay](docs/overlay.md) | Explanation of every part of the overlay |
 | [Base stations](docs/basestations.md) | Turning base stations on and off over Bluetooth, the lhbs firmware, using 1.0 and 2.0 lighthouses together and so on |
 | [Configuration](docs/configuration.md) | Settings files, `settings.json`, device roles, environment variables |
@@ -296,7 +327,7 @@ Either way, a zip is saved into `Documents/openhouse reports` with the recording
 
 ## Credits
 
-Huge thanks to the [libsurvive](https://github.com/collabora/libsurvive) project. Their work on the watchman protocol, device and light decoding, controller inputs and the 2.0 base stations was used as a reference a lot while making openhouse.
+Huge thanks to the [libsurvive](https://github.com/collabora/libsurvive) project! I used their work on the watchman protocol, device and light decoding, controller inputs and the 2.0 base stations as a reference a lot while making openhouse
 
 ## Code signing policy
 

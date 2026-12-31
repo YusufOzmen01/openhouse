@@ -43,6 +43,14 @@ inline int DoormanPopcount(uint16_t mask) {
 // DoormanChannelPolicy::fourWaySplit) four get 4 each and more share that split.
 std::vector<uint16_t> DoormanHomes(int count, bool four);
 
+// The user restricts no channels (then dongles that can share them out themselves do: link.c home_split).
+inline bool DoormanChannelsAutomatic(const DoormanChannelPolicy& p) {
+  if (p.globalBlacklist != 0) return false;
+  for (const auto& [serial, rule] : p.dongles)
+    if (rule.mode != DoormanChannelPolicy::Mode::Auto) return false;
+  return true;
+}
+
 class DoormanHomePlanner {
  public:
   // Tuning, as the dongle firmware's (link.c): a channel more than kBadPoints over the dongle's

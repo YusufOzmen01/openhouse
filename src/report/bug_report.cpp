@@ -234,7 +234,7 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   // (name in the zip, source); a missing one is listed as such in info.txt.
   std::vector<std::pair<std::string, fs::path>> files;
   const fs::path config = platform::ConfigDirectory();
-  for (const char* name : {"roommap.json", "hostframe.json", "settings.json", "tracker_roles.json", "overlay.json", "dongle.json", "ui.json", "viewer.json"})
+  for (const char* name : {"roommap.json", "hostframe.json", "lastroom.json", "settings.json", "tracker_roles.json", "overlay.json", "dongle.json", "ui.json", "viewer.json"})
     files.push_back({std::string("config/") + name, config / name});
   // SteamVR's own: its base stations (calibration, 2.0 channels) and universes, without which a replay had to
   // be pieced together by hand, and the play areas set up.

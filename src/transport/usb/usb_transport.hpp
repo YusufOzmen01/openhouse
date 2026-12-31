@@ -134,7 +134,7 @@ class DecodeQueue {
     uint64_t reports = 0, dropped = 0;   // dropped: the queue was full
     uint64_t stale = 0;                   // skipped: read more than kMaxLag before their turn
     size_t maxDepth = 0;
-    double maxLag = 0;                    // s from a report's read to its decode
+    double maxLag = 0;                    // s from a report's read to its turn (stale ones too)
     double busy = 0;                      // s spent decoding
   };
   Stats TakeStats();   // since the last call
@@ -198,6 +198,8 @@ class UsbTransport {
   // Starts (a path) or stops (empty) a .lhraw capture while running; every open device is
   // written first, so the file replays like one started with the session.
   void SetCapture(const std::string& path);
+  // Waits until the file of a SetCapture before is written (false: the reader didn't take it in time).
+  bool FinishCapture(double timeout = 10);
   bool SaveRecentCapture(const std::string& path, std::string* error) { return capture_.SaveRecent(path, error); }
   // Queued to the HID reader: never issue feature reports from host callbacks.
   void Haptic(const DeviceId& serial, double frequency, double amplitude, double duration);

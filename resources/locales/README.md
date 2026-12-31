@@ -17,14 +17,14 @@ The openhouse apps (overlay, installer, dongle manager, updater) are translated 
 
 ## Updating a language
 
-`scripts/i18n-extract.py` refreshes the `.pot` files and adds new strings to every `.po` (empty). So make sure to run it after adding new text to the apps
+`scripts/i18n-extract.py` updates the `.pot` files and adds the new texts to every `.po` file as empty. So make sure to run it after adding new text to the apps
 
-If a Simplified Chinese or Japanese translation introduces new characters, regenerate the bundled fonts using the [Fusion Pixel subset instructions](../../third_party/fusion-pixel/README.md).
+If a Simplified Chinese or Japanese translation has new characters, you need to generate the fonts again by following the [Fusion Pixel subset instructions](../../third_party/fusion-pixel/README.md)
 
 ## For developers
 
-- UI text goes through `TR("...")`; use `lh::i18n::Fmt(TR("Turn %s off?"), name)` for sentences with values
-- `TRN("%d device", "%d devices", n)` for plurals.
-- `NOTR("...")` marks text that stays English (IDs, the Debug page). Logs stay English.
-- `OPENHOUSE_LANGUAGE=qps` shows every translated string as `[[text]]`, so missing ones stand out.
-- CI: `scripts/i18n-wrap.py --check` (no untranslated UI text) and `scripts/i18n-extract.py --check` (template up to date).
+- Put UI text in `TR("...")`. If the text has values in it, use `lh::i18n::Fmt(TR("Turn %s off?"), name)`
+- Use `TRN("%d device", "%d devices", n)` for plurals
+- Use `NOTR("...")` for text that stays in English (IDs and the Debug page). Logs stay in English too
+- Run an app with `OPENHOUSE_LANGUAGE=qps` to see every translated text as `[[text]]`, so you can spot the missing ones
+- Before opening a pull request, run `scripts/i18n-extract.py --check` to see if the templates are up to date and `scripts/i18n-wrap.py --check` to find text that can't be translated yet. CI only checks if the fonts have every character

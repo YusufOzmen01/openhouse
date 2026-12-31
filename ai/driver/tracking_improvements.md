@@ -210,7 +210,8 @@ replays are byte for byte as before. `mixed_stations.md` has the design and the 
 
 ## A/B switches (environment)
 
-`LH_STOCK_FILTER` turns off all of the above except the room. The individual switches
+`LH_STOCK_FILTER` turns off all of the above except the room, the wait for late light (100 ms, ours 120) and
+the prediction to now that goes with it: with stock's 20 ms, 2.0 light (about 55 ms late) was mostly refused. The individual switches
 and the stderr diagnostics were removed for the release (2026-10-25); to A/B one change,
 add a temporary switch locally and remove it again. Diagnostics now go to the log at
 DEBUG level (`LH_LOG_LEVEL=DEBUG`, or the viewer's DEBUG box).

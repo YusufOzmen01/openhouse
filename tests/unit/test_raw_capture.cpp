@@ -113,4 +113,60 @@ TEST(RawCapture, RecentCaptureKeepsTheLastSegmentsAndSavesThemAsOne) {
   writer.SetRecent(0);
   EXPECT_FALSE(writer.SaveRecent(again.path)) << "turned off: nothing kept";
 }
+
+// Saving over and over keeps the last five minutes: a save doesn't use up a place in what's kept.
+TEST(RawCapture, RepeatedSavesKeepFiveMinutes) {
+  TemporaryFile saved;
+  lh::usb::RawCaptureWriter writer;
+  writer.SetRecent(60, 6);
+  lh::usb::EndpointInfo ep;
+  ep.ep = 1;
+  writer.WriteEndpoint(ep);
+  const uint8_t bytes[] = {1, 2, 3};
+  for (int t = 0; t <= 310; ++t) {
+    writer.WriteReport(double(t), 1, true, bytes, sizeof bytes);
+    if (t >= 290) ASSERT_TRUE(writer.SaveRecent(saved.path));
+  }
+  lh::usb::RawCaptureReader reader;
+  ASSERT_TRUE(reader.Open(saved.path));
+  std::vector<double> times;
+  ASSERT_TRUE(reader.ReadAll([](const auto&) {}, [&](const auto& r) { times.push_back(r.hostTime); }));
+  ASSERT_EQ(times.size(), 311u);
+  for (size_t i = 0; i < times.size(); ++i) EXPECT_EQ(times[i], double(i));
+}
+
+// Record session, switched on and off while reports come: each file has what was queued between, and a file that
+// can't be opened is said once.
+TEST(RawCapture, RequestsKeepTheOrderOfTheReports) {
+  TemporaryFile first, second;
+  lh::usb::RawCaptureWriter writer;
+  lh::usb::EndpointInfo ep;
+  ep.ep = 1;
+  const uint8_t bytes[] = {1, 2, 3};
+  const auto report = [&](double t) { writer.WriteReport(t, 1, true, bytes, sizeof bytes); };
+  writer.Request(first.path);
+  writer.WriteEndpoint(ep);
+  report(1);
+  report(2);
+  writer.Request(second.path);
+  writer.WriteEndpoint(ep);
+  report(3);
+  writer.Request("");
+  writer.Drain();
+  EXPECT_FALSE(writer.IsOpen());
+  EXPECT_FALSE(writer.TakeOpenFailure());
+  const auto times = [](const std::string& path) {
+    std::vector<double> out;
+    lh::usb::RawCaptureReader reader;
+    EXPECT_TRUE(reader.Open(path));
+    EXPECT_TRUE(reader.ReadAll([](const auto&) {}, [&](const auto& r) { out.push_back(r.hostTime); }));
+    return out;
+  };
+  EXPECT_EQ(times(first.path), (std::vector<double>{1, 2}));
+  EXPECT_EQ(times(second.path), (std::vector<double>{3}));
+  writer.Request(first.path + "/no/such/folder");
+  writer.Drain();
+  EXPECT_TRUE(writer.TakeOpenFailure());
+  EXPECT_FALSE(writer.TakeOpenFailure());
+}
 }  // namespace

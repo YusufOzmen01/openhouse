@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -152,10 +153,15 @@ class DoormanDongle {
   // The channels this dongle may hop on (cmd 0x36, bit k: hop channel k), set by the transport so
   // dongles side by side don't share a channel: 0xFFFF all 16. Sent once its firmware is known,
   // and again on every open (a dongle keeps it until it's unplugged). Any thread.
-  void SetHome(uint16_t mask) { wantHome_ = mask; }
+  // `own` (0: they're fixed): the channels are this dongle's own until it shares them out over the air with the dongles
+  // of other PCs, and how many dongles here got such. Firmware without it takes them as fixed.
+  void SetHome(uint16_t mask, int own = 0) { wantHome_ = uint32_t(mask) | uint32_t(own) << 16; }
   // Its firmware takes a home of `channels` (0x002F+, at least DoormanMinHomeChannels). False until it
   // says its firmware. Any thread.
   bool TakesHome(int channels) const;
+  // Its firmware shares the channels out with every dongle it hears, on other PCs too, while its home is all 16.
+  // False until it answered a home. Any thread.
+  bool SharesChannels() const { return sharesChannels_; }
   // Adaptive-hopping thresholds (cmd 0x30, firmware 0x0034+, RAM only). Sent once firmware is known
   // and re-sent on every open. Any thread.
   void SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning);
@@ -221,9 +227,14 @@ class DoormanDongle {
     uint16_t epImu = 0, epOpt = 0, epBtn = 0;
     std::array<std::array<uint8_t, 17>, 3> ring{};
     int ringN = 0, ringPos = 0;
+    // SteamVR's cached config, read off the reader thread: a slow disk held up every other device's reads
+    std::future<std::string> lookup;
+    DeviceId lookupSerial;
+    std::string config;    // what it was attached with
     // config read over the radio
     std::thread worker;
     std::atomic<bool> workerDone{false};
+    DeviceId workerSerial;   // whose (empty: not identified yet)
     std::string fetchedConfig, fetchedSerial;
     int8_t fetchedGyro = -1, fetchedAccel = -1;
     int fetchedSensorType = -1;
@@ -309,6 +320,8 @@ class DoormanDongle {
   void OnIdent(int slot, const uint8_t* f, int n);
   void Attach(int slot, const std::string& config);
   void Detach(int slot, bool handedOver = false);   // handedOver: its USB cable carries it now
+  void StartLookup(int slot);
+  void TakeLookup(int slot);
   void StartConfigFetch(int slot);
   int FeatureRead(int slot, uint8_t* data, size_t size);  // worker thread
   void Downlink(int slot, const uint8_t* frame, size_t n);
@@ -368,7 +381,8 @@ class DoormanDongle {
   std::atomic<int> firmware_{0};        // the dongle's firmware version (info), 0 until it says
   bool logBoot_ = false;                // its next info reply logs its uptime, reset reason and crash record
   std::array<int, 4> usbLogged_{};      // the USB counters last logged (0x02); -1: none since it opened
-  std::atomic<uint16_t> wantHome_{0xFFFF};
+  std::atomic<uint32_t> wantHome_{0xFFFF};   // the channels; from bit 16: `own`
+  std::atomic<bool> sharesChannels_{false};
   int sentHome_ = -1;                   // what it was told since it opened (-1: nothing yet)
   DoormanChannelPolicy::HopTuning wantTuning_;   // under mutex_
   DoormanChannelPolicy::HopTuning sentTuning_;   // reader thread
@@ -414,7 +428,7 @@ class DoormanDongle {
   UsbMode usb_;
   bool reopen_ = false;   // reader thread: fewer interfaces open than it has
   std::atomic<int> board_{-1};                      // info byte 57                                // repeaters that joined on their own (0x3E byte 38)
-  struct AutoInfo { uint32_t base = 0; std::string serial; int board = -1, firmware = 0, state = -1, hearsMain = 0; };
+  struct AutoInfo { uint32_t base = 0; std::string serial; int board = -1, firmware = 0, state = -1, hearsMain = 0, paired = -1; };
   std::array<AutoInfo, 2> autoInfo_{};              // 0x3E page 2, per repeater id                              // first slot of the last 0x3E page 1 request: 0 or 4
   double nextRep_ = 0;
   DoormanRepeaterStatus rep_;                       // the reader thread's

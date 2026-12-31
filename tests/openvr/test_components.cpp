@@ -1,10 +1,15 @@
 #include "common/test_paths.hpp"
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
 #include <Eigen/Geometry>
 #include <gtest/gtest.h>
+#include "openvr/background_writer.hpp"
 #include "openvr/hand_skeleton.hpp"
 #include "openvr/raw_alignment.hpp"
+#include "openvr/settings_cache.hpp"
 #include "openvr/steam_rooms.hpp"
 #include "openvr/vrchat_calibration.hpp"
 #include "runtime/room_map.hpp"
@@ -863,6 +868,21 @@ TEST(SteamRooms, ReadsChaperoneUniverses) {
   EXPECT_TRUE(lh::openvr::ChaperoneUniverses(path).empty());
 }
 
+TEST(SteamRooms, KeepsTheLastUniverseBetweenSessions) {
+  const auto dir = std::filesystem::temp_directory_path() / ("lh-test-lastroom-" + std::to_string(lh::platform::ProcessId()));
+  const auto path = (dir / "lastroom.json").string();
+  EXPECT_EQ(lh::openvr::LoadLastUniverse(path), 0u);  // none yet
+  ASSERT_TRUE(lh::openvr::SaveLastUniverse(path, 1797728826));
+  EXPECT_EQ(lh::openvr::LoadLastUniverse(path), 1797728826u);
+  ASSERT_TRUE(lh::openvr::SaveLastUniverse(path, 42));  // moved to another room
+  EXPECT_EQ(lh::openvr::LoadLastUniverse(path), 42u);
+  { std::ofstream f(path); f << "{not json"; }
+  EXPECT_EQ(lh::openvr::LoadLastUniverse(path), 0u);
+  { std::ofstream f(path); f << R"({"universe": "42"})"; }
+  EXPECT_EQ(lh::openvr::LoadLastUniverse(path), 0u);
+  std::filesystem::remove_all(dir);
+}
+
 // A tracker or controller on a charging cable shows up on USB while off, so plugging it in doesn't
 // start SteamVR; a headset (the Bigscreen Beyond is the same 28de:2300 as a Vive tracker) or a device SteamVR
 // has no config for does. Configs as SteamVR caches them (config/lighthouse/<serial>/config.json).
@@ -1480,4 +1500,179 @@ TEST(VrchatCalibration, FollowsTheNewestLog) {
   EXPECT_TRUE(e.confirmed);
   EXPECT_EQ(e.slots.at("LHR-0AC3E7C8"), 11);
   fs::remove_all(dir);
+}
+
+// SteamVR's driver looks up every base a universe names in the file's own base_stations list, and throws the whole
+// file away when one isn't there (upstream issue 320).
+TEST(SteamRooms, NamesOnlyBasesSteamVRLists) {
+  const auto dir = std::filesystem::temp_directory_path() / ("lh-test-steamlist-" + std::to_string(lh::platform::ProcessId()));
+  std::filesystem::create_directories(dir);
+  const std::string path = (dir / "lighthousedb.json").string();
+  const auto write = [&](const std::string& universes) {
+    std::ofstream(path) << R"({"revision": 4, "known_objects": [], "known_universes": [)" << universes << R"(], "base_stations": [
+        {"config": {"serialNumber": 2, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+         "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  };
+  const auto read = [&] { std::ifstream in(path); return nlohmann::json::parse(in); };
+  write("");
+  lh::openvr::UniverseBase listed, unlisted;
+  listed.serial = 2;
+  unlisted.serial = 3;
+  std::string error;
+  ASSERT_TRUE(lh::openvr::WriteUniverse(path, "55", {unlisted}, &error)) << error;
+  EXPECT_TRUE(read().at("known_universes").empty()) << "none of its bases listed: no universe";
+  ASSERT_TRUE(lh::openvr::WriteUniverse(path, "1794426234", {listed, unlisted}, &error)) << error;
+  auto j = read();
+  ASSERT_EQ(j.at("known_universes").size(), 1u);
+  ASSERT_EQ(j.at("known_universes")[0].at("base_stations").size(), 1u);
+  EXPECT_EQ(j.at("known_universes")[0].at("base_stations")[0].at("base_serial_number"), 2);
+
+  // What an older version wrote is put right; SteamVR's own universes stay as they are, whatever they name.
+  const std::string steam = R"({"id": "77", "base_stations": [{"base_serial_number": 9}]})";
+  write(steam + R"(, {"id": "1", "openhouse": true, "base_stations": [{"base_serial_number": 2}, {"base_serial_number": 3}]},
+                     {"id": "2", "openhouse": true, "base_stations": [{"base_serial_number": 3}]})");
+  EXPECT_EQ(lh::openvr::RemoveUnlistedBases(path, &error), 2) << error;
+  j = read();
+  ASSERT_EQ(j.at("known_universes").size(), 2u);
+  EXPECT_EQ(j.at("known_universes")[0], nlohmann::json::parse(steam));
+  EXPECT_EQ(j.at("known_universes")[1].at("base_stations"), nlohmann::json::parse(R"([{"base_serial_number": 2}])"));
+  EXPECT_EQ(j.at("revision"), 5);
+  EXPECT_EQ(lh::openvr::RemoveUnlistedBases(path, &error), 0);
+  EXPECT_EQ(read().at("revision"), 5) << "nothing to do: not written";
+  std::filesystem::remove_all(dir);
+}
+
+// A room whose bases SteamVR doesn't list yet is written once it does, and again when it lists more of them, without
+// a restart and without touching the file in between (upstream issue 320).
+TEST(SteamRooms, WritesTheUniverseOnceSteamVRListsItsBases) {
+  const auto dir = std::filesystem::temp_directory_path() / ("lh-test-steamlater-" + std::to_string(lh::platform::ProcessId()));
+  std::filesystem::create_directories(dir);
+  const std::string path = (dir / "lighthousedb.json").string();
+  std::ofstream(path) << R"({"revision": 4, "known_objects": [], "known_universes": [], "base_stations": []})";
+  const auto read = [&] { std::ifstream in(path); return nlohmann::json::parse(in); };
+  const auto list = [&](uint32_t serial) {
+    auto j = read();
+    j["base_stations"].push_back({{"config", {{"serialNumber", serial}}}});
+    std::ofstream(path) << j;
+  };
+  const auto named = [&] {
+    std::vector<uint32_t> serials;
+    const auto j = read();
+    for (const auto& u : j.at("known_universes"))
+      for (const auto& b : u.at("base_stations")) serials.push_back(b.at("base_serial_number"));
+    return serials;
+  };
+  lh::openvr::UniverseBase a, b;
+  a.serial = 2;
+  b.serial = 3;
+  lh::openvr::UniverseWriter writer;
+  std::string error;
+  const auto write = [&](double now) { return writer.Write(now, path, "55", "room and poses", {a, b}, &error); };
+  EXPECT_EQ(write(0), 0u) << error;
+  EXPECT_EQ(named(), std::vector<uint32_t>{});
+  list(2);
+  EXPECT_EQ(write(10), 0u) << "at most every 30 s";
+  EXPECT_EQ(write(31), 1u) << error;
+  EXPECT_EQ(named(), std::vector<uint32_t>{2});
+  const auto revision = read().at("revision");
+  EXPECT_EQ(write(62), 0u) << error;
+  EXPECT_EQ(read().at("revision"), revision) << "nothing new: left alone";
+  list(3);
+  EXPECT_EQ(write(93), 2u) << error;
+  EXPECT_EQ(named(), (std::vector<uint32_t>{2, 3}));
+  EXPECT_EQ(write(124), 0u) << error;
+  std::filesystem::remove_all(dir);
+}
+
+// File writes wait for the disk on the writer's thread, in order, and none is lost at the end.
+TEST(BackgroundWriter, PostingNeverWaitsForAWrite) {
+  using namespace std::chrono_literals;
+  std::vector<int> done;   // the jobs' (this thread's before Start and after Stop)
+  lh::openvr::BackgroundWriter writer;
+  EXPECT_TRUE(writer.Post([&] { done.push_back(0); }));
+  EXPECT_EQ(done, std::vector<int>{0}) << "not started: done at once";
+  writer.Start();
+  std::mutex disk;
+  disk.lock();
+  writer.Post([&] { std::lock_guard busy(disk); done.push_back(1); });
+  EXPECT_TRUE(writer.Post([&] { done.push_back(2); }, lh::openvr::BackgroundWriter::kMaxBytes));
+  EXPECT_FALSE(writer.Post([&] { done.push_back(-1); }, 1)) << "that far behind: a line is dropped";
+  EXPECT_TRUE(writer.Post([&] { writer.Post([&] { done.push_back(4); }); done.push_back(3); }));   // never a file
+  disk.unlock();
+  writer.Drain();
+  writer.Post([] { throw std::runtime_error("a write failed"); });
+  writer.Stop();
+  EXPECT_EQ(done, (std::vector<int>{0, 1, 2, 3, 4}));
+  writer.Post([&] { done.push_back(5); });
+  EXPECT_EQ(done.back(), 5);
+  writer.Start();   // the next session
+  writer.Post([&] { done.push_back(6); });
+  writer.Drain();
+  EXPECT_EQ(done.back(), 6);
+}
+
+// A slow disk holds up the cache's thread, not the one that asks.
+TEST(SettingsCache, ASlowReadDoesntHoldUpTheReader) {
+  using namespace std::chrono_literals;
+  std::mutex m;
+  std::condition_variable cv;
+  bool blocked = false, release = false;
+  std::atomic<int> reads{0};
+  std::atomic<int> value{1};
+  std::atomic<bool> bad{false}, block{false};
+  lh::openvr::SettingsCache cache([&](const std::string&) -> std::optional<nlohmann::json> {
+    const int v = value;
+    if (block) {
+      std::unique_lock l(m);
+      blocked = true;
+      cv.notify_all();
+      cv.wait(l, [&] { return release; });
+    }
+    ++reads;
+    if (bad) return std::nullopt;
+    return nlohmann::json{{"v", v}};
+  }, 5ms);
+  const auto until = [&](int want) {
+    for (int i = 0; i < 1000 && cache.Get("a").value("v", 0) != want; ++i) std::this_thread::sleep_for(5ms);
+    return cache.Get("a").value("v", 0);
+  };
+  EXPECT_EQ(cache.Get("a").value("v", 0), 1);
+  value = 2;
+  EXPECT_EQ(until(2), 2) << "an edit is picked up";
+  bad = true;
+  const int before = reads;
+  while (reads < before + 3) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(cache.Get("a").value("v", 0), 2) << "a file that can't be read whole: the last contents stay";
+  bad = false;
+  block = true;
+  {
+    std::unique_lock l(m);
+    ASSERT_TRUE(cv.wait_for(l, 5s, [&] { return blocked; }));
+  }
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(cache.Get("a").value("v", 0), 2);
+  cache.Put("a", {{"v", 3}});
+  EXPECT_EQ(cache.Get("a").value("v", 0), 3) << "our own write at once";
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+  const int then = reads;
+  value = 3;
+  block = false;
+  { std::lock_guard l(m); release = true; }
+  cv.notify_all();
+  while (reads == then) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(cache.Get("a").value("v", 0), 3) << "the read from before our write doesn't undo it";
+}
+
+// The driver can write a file before it first reads it (moving old settings over at start): edits from outside, as
+// the overlay makes them, are still picked up.
+TEST(SettingsCache, AFileWrittenBeforeItsFirstReadIsStillWatched) {
+  using namespace std::chrono_literals;
+  std::atomic<int> value{1};
+  lh::openvr::SettingsCache cache(
+      [&](const std::string&) -> std::optional<nlohmann::json> { return nlohmann::json{{"v", value.load()}}; }, 5ms);
+  cache.Put("a", {{"v", 1}});
+  EXPECT_EQ(cache.Get("a").value("v", 0), 1);
+  value = 2;
+  for (int i = 0; i < 400 && cache.Get("a").value("v", 0) != 2; ++i) std::this_thread::sleep_for(5ms);
+  EXPECT_EQ(cache.Get("a").value("v", 0), 2);
 }

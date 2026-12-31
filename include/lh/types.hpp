@@ -125,6 +125,7 @@ struct DoormanRepeaterStatus {
     std::string serial;       // its 8-hex short serial (the first half of "OHDG-..."), "" not known yet
     int board = -1;           // 0 Pro Micro, 1 Holyiot, 2 PCA10059, 3 Kuroshin
     int firmware = 0;
+    int paired = -1;          // devices of its own paired to it: 0 none, 1 some (never updated from here), -1 not known (before 0x0060)
     int state = -1;           // its LED state: 0 looking for a main, 1 standby, 2 relaying, 3 weak signal
     int hearsMainRssi = 0;    // dBm it hears the main at, 0 unknown
     int heardRssi = 0;        // dBm the main hears it at, 0 unknown

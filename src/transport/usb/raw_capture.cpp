@@ -54,6 +54,9 @@ struct RawCaptureWriter::Segment {
   std::string out;
   bool ok = false;
   Segment() { ok = deflateInit2(&z, 1, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) == Z_OK; }
+  // The same member so far, to be finished on its own while this one goes on.
+  Segment(const Segment& o) : out(o.out) { ok = o.ok && deflateCopy(&z, const_cast<z_stream*>(&o.z)) == Z_OK; }
+  Segment& operator=(const Segment&) = delete;
   ~Segment() { if (ok) deflateEnd(&z); }
   void Deflate(const void* data, size_t n, int flush) {
     if (!ok) return;
@@ -68,7 +71,7 @@ struct RawCaptureWriter::Segment {
       z.avail_out = uInt(room);
       const int r = deflate(&z, flush);
       out.resize(at + room - z.avail_out);
-      if (r == Z_STREAM_ERROR) { ok = false; return; }
+      if (r == Z_STREAM_ERROR) { deflateEnd(&z); ok = false; return; }
       if (flush == Z_FINISH ? r == Z_STREAM_END : z.avail_out != 0) break;
     } while (true);
   }
@@ -104,25 +107,30 @@ void RawCaptureWriter::Run() {
     if (queue_.empty()) return;  // stopping, all written
     batch.swap(queue_);
     queuedBytes_ = 0;
-    busy_ = true;
     l.unlock();
     {
       std::lock_guard w(mutex_);
       for (auto& item : batch) Apply(item);
     }
+    const size_t n = batch.size();
     batch.clear();
     l.lock();
-    busy_ = false;
+    written_ += n;
     drainedCv_.notify_all();
   }
 }
 
 void RawCaptureWriter::Drain() {
   std::unique_lock l(queueMutex_);
-  drainedCv_.wait(l, [&] { return queue_.empty() && !busy_; });
+  drainedCv_.wait(l, [&, until = queued_] { return written_ >= until; });
 }
 
 void RawCaptureWriter::Apply(Item& item) {
+  if (item.request) {
+    CloseFile();
+    if (!item.path.empty() && !OpenFile(item.path)) openFailed_ = true;
+    return;
+  }
   if (item.endpoint) {
     endpoints_[item.e.ep] = item.e;
     const std::string r = EndpointRecord(item.e);
@@ -150,6 +158,10 @@ void RawCaptureWriter::Put(File& f, const void* data, size_t n) {
 bool RawCaptureWriter::Open(const std::string& path) {
   Close();
   std::lock_guard lock(mutex_);
+  return OpenFile(path);
+}
+
+bool RawCaptureWriter::OpenFile(const std::string& path) {
   failed_ = false;
   auto f = std::make_unique<File>();
   f->path = path;
@@ -165,10 +177,27 @@ bool RawCaptureWriter::Open(const std::string& path) {
 void RawCaptureWriter::Close() {
   Drain();
   std::lock_guard lock(mutex_);
+  CloseFile();
+}
+
+void RawCaptureWriter::CloseFile() {
   if (main_ && main_->gz && gzclose(gzFile(main_->gz)) != Z_OK) failed_ = true;
   if (main_) main_->gz = nullptr;
   main_.reset();
   active_ = recentSeconds_ > 0;
+}
+
+void RawCaptureWriter::Request(const std::string& path) {
+  Item item;
+  item.request = true;
+  item.path = path;
+  {
+    std::lock_guard l(queueMutex_);
+    queue_.push_back(std::move(item));
+    ++queued_;
+  }
+  if (!path.empty()) active_ = true;   // what comes until the file is open is for it
+  queueCv_.notify_one();
 }
 
 // Endpoints are always queued (kept for the recent segments and a file opened later), never dropped.
@@ -179,6 +208,7 @@ void RawCaptureWriter::WriteEndpoint(const EndpointInfo& e) {
   {
     std::lock_guard l(queueMutex_);
     queue_.push_back(std::move(item));
+    ++queued_;
   }
   queueCv_.notify_one();
 }
@@ -198,6 +228,7 @@ void RawCaptureWriter::WriteReport(double hostTime, uint16_t ep, bool last, cons
     if (queuedBytes_ + r.size() > kMaxQueued) return;  // the writer is that far behind: a hole, not a stall
     queuedBytes_ += r.size();
     queue_.push_back(std::move(item));
+    ++queued_;
   }
   queueCv_.notify_one();
 }
@@ -239,16 +270,16 @@ bool RawCaptureWriter::SaveRecent(const std::string& path, std::string* error) {
   Drain();  // what came in before the save is in it
   {
     std::lock_guard lock(mutex_);
-    // The segment being written ends here (its gzip member complete), and a fresh one starts, with the
-    // endpoints again; the saved ones stay for the next save.
-    const double start = recentStart_;
-    EndSegment();
-    if (recentDone_.empty()) {
+    // The segment being written is finished in a copy and goes on itself: ending it at every save made each one
+    // take a place in what's kept, and push the oldest minute out.
+    segments.assign(recentDone_.begin(), recentDone_.end());
+    if (recent_)
+      if (std::string now = Segment(*recent_).Finish(); !now.empty())
+        segments.push_back(std::make_shared<const std::string>(std::move(now)));
+    if (segments.empty()) {
       if (error) *error = "nothing recorded yet";
       return false;
     }
-    segments.assign(recentDone_.begin(), recentDone_.end());
-    if (recentSeconds_ > 0) Rotate(start);
   }
   std::ofstream out(std::filesystem::u8path(path), std::ios::binary);
   for (const auto& seg : segments) out.write(seg->data(), std::streamsize(seg->size()));

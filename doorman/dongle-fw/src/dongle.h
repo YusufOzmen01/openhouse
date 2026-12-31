@@ -33,7 +33,8 @@ enum {
 };
 enum { ST_OK = 0, ST_BAD_CMD = 1, ST_BAD_ARG = 2, ST_TIMEOUT = 3,
        ST_UNSIGNED = 4,     /* a bank update over the air without a valid signature (ohsign.h) */
-       ST_LIMIT = 5 };      /* too many over-the-air updates started: try later (ohsign.h budget) */
+       ST_LIMIT = 5,        /* too many over-the-air updates started: try later (ohsign.h budget) */
+       ST_PAIRED = 6 };     /* no over-the-air update: it has devices of its own paired */
 
 /* The board: build/board_<name>.h, made from doorman/boards/<name>.json (doorman/tools/boards.py) and
    passed with -include. It names the board (BOARD_ID: cmd 0x01 byte 57, DONGLE_PRODUCT: the USB product

@@ -419,6 +419,9 @@ static int handle(const uint8_t *in, uint16_t len, uint8_t *out, uint8_t *action
     case CMD_BANK_BEGIN: {
         uint32_t size, crc; memcpy(&size, in + 2, 4); memcpy(&crc, in + 6, 4);
         if (!size || size > BANK_IMAGE_MAX || (size & 3)) { st = ST_BAD_ARG; break; }
+        /* A repeater with devices of its own is somebody's dongle: another PC's main, on another version, would
+           leave it unable to work with them. Its own PC updates it over USB. */
+        if (cmd_remote && link_has_paired()) { st = ST_PAIRED; break; }
 #if OHSIGN_ENFORCE
         if (cmd_remote) {                           /* it erases: rationed over the air */
             const uint32_t now = ms_ticks;

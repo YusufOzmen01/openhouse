@@ -237,7 +237,12 @@ void Dongle::OnFrame(int slot, const uint8_t* f, int n) {
   switch (f[0]) {
     case 'p': c.imu++; break;
     case 'q': case 's': c.light++; break;
-    case 'Q': case 'n': case 'V': c.input++; break;
+    case 'Q': case 'n': c.input++; break;
+    case 'V':   // other reports of its buttons interface, the wired report from byte 2: type 0x0400 has the battery
+      c.input++;
+      if (n > 13 && f[1] == 0x04) OnBattery(slot, f[13]);
+      break;
+    case 'B': if (n >= 2) OnBattery(slot, f[1]); break;
     case 'P':
       if (slot == waitSlot_ && !waitDone_) { waitReply_.assign(f + 1, f + n); waitDone_ = true; }
       break;
@@ -253,6 +258,16 @@ void Dongle::OnFrame(int slot, const uint8_t* f, int n) {
     }
     default: break;
   }
+}
+
+// percent | charging << 7. 0 % while not charging: not measured yet.
+void Dongle::OnBattery(int slot, uint8_t raw) {
+  const int percent = raw & 0x7F;
+  const bool charging = (raw & 0x80) != 0;
+  if (!percent && !charging) return;
+  std::lock_guard lock(mutex_);
+  state_.slots[slot].battery = std::min(percent, 100);
+  state_.slots[slot].charging = charging;
 }
 
 // A feature report read through the radio: [P][id] down, the device answers [P][data].
@@ -303,6 +318,7 @@ void Dongle::Poll(double now) {
         // (the driver running, a weak link), and the slot stayed unnamed until the dongle was replugged.
         if (s.active && !wasActive && s.id.serial.empty()) { identTried_[i] = 0; configTried_[i] = 0; configNext_[i] = 0; }
         if (!s.active) { s.radio = 0; radioTries_[size_t(i)] = 0; }   // asked again when it's back
+        if (!s.active) { s.battery = -1; s.charging = false; }
         s.rssiMin = -int(e[4]);  // min/max are magnitudes: the strongest is the smallest
         s.rssiMax = -int(e[3]);
         // Signal strength differs by several dB from channel to channel (the link hops every
@@ -420,6 +436,7 @@ void Dongle::Poll(double now) {
         std::lock_guard lock(mutex_);
         state_.homeMask = uint16_t(r.data[0] | r.data[1] << 8);
         state_.haveHome = true;
+        state_.sharesChannels = (r.data[6] | r.data[7]) != 0;
       }
     }
     if (Command(kChannels, nullptr, 0, &r)) {
@@ -813,6 +830,7 @@ void Dongle::PollRepeater(double now) {
       std::snprintf(b, sizeof b, "%08X", unsigned(Rd32(e + 4)));
       x.serial = Rd32(e + 4) ? b : "";
       x.board = e[12]; x.firmware = e[13] | e[14] << 8; x.state = e[16]; x.hearsMainRssi = e[15] ? -int(e[15]) : 0;
+      x.paired = z.data[41 + k] == 0 ? -1 : z.data[41 + k] == 1 ? 0 : 1;
     }
     for (int k = 0; k < kMaxRepeaters; ++k) {
       auto& s = state_.relaySats[k];
@@ -909,6 +927,7 @@ void Dongle::RepeaterBankUpdate(int satId, std::function<std::vector<uint8_t>(in
     for (int b = 0; b < 4; ++b) begin.push_back(uint8_t(crc >> (8 * b)));
     // it erases first, its radio stopped for seconds: it comes back and answers then
     auto r = RepeaterCommand(satId, begin, 30);
+    if (r.size() >= 3 && r[2] == 6) return fail(TR("it has its own devices, update it over USB"));
     if (r.size() < 3 || r[2] != 0) return fail("the repeater didn't start the update");
     constexpr uint32_t kChunk = 48;   // [0x41][seq][offset u32][n][n bytes] fits a relayed command
     for (uint32_t off = 0; off < size; off += kChunk) {
@@ -1389,11 +1408,11 @@ void Dongle::Scan(Done done, int passes) {
   });
 }
 
-void Dongle::SetHome(uint16_t mask, Done done) {
+void Dongle::SetHome(uint16_t mask, Done done, int own) {
   Queue([=, this] {
-    const uint8_t a[2] = {uint8_t(mask), uint8_t(mask >> 8)};
+    const uint8_t a[3] = {uint8_t(mask), uint8_t(mask >> 8), uint8_t(own)};
     Reply r;
-    const bool ok = Command(kHome, a, 2, &r);
+    const bool ok = Command(kHome, a, 3, &r);
     if (ok && r.status == 0) {
       std::lock_guard lock(mutex_);
       state_.homeMask = uint16_t(r.data[0] | r.data[1] << 8);
@@ -1516,20 +1535,31 @@ void Dongle::UpdateRadio(int slot, std::string image, uint32_t version, std::fun
     const auto keyOther = [&] { std::lock_guard l(mutex_); return slot >= 0 && slot < int(state_.slots.size()) && state_.slots[size_t(slot)].key == 4; };
     const char* const keyError = TR("it's paired with another dongle's key: pair it again, then it updates");
     if (keyOther()) { if (done) done(false, keyError); return; }
-    auto r = AirRequest(slot, 'Y', "");
-    if (r.size() < 3 || r[2]) { if (done) done(false, keyOther() ? keyError : TR("the device didn't answer (is it on?)")); return; }
-    constexpr size_t kBlock = 48;
-    for (size_t off = 0; off < image.size(); off += kBlock) {
-      const std::string block = image.substr(off, kBlock);
-      std::string payload(4, '\0');
-      for (int b = 0; b < 4; ++b) payload[size_t(b)] = char(off >> (8 * b));
-      const uint32_t end = uint32_t(off + block.size());
-      r = AirRequest(slot, 'Z', payload + block, [&](const std::vector<uint8_t>& fr) {
-        return fr.size() >= 7 && (fr[2] != 0 || Rd32(fr.data() + 3) == end);
-      });
-      if (r.size() < 3 || r[2]) { if (done) done(false, "sending failed at byte " + std::to_string(off) + " (weak signal?); its radio is unchanged"); return; }
-      if (progress) progress(float(end) / float(image.size()));
+    std::vector<uint8_t> r;
+    const auto send = [&]() -> std::string {
+      r = AirRequest(slot, 'Y', "");
+      if (r.size() < 3 || r[2]) return keyOther() ? keyError : TR("the device didn't answer (is it on?)");
+      constexpr size_t kBlock = 48;
+      for (size_t off = 0; off < image.size(); off += kBlock) {
+        const std::string block = image.substr(off, kBlock);
+        std::string payload(4, '\0');
+        for (int b = 0; b < 4; ++b) payload[size_t(b)] = char(off >> (8 * b));
+        const uint32_t end = uint32_t(off + block.size());
+        r = AirRequest(slot, 'Z', payload + block, [&](const std::vector<uint8_t>& fr) {
+          return fr.size() >= 7 && (fr[2] != 0 || Rd32(fr.data() + 3) == end);
+        });
+        if (r.size() < 3 || r[2]) return "sending failed at byte " + std::to_string(off) + " (weak signal?); its radio is unchanged";
+        if (progress) progress(float(end) / float(image.size()));
+      }
+      return {};
+    };
+    std::string error = send();
+    for (int retry = 0; retry < 2 && !error.empty() && !keyOther() && alive_ && !stop_; ++retry) {
+      const double until = Now() + 3;
+      while (Now() < until && alive_ && !stop_) ReadPending(20);
+      error = send();
     }
+    if (!error.empty()) { if (done) done(false, error); return; }
     int sends = 0;
     r = AirRequest(slot, '[', sig, nullptr, 4, &sends);
     // A '[' sent more than once doesn't say whether it committed: its answer can be lost on the way back, and an
@@ -1663,6 +1693,7 @@ DongleManager::DongleManager() {
         sl.id = {"LHR-" + std::to_string(k) + "F00" + std::to_string(i), k & 1 ? "VIVE Tracker 3.0" : "Tundra Tracker", "remembered"};
         sl.rssiDongle = -52 - 4 * i;
         sl.lossPercent = 0.4 * i;
+        if (sl.active && i != 4) { sl.battery = 100 - 30 * i; sl.charging = i == 0; }
         sl.kBytesPerSec = 2.1;
         sl.imuHz = 1000;
         sl.lightPerSec = 120;

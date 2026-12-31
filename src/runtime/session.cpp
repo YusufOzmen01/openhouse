@@ -18,6 +18,7 @@
 #include <set>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -247,9 +248,9 @@ class SessionImpl final : public Session, public InputSinkBase {
         char text[512];
         std::snprintf(text, sizeof text,
                       "  %s: USB reader paused up to %.0f ms, %llu full reads, decoding up to %.0f ms behind (busy %.0f %%), "
-                      "%llu reports lost; %s\n",
+                      "%llu reports lost (%llu over a second old, %llu with the queue full); %s\n",
                       name, h.longestPauseMs, (unsigned long long)h.fullReads, h.decodeLagMs, h.decodeBusyPercent,
-                      (unsigned long long)(h.dropped + h.stale), host::Format(h.load).c_str());
+                      (unsigned long long)(h.dropped + h.stale), (unsigned long long)h.stale, (unsigned long long)h.dropped, host::Format(h.load).c_str());
         return std::string(text);
       };
       out += line("last minute", usb_->LastMinute());
@@ -269,6 +270,11 @@ class SessionImpl final : public Session, public InputSinkBase {
 #else
     (void)path;
     return false;
+#endif
+  }
+  void FinishCapture() override {
+#ifdef LH_RUNTIME_USB
+    if (usb_) usb_->FinishCapture();
 #endif
   }
   bool SaveRecentCapture(const std::string& path, std::string* error) override {
@@ -319,10 +325,7 @@ class SessionImpl final : public Session, public InputSinkBase {
     if (serial.size() != 12 || serial.rfind("LHB-", 0) != 0) return;
     const uint32_t s = uint32_t(std::strtoul(serial.c_str() + 4, nullptr, 16));
     std::lock_guard lock(mutex_);
-    if (room_.SetBluetooth(s, name, id) && persist_) {
-      std::string err;
-      if (room_.Save(roomPath_, &err)) room_.ClearDirty();
-    }
+    if (room_.SetBluetooth(s, name, id) && persist_) { room_.MarkDirty(); QueueSave(); }
   }
   bool SetFingerDiagnosticMode(const std::string& serial, const std::string& mode, std::string* error) override {
 #ifdef LH_RUNTIME_USB
@@ -577,7 +580,13 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::map<uint32_t, int> lightStrikes_;  // LightMovedLockedBase: solves in a row that moved it
   std::map<uint32_t, double> lightCooldown_;  // and until when (now_) it doesn't again
   std::set<std::string> excludedFromRoom_;     // devices the last solve left out
-  void WatchRoomFile(bool now = false);
+  void WatchRoomFile();
+  // The room map's file is written, and watched for being deleted, on a thread of its own: with mutex_ held a slow disk
+  // stopped every pose and every report for as long as it took.
+  void QueueSave();
+  void SaverMain();
+  // Here, waiting for the disk: a reset, the end. unlessDeleted: a file deleted meanwhile stays deleted.
+  bool SaveRoomNow(std::string* error, bool unlessDeleted = false);
   uint64_t RoomResets() const override { std::lock_guard lock(mutex_); return roomResets_; }
   void ReplayMain();
   DevicePose MakePose(const Device& d) const;
@@ -592,8 +601,15 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::string roomPath_, settingsPath_, preinitDir_;
   std::map<std::string, std::string> preinitFiles_;
   uint64_t roomResets_ = 0;
-  bool roomFileSeen_ = false;
-  double lastRoomFileCheck_ = -1e300;  // serial -> preinit file
+  std::thread saver_;
+  // Held while the file is touched, by either thread. The saver never takes mutex_, so waiting for this under it is safe.
+  std::mutex fileMutex_;
+  bool roomFileSeen_ = false;                   // fileMutex_
+  std::mutex saverMutex_;                       // the four below; never held while waiting for anything
+  std::condition_variable saverWake_;
+  std::optional<std::string> pendingSave_;      // the map's text, the newest one
+  bool saverStop_ = false, roomFileDeleted_ = false;
+  std::optional<std::string> saveFailed_;
   bool explicitControllers_ = false;
   std::string leftController_, rightController_;
   std::set<std::string> disabled_;
@@ -822,10 +838,26 @@ void SessionImpl::Stop() {
   if (replay_.joinable()) replay_.join();
   solverWake_.notify_all();
   if (solver_.joinable()) solver_.join();
+  {
+    std::lock_guard lock(saverMutex_);
+    saverStop_ = true;
+  }
+  saverWake_.notify_all();
+  if (saver_.joinable()) saver_.join();
   if (running_ && persist_) {
     std::string err;
     std::lock_guard lock(mutex_);
-    if (room_.Dirty() && room_.Save(roomPath_, &err)) room_.ClearDirty();
+    bool unsaved, deleted;
+    {
+      std::lock_guard l(saverMutex_);
+      unsaved = pendingSave_ || saveFailed_;   // taken, never written
+      deleted = roomFileDeleted_;              // found deleted, not yet acted on
+    }
+    if (!deleted && (room_.Dirty() || unsaved)) SaveRoomNow(&err, true);
+  }
+  {
+    std::lock_guard lock(saverMutex_);
+    saverStop_ = false;
   }
   running_ = false;
 }
@@ -2324,11 +2356,77 @@ void SessionImpl::MaybeSave() {
   const double wall = SteadyNow();
   if (wall - lastSave_ < 10.0) return;
   lastSave_ = wall;
-  WatchRoomFile(true);  // never write over a deletion before it's seen
-  if (!room_.Dirty()) return;
-  std::string err;
-  if (room_.Save(roomPath_, &err)) room_.ClearDirty();
-  else Emit(SessionEventType::Log, "", err);
+  QueueSave();
+}
+
+void SessionImpl::QueueSave() {
+  std::string text;
+  try {
+    text = room_.Text();
+  } catch (const std::exception& e) {
+    Emit(SessionEventType::Log, "", std::string("saving room map ") + roomPath_ + ": " + e.what());
+    return;
+  }
+  room_.ClearDirty();   // dirty again when it changes from here on, or when the write fails
+  {
+    std::lock_guard lock(saverMutex_);
+    pendingSave_ = std::move(text);
+  }
+  if (!saver_.joinable()) saver_ = std::thread([this] { SaverMain(); });
+  saverWake_.notify_all();
+}
+
+bool SessionImpl::SaveRoomNow(std::string* error, bool unlessDeleted) {
+  std::lock_guard file(fileMutex_);
+  if (options_.beforeRoomWrite) options_.beforeRoomWrite();
+  bool deleted = false;
+  if (!room_.Save(roomPath_, error, unlessDeleted && roomFileSeen_ ? &deleted : nullptr)) return false;
+  room_.ClearDirty();
+  roomFileSeen_ = true;   // only once it's written: a failed write looked like the file being deleted
+  std::lock_guard lock(saverMutex_);
+  pendingSave_.reset();   // older than this one
+  saveFailed_.reset();
+  roomFileDeleted_ = false;
+  return true;
+}
+
+void SessionImpl::SaverMain() {
+  std::unique_lock lock(saverMutex_);
+  while (!saverStop_) {
+    saverWake_.wait_for(lock, std::chrono::seconds(1), [&] { return saverStop_ || (pendingSave_ && !roomFileDeleted_); });
+    if (saverStop_) return;
+    if (roomFileDeleted_) continue;   // the session resets the room first
+    lock.unlock();
+    {
+      std::lock_guard file(fileMutex_);
+      std::error_code ec;
+      const bool exists = std::filesystem::exists(platform::FsPath(roomPath_), ec);
+      const bool deleted = !ec && !exists && roomFileSeen_;
+      if (!ec) roomFileSeen_ = exists;
+      std::optional<std::string> text;
+      {
+        std::lock_guard l(saverMutex_);
+        if (deleted) roomFileDeleted_ = true;   // never written over before it's seen
+        else if (!saverStop_) text = pendingSave_;
+      }
+      if (text) {
+        std::string error;
+        if (options_.beforeRoomWrite) options_.beforeRoomWrite();
+        bool gone = false;   // deleted while it was being written
+        const bool ok = RoomMap::Write(roomPath_, *text, &error, roomFileSeen_ ? &gone : nullptr);
+        if (ok || gone) roomFileSeen_ = ok;
+        std::lock_guard l(saverMutex_);
+        if (gone) {
+          roomFileDeleted_ = true;
+        } else {
+          if (ok) saveFailed_.reset();
+          else saveFailed_ = error;
+          if (pendingSave_ == text) pendingSave_.reset();   // (else a newer one came meanwhile)
+        }
+      }
+    }
+    lock.lock();
+  }
 }
 
 DevicePose SessionImpl::MakePose(const Device& d) const {
@@ -2798,6 +2896,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
       d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
       d.tracker->SetReportAcceleration(reportAcceleration_);
       d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+      d.tracker->SetImpactStops(d.info.role == DeviceRole::Tracker);
       ApplyHold(d);
       if (disableImuDevices_.count(serial)) {
         d.tracker->SetImuDisabled(true);
@@ -2841,6 +2940,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
     d.tracker->SetReportAcceleration(reportAcceleration_);
     d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+    d.tracker->SetImpactStops(d.info.role == DeviceRole::Tracker);
     ApplyHold(d);
     if (disableImuDevices_.count(id)) {
       d.tracker->SetImuDisabled(true);
@@ -2861,30 +2961,29 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
   for (auto& [serial, b] : bases_) b.seen = false;
   if (persist_) {
     std::string err;
-    // Seen only once it's written: a failed write then looked like the file being
-    // deleted, and reset the room again every second.
-    if (room_.Save(roomPath_, &err)) {
-      room_.ClearDirty();
-      roomFileSeen_ = true;
-    } else {
-      Emit(SessionEventType::Log, "", "saving the room map: " + err, LogLevel::Warn);
-    }
+    if (!SaveRoomNow(&err)) Emit(SessionEventType::Log, "", "saving the room map: " + err, LogLevel::Warn);
   }
   Emit(SessionEventType::RoomChanged, "", "room reset (" + why + "): every base station is relearned");
   CollectLogs(nullptr);
 }
 
-void SessionImpl::WatchRoomFile(bool now) {
-  // Deleting the room map file while running resets the room (an external switch).
+void SessionImpl::WatchRoomFile() {
+  // Deleting the room map file while running resets the room (an external switch). What the saver found, here.
   if (!persist_ || roomPath_.empty()) return;
-  const double wall = SteadyNow();
-  if (!now && wall - lastRoomFileCheck_ < 1.0) return;
-  lastRoomFileCheck_ = wall;
-  std::error_code ec;
-  const bool exists = std::filesystem::exists(roomPath_, ec);
-  if (ec) return;
-  if (exists) roomFileSeen_ = true;
-  else if (roomFileSeen_) { roomFileSeen_ = false; ResetRoomLocked("room map file deleted"); }
+  if (!saver_.joinable()) saver_ = std::thread([this] { SaverMain(); });
+  std::optional<std::string> failed;
+  bool deleted;
+  {
+    std::lock_guard lock(saverMutex_);
+    failed = std::exchange(saveFailed_, std::nullopt);
+    deleted = std::exchange(roomFileDeleted_, false);
+    if (deleted) pendingSave_.reset();   // the room from before it
+  }
+  if (failed) {
+    room_.MarkDirty();   // tried again with the next save
+    Emit(SessionEventType::Log, "", *failed);
+  }
+  if (deleted) ResetRoomLocked("room map file deleted");
 }
 
 bool SessionImpl::SaveRoom(std::string* error) {
@@ -2893,9 +2992,7 @@ bool SessionImpl::SaveRoom(std::string* error) {
     if (error) *error = "no room map path (replay without --room)";
     return false;
   }
-  if (!room_.Save(roomPath_, error)) return false;
-  room_.ClearDirty();
-  return true;
+  return SaveRoomNow(error);
 }
 
 }  // namespace runtime

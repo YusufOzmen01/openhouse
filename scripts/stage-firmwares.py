@@ -42,7 +42,8 @@ for sub in ('basestation', 'dongle', 'radio'):
     (out / sub).mkdir(parents=True)
 
 def make(path, *args):
-    subprocess.run(['make', '-s', '-C', str(repo / path), *args], check=True)
+    # every image at once: each is one compiler run, its link (LTO) on one core
+    subprocess.run(['make', '-s', f'-j{os.cpu_count() or 4}', '-C', str(repo / path), *args], check=True)
 
 make('basestation_firmware')
 image = repo / 'basestation_firmware/build/firmware.bin'

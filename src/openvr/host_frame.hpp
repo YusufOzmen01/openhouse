@@ -13,6 +13,7 @@
 // instead: the room didn't move, so the host frame doesn't either.
 #pragma once
 #include <Eigen/Geometry>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -24,6 +25,8 @@ namespace lh::openvr {
 class HostFrame {
  public:
   void Load(const std::string& path);
+  // How a save's file write is done: handed to a thread that may wait for the disk. Unset: in the call.
+  void SetWriter(std::function<void(std::function<void()>)> post) { post_ = std::move(post); }
   // Returns rawFromWorld (identity until the room is anchored).
   const Eigen::Isometry3d& Update(const SessionSnapshot& snapshot, double now);
   bool Anchored() const { return anchored_; }
@@ -44,6 +47,7 @@ class HostFrame {
   };
   void Save() const;
   std::string path_;
+  std::function<void(std::function<void()>)> post_;
   std::map<std::string, Anchor> anchors_;  // by room id
   Eigen::Isometry3d rawFromWorld_ = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d pinned_ = Eigen::Isometry3d::Identity();  // rawFromWorld_ without the calibration

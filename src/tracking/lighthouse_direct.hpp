@@ -53,6 +53,8 @@ class LighthouseDirect {
   // velocity and acceleration fade with kStillFade s (see ImuUpdate).
   static constexpr double kStillGyro = 0.12, kStillAccel = 0.4, kStillAfter = 0.25, kStillFade = 0.05;
   static constexpr double kImpactAccel = 40;  // m/s2, gravity removed: a clipped landing that stops a tracker
+  static constexpr double kLandingSink = 0.2;  // m/s: how fast it still sinks after that (see PredictNow)
+  static constexpr double kLandingHold = 0.15, kLandingHoldSink = 0.4;  // s, m/s: and once the filter has the landing
   static constexpr double kImuGapReset = 0.75;  // s of IMU silence while tracking: reacquire (radio gaps reach ~0.5 s)
   explicit LighthouseDirect(TrackedObjectModel model, double opticalTimeout = 0.5);
   // Not stock, off by default (the oracle tests compare against the original):
@@ -185,6 +187,7 @@ class LighthouseDirect {
   bool CanSwitchPrimary(uint32_t serial) const;
   bool ApplyOpticalResiduals(const OpticalFrame&, const BaseConfig&, int slot, RecoveryEvidence*);
   bool OpticalUpdate(const OpticalFrame&, const BaseConfig&, int slot, RecoveryEvidence*);
+  bool StopsAFall(const ImuSample& s) const;
   bool ImuUpdate(const ImuSample&);
   bool PredictTo(double time);
   int Slot(uint32_t serial) const;
@@ -215,6 +218,7 @@ class LighthouseDirect {
   bool imuDisabled_ = false;
   double accelClippedAt_ = -1e300;
   // ImuUpdate: the accelerometer clipping now, and whether the device was falling when it started
+  double landedAt_ = -1e300;  // the last landing the filter took in
   bool accelClipping_ = false, clipFalling_ = false;
   static constexpr double kClipFallingSpeed = 0.8;  // m/s down
   static constexpr double kClipLetGo = 0.5;         // m/s: the velocity's spread added when the clip ends  // the last sample with an accelerometer axis clipped

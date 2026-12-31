@@ -11,6 +11,7 @@
   dongle.py home [MASK]              hop channels of its own (0x00FF / 0xFF00 for two side by side;
                                      0xFFFF = all 16; at least 4 channels (5 before fw 0x003A, 8 before 0x0030); RAM only, a replug clears it)
   dongle.py sync [SECS] | on|off      in step with other dongles (fw 0x0035+): leading/following, error, slot
+  dongle.py standby SLOT [sleep|wake] a Tracker 1.0 with our main firmware: standby, wake it, or show (fw 0x005E+)
   dongle.py crash-test 1             deliberate HardFault (tests the crash record)
   dongle.py bank-update [DIR]        update over USB: write the bank it isn't running from
                                      DIR/doorman_dongle_<board>_a.bin / _b.bin, restart into it
@@ -392,6 +393,10 @@ def main():
         a0, b0, _ = struct.unpack_from("<3I", cmd(h, 0x28, bytes([slot]))[1]); time.sleep(3)
         a1, b1, bad = struct.unpack_from("<3I", cmd(h, 0x28, bytes([slot]))[1])
         print(f"slot {slot}: air {(a1-a0)/3/1000:.1f} kB/s for {(b1-b0)/3/1000:.1f} kB/s of frames ({100*(a1-a0)/max(1,b1-b0):.0f}%), bad frames {bad}")
+    elif c == "standby":
+        what = {"sleep": 1, "wake": 2}.get(a[2] if len(a) > 2 else "", 0)
+        st, d = cmd(open_dev(), 0x4F, bytes([int(a[1]), what]))
+        print("no such slot, or an older dongle" if st else ["off", "on", "standby"][d[0]] + (", waking" if d[1] else ""))
     elif c == "slotstats": print(slot_stats(open_dev(), int(a[1]) if len(a) > 1 else 0))
     elif c == "link": print("link", cmd(open_dev(), 0x20, bytes([{"on": 1, "off": 0}.get(a[1] if len(a) > 1 else "", 0xFF)]))[1][0])
     elif c == "listen": listen(float(a[1]) if len(a) > 1 else 0, int(a[2]) if len(a) > 2 else 0)

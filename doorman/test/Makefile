@@ -3,19 +3,21 @@
 #   make            host tools: codec_roundtrip, cycle_sim, emu/batch_ref
 #   make emu        the radio's batch path for the Cortex-M4 (build/radio_batch.elf / .bin)
 #   make check      hop_test: the dongle's link.c hopping on the host (CI runs it; with link keys, AU_KEYS, so they stay tested)
+#                   flood_test: the radio leaving out a light sensor gone bad
 B = build
 COMMON = ../common
 CC ?= cc
 HOSTFLAGS = -O2 -Wall -Wextra -std=gnu11 -I$(COMMON) -I../dongle-fw/src
 ARMFLAGS = -g -mcpu=cortex-m4 -mthumb -Os -ffreestanding -ffunction-sections -fdata-sections -std=gnu11 -I$(COMMON) \
   -nostdlib -nostartfiles -Wl,--gc-sections -Wl,-e,init -Wl,-u,push -Wl,-u,close_b -T emu/emu.ld
-HDRS = $(COMMON)/doorman_codec.h $(COMMON)/doorman_lh2p.h $(COMMON)/doorman_link.h ../dongle-fw/src/sizing.h
+HDRS = $(COMMON)/doorman_flood.h $(COMMON)/doorman_codec.h $(COMMON)/doorman_lh2p.h $(COMMON)/doorman_link.h ../dongle-fw/src/sizing.h
 
 comma := ,
 all: $(B)/codec_roundtrip $(B)/cycle_sim $(B)/batch_ref $(B)/lh2gen_check
 emu: $(B)/radio_batch.bin $(B)/gen_emu.bin $(B)/gen_ref
-check: $(B)/hop_test
+check: $(B)/hop_test $(B)/flood_test
 	$(B)/hop_test
+	$(B)/flood_test
 
 # link.c itself, against a stand-in for the nRF registers (stub/nrf.h), built as the Pro Micro board
 $(B)/board_nosd.h: ../boards/nosd.json ../tools/boards.py

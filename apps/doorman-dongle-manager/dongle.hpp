@@ -94,6 +94,8 @@ struct SlotState {
   // Its link key with this dongle (firmware with link keys): 0 not said (older radio), 1 none, 2 exchanging,
   // 3 ok, 4 another dongle's (pair it again), 5 checking
   int key = 0;
+  int battery = -1;       // percent, -1 until the device reports it
+  bool charging = false;
   // Rates over the last second (-1 unknown)
   double pollsPerSec = 0, lossPercent = -1, crcPerSec = 0, timeoutsPerSec = 0, dupPerSec = 0;
   double framesPerSec = 0, kBytesPerSec = 0, airKBytesPerSec = 0, dropsPerSec = 0, resendsPerSec = 0;
@@ -170,6 +172,7 @@ struct DongleState {
   uint16_t channelMask = 0;
   uint16_t homeMask = 0xFFFF;
   bool haveHome = false;
+  bool sharesChannels = false;       // its firmware shares the channels out with the dongles it hears (cmd 0x36 [6..7])
   // firmware adaptive-hopping tuning (cmd 0x30, fw 0x0034+)
   // low latency (cmd 0x4A, fw 0x0051+): off as ever, on drops late frames instead of queueing them;
   // per slot, what its radio says it runs (0xFF: not known, an older radio)
@@ -251,7 +254,11 @@ struct DongleState {
   int uselessFor = 0;                  // s before a repeater that took back too little is asked again (0: none)
   uint8_t autoMask = 0;
   uint8_t autoSeen = 0;                // ids a repeater joined on its own since this app started (not one set by hand)
-  struct AutoRep { std::string serial; int board = -1, firmware = 0, state = -1, hearsMainRssi = 0, heardRssi = 0; };
+  struct AutoRep {
+    std::string serial;
+    int board = -1, firmware = 0, state = -1, hearsMainRssi = 0, heardRssi = 0;
+    int paired = -1;   // devices of its own: 0 none, 1 some (not updated through this dongle), -1 not known
+  };
   std::array<AutoRep, kMaxRepeaters> autoReps{};
   bool autoRepeater = false;           // a repeater on its own (it heard a main with devices); stored role 0
   bool repeaterEnabled = true;         // repeater mode (0x31): off, it's never a repeater, on its own or by hand
@@ -302,7 +309,7 @@ class Dongle {
   void StopChannelDiag();
   void ClearChannelDiag();
   // Allowed hop channel mask (cmd 0x36, fw 0x002F+; at least 4 channels on fw 0x003A+, 5 before, 8 before 0x0030).
-  void SetHome(uint16_t mask, Done done);
+  void SetHome(uint16_t mask, Done done, int own = 0);   // own: doorman_dongle.hpp SetHome
   // Firmware adaptive-hopping thresholds (cmd 0x30, fw 0x0034+, RAM only).
   void SetHopTuning(const lh::DoormanChannelPolicy::HopTuning& tuning, Done done);
   void ResetChannelStats();
@@ -365,6 +372,7 @@ class Dongle {
   void ReadPending(int timeoutMs);
   void OnReport(const uint8_t* r, int n);
   void OnFrame(int slot, const uint8_t* f, int n);
+  void OnBattery(int slot, uint8_t raw);
   void Poll(double now);
   void PollDiag(double now);
   void FinishDiag(double now);

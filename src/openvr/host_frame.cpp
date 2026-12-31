@@ -79,18 +79,22 @@ void HostFrame::Save() const {
       j["rooms"][room]["calibration"] = {{"yaw", yaw}, {"translation", {c.x(), c.y(), c.z()}}};
     }
   }
-  const std::string tmp = path_ + ".tmp";
-  {
-    std::ofstream f(lh::platform::FsPath(tmp));
-    f << j.dump(1);
-    f.close();
-    if (!f) return;
-  }
-  // std::rename doesn't replace an existing file on Windows: only the first save took.
-  try {
-    lh::platform::ReplaceFile(tmp, path_);
-  } catch (const std::exception&) {
-  }
+  const auto write = [path = path_, text = j.dump(1)] {
+    const std::string tmp = path + ".tmp";
+    {
+      std::ofstream f(lh::platform::FsPath(tmp));
+      f << text;
+      f.close();
+      if (!f) return;
+    }
+    // std::rename doesn't replace an existing file on Windows: only the first save took.
+    try {
+      lh::platform::ReplaceFile(tmp, path);
+    } catch (const std::exception&) {
+    }
+  };
+  if (post_) post_(write);
+  else write();
 }
 
 const Eigen::Isometry3d& HostFrame::Update(const SessionSnapshot& snapshot, double now) {

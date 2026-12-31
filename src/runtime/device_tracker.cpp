@@ -201,10 +201,12 @@ void DeviceTracker::ResetFilter() {
   filter_ = std::make_unique<LighthouseDirect>(model_);
   refusedLit_ = 0;
   calibratedAt_ = 0;
-  // LH_STOCK_FILTER: the verified stock behaviour, for A/B comparisons.
+  // LH_STOCK_FILTER: the verified stock filter, for A/B comparisons. Its output still predicts to now, since
+  // the filter waits for the light: 2.0 light comes about 55 ms late, and stock's own 20 ms refused most of it.
   static const bool stock = std::getenv("LH_STOCK_FILTER") != nullptr;
-  predictOutput_ = smoothOutput_ = holdStill_ = !stock;
-  inertialLag_ = stock ? 0.02 : 0.12;
+  predictOutput_ = true;
+  smoothOutput_ = holdStill_ = !stock;
+  inertialLag_ = stock ? 0.10 : 0.12;
   if (!stock) filter_->SetImprovements(true, kGateSigma, true);
   filter_->SetImuDisabled(imuDisabled_);
   filter_->SetImpactStops(impactStops_ && !stock);
@@ -356,7 +358,7 @@ void DeviceTracker::Process() {
   OpticalFrame frame;
   while (source_.PopFrame(&frame)) { ++framesHandled_; HandleFrame(frame); }
   // Without light the filter runs on the IMU up to `inertialLag_` behind the newest
-  // sample. Stock keeps it 20 ms behind because its output is the filter state; ours
+  // sample. The stock driver keeps it 20 ms behind because its output is the filter state; ours
   // predicts to now from the queued IMU (UpdateOutput), so the filter can wait for
   // late optical frames (20-25 ms typical, a tail past 50 ms) instead of having
   // already passed them: those were dropped, ~1% of all frames.

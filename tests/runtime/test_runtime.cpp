@@ -6,9 +6,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <map>
 #include "platform/platform.hpp"
 #include <random>
@@ -704,6 +706,37 @@ TEST(RoomMap, LockedBaseMovesOnlyWhenBumped) {
   EXPECT_FALSE(RoomMap::Locked(*room.Base(2)));
   room.ApplySolved(2, away, 1e-6, 1e-7, 80, 1e-4);  // re-placed from enough keyframes (>= 40, 80 from one device)
   EXPECT_NEAR(room.Base(2)->worldFromBase.translation().x(), away.translation().x(), 1e-6);
+}
+
+// A locked base saved 0.6 deg off, every keyframe still fitting: too far for a refinement and too little for a move,
+// it stayed wrong for good. Solves running from two devices take it there, in glides; one device or one solve don't.
+TEST(RoomMap, LockedBaseALittleOffIsRefined) {
+  const auto off = [](const RoomMap& r, const Eigen::Isometry3d& to) {
+    return Eigen::AngleAxisd(r.Base(2)->worldFromBase.rotation().transpose() * to.rotation()).angle() * lh::kDegreesPerRadian;
+  };
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  const Eigen::Isometry3d at = Pose(3, 0.5, -2, 40), right = Eigen::Translation3d(0.005, 0, 0) * Pose(3, 0.5, -2, 40.6);
+  const Eigen::Isometry3d knocked = Pose(3, 0.5, -2, 44);
+  room.ApplySolved(2, at, 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_TRUE(RoomMap::Locked(*room.Base(2)));
+  double t = 1;
+  const auto settle = [&] { for (int i = 0; i < 200; ++i) room.Advance(t += 0.05); };
+  for (int i = 0; i < 10; ++i) room.ApplySolved(2, right, 1e-6, 1e-7, 150, 1e-4, 50, 1);  // one device
+  for (int i = 0; i < 10; ++i) room.ApplySolved(2, knocked, 1e-6, 1e-7, 150, 1e-4, 50, 2);  // 4 deg: a move, not this
+  room.ApplySolved(2, right, 1e-6, 1e-7, 150, 1e-4, 50, 2);
+  room.ApplySolved(2, right, 1e-6, 1e-7, 150, 1e-4, 50, 2);
+  settle();
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(at, 1e-9));
+  for (int i = 0; i < 60; ++i) {
+    room.ApplySolved(2, right, 1e-6, 1e-7, 150, 1e-4, 50, 2);
+    settle();
+    EXPECT_TRUE(RoomMap::Locked(*room.Base(2)));
+  }
+  EXPECT_LT(off(room, right), 0.1);
+  EXPECT_NEAR(room.Base(2)->worldFromBase.translation().x(), right.translation().x(), 0.002);
 }
 
 // A base's gravity at the first start of a day differs a little from the one saved warm the session
@@ -2883,4 +2916,204 @@ TEST(BodyCalibration, GuessesRoles) {
   EXPECT_EQ(roles.at("W"), BodyRole::Waist);
   EXPECT_EQ(roles.at("C"), BodyRole::Chest);
   EXPECT_TRUE(GuessRoles(std::nullopt, trackers).empty());
+}
+
+#ifdef LH_TEST_USB
+// lh2-five-devices, played twice over, in its own learned room, with the origin base tilted 5 deg while nothing ran: it
+// is placed anew, and the room around it stays level (upstream issue 321, the first part).
+TEST(SessionReplay, OriginTiltedWhileNothingRan) {
+  const std::string dir = (std::filesystem::temp_directory_path() / ("lh-test-origin-tilted-" + std::to_string(lh::platform::ProcessId()))).string();
+  const std::string room = dir + "/room.json";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  std::vector<usb::EndpointInfo> endpoints;
+  std::vector<usb::RawReport> reports;
+  usb::RawCaptureReader reader;
+  if (!reader.Open(TestCapture("lh2-five-devices") + "/input.lhraw")) GTEST_SKIP();
+  reader.ReadAll([&](const auto& ep) { endpoints.push_back(ep); }, [&](const auto& r) { reports.push_back(r); });
+  const double length = reports.back().hostTime - reports.front().hostTime + 0.1;
+  usb::RawCaptureWriter writer;
+  ASSERT_TRUE(writer.Open(dir + "/input.lhraw"));
+  for (const auto& ep : endpoints) writer.WriteEndpoint(ep);
+  for (int i = 0; i < 2; ++i)
+    for (const auto& r : reports) writer.WriteReport(r.hostTime + i * length, r.ep, r.lastInBatch, r.data.data(), r.data.size());
+  writer.Close();
+  const auto pose = [](const nlohmann::json& b) {
+    const auto p = b["pose"]["position"].get<std::array<double, 3>>();
+    const auto q = b["pose"]["orientation"].get<std::array<double, 4>>();
+    return Eigen::Isometry3d(Eigen::Translation3d(p[0], p[1], p[2]) * Eigen::Quaterniond(q[0], q[1], q[2], q[3]).normalized());
+  };
+  Replay(room, dir);   // learns the room
+  const auto learned = nlohmann::json::parse(ReadFile(room));
+  const Eigen::Matrix3d tilt = Eigen::AngleAxisd(-5 * kRadiansPerDegree, Eigen::Vector3d(1, 0, 0.3).normalized()).toRotationMatrix();
+  auto stored = learned;
+  for (auto& b : stored["rooms"][0]["bases"]) {
+    const bool origin = b["serial"] == 0x58CDC7BB;
+    b["origin"] = origin;
+    b["observations"] = origin ? 1 : 300;
+    b["positionVariance"] = origin ? 0 : 1e-5;
+    b["rotationVariance"] = origin ? 1e-7 : 1e-6;
+    b.erase("gravity");
+    if (!origin) continue;
+    b["levelSamples"] = 200;
+    const Eigen::Quaterniond q(Eigen::Matrix3d(pose(b).rotation() * tilt));
+    b["pose"]["orientation"] = {q.w(), q.x(), q.y(), q.z()};
+  }
+  for (auto& c : stored["baseStations"]) {   // its accelerometer read otherwise too when the room was stored
+    if (c["serial"] != 0x58CDC7BB) continue;
+    const auto g = c["gravity"].get<std::array<double, 3>>();
+    const Eigen::Vector3d was = tilt.transpose() * Eigen::Vector3d(g[0], g[1], g[2]);
+    c["gravity"] = {was.x(), was.y(), was.z()};
+  }
+  std::ofstream(room) << stored.dump();
+  const auto result = Replay(room, dir);
+  EXPECT_TRUE(HasEvent(result, "re-placed after a bump"));
+  const auto now = nlohmann::json::parse(ReadFile(room));
+  for (const auto& a : learned["rooms"][0]["bases"])
+    for (const auto& b : now["rooms"][0]["bases"])
+      if (a["serial"] == b["serial"]) {
+        const Eigen::Isometry3d d = pose(a).inverse() * pose(b);
+        std::printf("%08X: %.0f mm, %.2f deg off\n", a["serial"].get<uint32_t>(), 1000 * d.translation().norm(),
+                    Eigen::AngleAxisd(d.rotation()).angle() * kDegreesPerRadian);
+        EXPECT_LT(d.translation().norm(), 0.03) << std::hex << a["serial"].get<uint32_t>();
+      }
+  std::filesystem::remove_all(dir);
+}
+
+// The room map's file on a disk that takes 1.5 s a write: poses and reports go on meanwhile. The
+// file deleted while it runs still resets the room, and what the session learned is in it at the end.
+TEST(SessionReplay, ASlowDiskDoesntStopThePoses) {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  const auto room = (std::filesystem::temp_directory_path() / ("lh-test-slow-disk-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  std::filesystem::remove(room);
+  std::atomic<int> writes{0};
+  std::atomic<bool> slow{true};
+  SessionOptions options;
+  options.beforeRoomWrite = [&] { ++writes; if (slow) std::this_thread::sleep_for(1500ms); };
+  options.replayPath = capture;
+  options.replayRealtime = true;
+  options.roomMapPath = room;
+  auto session = Session::Create(options);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  double longest = 0;
+  bool reset = false, deleted = false;
+  const auto start = Clock::now();
+  while (Clock::now() - start < 25s && !reset) {
+    const auto t = Clock::now();
+    session->Updates();
+    longest = std::max(longest, std::chrono::duration<double>(Clock::now() - t).count());
+    if (!deleted && std::filesystem::exists(room) && Clock::now() - start > 5s) {
+      slow = false;   // (a reset writes its map before it goes on)
+      std::this_thread::sleep_for(1600ms);
+      deleted = std::filesystem::remove(room);
+    }
+    for (const auto& e : session->PollEvents()) reset = reset || e.text.find("room map file deleted") != std::string::npos;
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_GE(writes, 1);
+  EXPECT_LT(longest, 1.0) << "a pose read waited for the disk";
+  EXPECT_TRUE(deleted);
+  EXPECT_TRUE(reset) << "the deleted file wasn't noticed";
+  session->Stop();
+  EXPECT_TRUE(std::filesystem::exists(room));
+  std::filesystem::remove(room);
+}
+#endif
+
+#ifdef LH_TEST_USB
+namespace {
+// A replay session on a room map of its own, whose next write can be held: as a slow disk would, at a chosen moment.
+struct HeldSaves {
+  std::string room;
+  std::atomic<bool> holdNext{false}, held{false}, release{false};
+  std::unique_ptr<Session> session;
+
+  explicit HeldSaves(const std::string& name) {
+    room = (std::filesystem::temp_directory_path() / ("lh-test-" + name + "-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+    std::filesystem::remove(room);
+  }
+  ~HeldSaves() {
+    release = true;
+    session.reset();
+    std::filesystem::remove(room);
+  }
+  bool Start(const std::string& capture) {
+    SessionOptions options;
+    options.beforeRoomWrite = [this] {
+      if (!holdNext.exchange(false)) return;
+      held = true;
+      while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    options.replayPath = capture;
+    options.replayRealtime = true;
+    options.roomMapPath = room;
+    session = Session::Create(options);
+    std::string error;
+    return session->Start(&error) && Until([this] { return std::filesystem::exists(room); });
+  }
+  template <class Done>
+  bool Until(Done done) {
+    for (int i = 0; i < 4000 && !done(); ++i) {
+      session->Updates();
+      session->PollEvents();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return done();
+  }
+  bool HoldASave() {
+    holdNext = true;
+    session->SetBaseBluetooth("LHB-00000001", "LHB-first", "1");
+    return Until([this] { return held.load(); });
+  }
+};
+}  // namespace
+
+// The room map deleted while a save of it is under way: the save doesn't bring it back, and the room is reset as for
+// any deletion.
+TEST(SessionReplay, ADeletionDuringASaveStillResetsTheRoom) {
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  HeldSaves s("delete-in-save");
+  ASSERT_TRUE(s.Start(capture));
+  ASSERT_TRUE(s.HoldASave());
+  const uint64_t resets = s.session->RoomResets();
+  ASSERT_TRUE(std::filesystem::remove(s.room));
+  s.release = true;
+  EXPECT_TRUE(s.Until([&] { return s.session->RoomResets() > resets; })) << "the deletion was written over";
+}
+
+// The same, with the session ending before it has seen the deletion, a newer save still waiting: stays deleted.
+TEST(SessionReplay, ADeletionBeforeTheEndStaysDeleted) {
+  const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(capture)) GTEST_SKIP();
+  HeldSaves s("delete-at-end");
+  ASSERT_TRUE(s.Start(capture));
+  ASSERT_TRUE(s.HoldASave());
+  s.session->SetBaseBluetooth("LHB-00000001", "LHB-second", "2");
+  ASSERT_TRUE(std::filesystem::remove(s.room));
+  std::thread stop([&] { s.session->Stop(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  s.release = true;
+  stop.join();
+  EXPECT_FALSE(std::filesystem::exists(s.room));
+}
+#endif
+
+// A user folder with letters outside the system's code page, as MSVC takes a plain string for a path.
+TEST(RoomMap, IsSavedInAFolderWithAnyName) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   std::filesystem::path(u8"lh-test-Matt\u00e9o-\u304b-" + std::filesystem::path(std::to_string(lh::platform::ProcessId())).u8string());
+  std::filesystem::create_directories(dir);
+  const std::string path = lh::platform::PathUtf8(dir / "roommap.json");
+  std::string error;
+  EXPECT_TRUE(RoomMap().Save(path, &error)) << error;
+  EXPECT_TRUE(std::filesystem::exists(dir / "roommap.json"));
+  bool deleted = false;
+  EXPECT_TRUE(RoomMap().Save(path, &error, &deleted)) << error;
+  EXPECT_FALSE(deleted);
+  std::filesystem::remove_all(dir);
 }

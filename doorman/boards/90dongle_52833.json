@@ -1,0 +1,18 @@
+{
+  "id": 26,
+  "display": "GE90 90dongle nRF52833",
+  "product": "Dongle 90dongle 52833",
+  "note": "Nordic bootloader (AT2401C FEM)",
+  "soc": "nrf52833",
+  "bootloader": "nordic_dfu",
+  "led": {
+    "pin": "P0.03",
+    "active_low": false
+  },
+  "fem": {
+    "ctx": "P0.00",
+    "crx": "P0.01",
+    "txpower": "Neg4dBm"
+  },
+  "pair_page": "0x5F000"
+}

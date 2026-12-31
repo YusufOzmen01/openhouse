@@ -10,7 +10,7 @@
 
 // The release this source is. Builds add -<commit>[-dirty] unless built with --release
 // (cmake/build_id.cmake): LH_VERSION_STRING is what every app shows.
-#define LH_VERSION_BASE "1.0.5"
+#define LH_VERSION_BASE "1.1.0"
 #if __has_include("lh/build_id.h")
 #include "lh/build_id.h"
 #endif

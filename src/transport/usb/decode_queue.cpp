@@ -154,9 +154,9 @@ void DecodeQueue::Main() {
         // Decoding fell this far behind (the machine starved this thread for a second): the data is
         // too old to track with, and working through it would only keep every pose late. Control
         // steps still run, so endpoints and detaches stay right.
+        maxLag = std::max(maxLag, lag);
         if (lag > kMaxLag) { ++stale; continue; }
         ++reports;
-        maxLag = std::max(maxLag, lag);
       }
       Run(item, &touched);
     }

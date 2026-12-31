@@ -2,7 +2,9 @@
 
 #include "clock_sync.hpp"
 
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "report_parser.hpp"
@@ -345,4 +347,31 @@ TEST(WirelessReconnect, ForgetsTheSubProtocolsWhenTheDeviceTurnsOff) {
   const uint8_t off[] = {0x26};
   decoder.OnReport(1.2, 1, true, off, sizeof off);
   EXPECT_EQ(decoder.Wireless(1)->KnownControllerSub(), 0xff);
+}
+
+// Reports thrown away for being over a second old count in how far decoding was behind: it said 0 ms with every one of
+// them lost (upstream issue 338).
+TEST(DecodeQueue, LagCountsTheReportsTooOldToUse) {
+  struct Sink : lh::IInputSink {
+    void OnDeviceAttached(const lh::DeviceId&, const std::string&) override {}
+    void OnDeviceDetached(const lh::DeviceId&) override {}
+    void OnClockOffset(const lh::DeviceId&, double) override {}
+    void OnImu(const lh::DeviceId&, const lh::ImuSample&) override {}
+    void OnLightPulse(const lh::DeviceId&, const lh::LightPulse&) override {}
+    void OnLh2BeamWord(const lh::DeviceId&, const lh::Lh2BeamWord&) override {}
+    void OnLh2SensorWord(const lh::DeviceId&, const lh::Lh2SensorWord&) override {}
+    void OnDemodCount(const lh::DeviceId&, lh::DeviceTime, int) override {}
+    void OnEvent(const lh::DeviceId&, const lh::DeviceEvent&) override {}
+    void OnAux(const lh::DeviceId&, const lh::AuxEvent&) override {}
+  } sink;
+  lh::usb::DecodeQueue queue(&sink);
+  queue.Start();
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  const uint8_t data[8] = {};
+  for (int i = 0; i < 12; ++i) queue.OnReport(now - 4.0, 1, true, data, sizeof data);
+  queue.Stop();
+  const auto stats = queue.TakeStats();
+  EXPECT_EQ(stats.stale, 12u);
+  EXPECT_EQ(stats.reports, 0u);
+  EXPECT_GE(stats.maxLag, 4.0);
 }

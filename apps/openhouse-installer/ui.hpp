@@ -146,9 +146,9 @@ class Ui {
 
  private:
   enum class Page {
-    Home, Install, Uninstall, FlashMenu, BaseStation, DoormanMenu, MultiDongleMenu, Dongle, RadioMenu, RadioWired, RadioWireless,
+    Home, Install, Uninstall, FlashMenu, BaseStation, DoormanMenu, ReceiverMenu, MultiDongleMenu, Dongle, RadioMenu, RadioWired, RadioWireless,
     RestoreMenu, RestoreBase, RestoreRadioMenu, RestoreRadio, RestoreRadioWireless, DeviceType,
-    DongleUpdatePick, DongleUpdate, Advanced, SetupGuide, SelfUpdate, DevicesGuide, ValveDfu, PairGuide
+    DongleUpdatePick, DongleUpdate, Advanced, SetupGuide, SelfUpdate, ValveDfu, PairGuide
   };
   void Go(Page page);
   void Header();
@@ -173,10 +173,11 @@ class Ui {
   void DongleUpdateOffer();
   void FlashMenu();
   void DoormanMenu();
+  void ReceiverMenu();       // Flash Receiver: a dongle or another receiver (the guided setup's first Doorman step)
   void MultiDongleMenu();
-  void RadioMenu();
-  void DevicesGuidePage();   // how to flash the devices, after the dongle: then the wired list
-  void PairGuidePage();      // after the devices: how to pair them, and what comes next
+  void RadioMenu();          // Flash Controller/Tracker (the guided setup's second)
+  const char* DongleTitle() const;
+  void PairGuidePage();      // the guided setup, after the devices: how to pair them, and what comes next
   void ValveDfuPage();       // Advanced: any device in (or with) Valve's bootloader, Doorman or stock firmware on it
   void RestoreMenu();
   void BaseStationPage(bool restore);

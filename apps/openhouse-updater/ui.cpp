@@ -5,6 +5,7 @@
 #include "platform/platform.hpp"
 
 #include <imgui.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -162,7 +163,7 @@ void Ui::Poll(double now) {
   // --auto: every dongle with something to update starts once the dongles and the driver had a moment to
   // show up (devices that are off aren't waited for). After that, a device turned on later with an old
   // radio (or a dongle plugged in) starts too, in this window: once each.
-  if (options_.automatic && now - startT_ > 2) {
+  if (options_.automatic && now - startT_ > 5) {
     const bool first = !autoStarted_;
     autoStarted_ = true;
     int devices = 0;
@@ -177,7 +178,7 @@ void Ui::Poll(double now) {
         int& last = lastKey_[tried];
         if (last == 4 && (key == 3 || key == 5)) autoTried_.erase(tried);
         if (v.state.slots[size_t(d.slot)].active) last = key;
-        if (d.outdated && d.on && !run.radios.count(d.slot) && autoTried_.insert(tried).second) slots.push_back(d.slot);
+        if (d.outdated && d.ready && !run.radios.count(d.slot) && autoTried_.insert(tried).second) slots.push_back(d.slot);
       }
       const bool dongle = v.firmwareOld && v.canUpdateHere && autoTried_.insert(serial).second;
       if (first && (dongle || !slots.empty())) {
@@ -258,6 +259,9 @@ void Ui::Refresh(double now) {
         if (!r->second.connected.empty() && names.count(r->second.connected)) d.name = names[r->second.connected];
         if (r->second.update != "none") { d.update = r->second.update; d.progress = r->second.updateProgress; d.error = r->second.updateError; }
       }
+      const std::string key = st.serial + "/" + s.pairId;
+      if (d.on) d.ready = now - onSince_.try_emplace(key, now).first->second > 3;
+      else onSince_.erase(key);
       // the name: the one known now is remembered (by the radio's pair id), for when it's off
       if (!s.pairId.empty()) {
         if (!d.name.empty()) RememberName(s.pairId, d.name);
@@ -318,6 +322,14 @@ void Ui::LoadNames() {
   std::string line;
   while (std::getline(in, line))
     if (const size_t t = line.find('\t'); t != std::string::npos && t + 1 < line.size()) names_[line.substr(0, t)] = line.substr(t + 1);
+  std::ifstream manager(fs::u8path(lh::platform::ConfigDirectory() + "/dongle.json"));
+  const auto j = nlohmann::json::parse(manager, nullptr, false);
+  const auto devices = j.is_object() ? j.value("devices", nlohmann::json::object()) : nlohmann::json::object();
+  if (!devices.is_object()) return;
+  for (const auto& [id, d] : devices.items()) {
+    const std::string nickname = d.value("nickname", ""), model = d.value("model", "");
+    if (!nickname.empty() || !model.empty()) names_.try_emplace(id, nickname.empty() ? model : nickname);
+  }
 }
 void Ui::RememberName(const std::string& pairId, const std::string& name) {
   if (name.find_first_of("\t\n") != std::string::npos) return;
@@ -525,7 +537,7 @@ void Ui::StartRun(DongleView& v, bool ask, bool automatic) {
   for (const auto& d : v.devices) {
     // Off with an old (or unknown) radio: waits for it to be turned on. Not when it started on its own: a device
     // that's off updates once it connects (then it starts again), the dongle doesn't wait for it.
-    if (automatic && !d.on) continue;
+    if (automatic && !d.ready) continue;
     if (d.outdated || (!d.on && !d.radio)) {
       run.radios.insert(d.slot);
       StartRadio(v, d.slot);
@@ -545,7 +557,7 @@ void Ui::AdvanceRuns(double now) {
         std::lock_guard lock(*jobMutex_);
         j = radioJobs_[v.state.serial][size_t(d.slot)];
       }
-      if (j.state == "waiting" && d.on && !DriverRunning()) StartRadio(v, d.slot);
+      if (j.state == "waiting" && d.ready && !DriverRunning()) StartRadio(v, d.slot);
       if (j.state == "turnOn") {
         std::lock_guard lock(*jobMutex_);
         auto& live = radioJobs_[v.state.serial][size_t(d.slot)];
@@ -970,6 +982,7 @@ void Ui::StartAsked(double now) {
     if (slot < 0 && rep < 0 && want != v.state.serial) continue;
     options_.device.clear();
     selected_ = Key(v); autoSelected_ = false;
+    if (rep >= 0 && v.state.autoReps[size_t(rep)].paired == 1) return;   // another PC's dongle
     if (v.firmwareOld && v.canUpdateHere) { if (!runs_[v.state.serial].active) StartRun(v, false); return; }
     if (slot >= 0) {
       Run& run = runs_[v.state.serial];
@@ -1006,7 +1019,8 @@ void Ui::StartRepeater(const DongleView& v, int k, const std::string& serial) {
 }
 
 // The repeaters of v that can be updated over the air now: older than the package, not plugged in here (USB is
-// the way then), 0x0035+ on both ends, not started yet. Started; how many.
+// the way then), 0x0035+ on both ends, no devices of its own (it would be another PC's dongle), not started yet.
+// Started; how many.
 int Ui::StartOldRepeaters(const DongleView& v) {
   const fs::path dongleDir = PackageFolder("dongle");
   const uint16_t packaged = dongleDir.empty() ? 0 : lh::dongle_firmware::PackageVersion(dongleDir);
@@ -1015,7 +1029,7 @@ int Ui::StartOldRepeaters(const DongleView& v) {
   for (int k = 0; k < dongle::kMaxRepeaters; ++k) {
     if (!((st.autoMask >> k) & 1)) continue;
     const auto& r = st.autoReps[size_t(k)];
-    if (r.serial.empty() || !packaged || !r.firmware || r.firmware >= packaged) continue;
+    if (r.serial.empty() || r.paired == 1 || !packaged || !r.firmware || r.firmware >= packaged) continue;
     if (st.firmware < 0x0035 || r.firmware < 0x0035) continue;
     bool onUsb = false;
     for (const auto& o : views_) onUsb |= o.state.serial.find(r.serial) != std::string::npos;
@@ -1062,13 +1076,14 @@ void Ui::DrawRepeaters(const DongleView& v, float width) {
     else if (j.state == "done") c = kGood, state = TR("Updated, restarting");
     else if (j.state == "failed") c = kBad, state = lh::i18n::Fmt(TR("Update failed: %s"), j.error.c_str());
     else if (!old) state = TR("Up to date");
+    else if (r->paired == 1 && !onUsb) c = kInfo, state = TR("Has its own devices, update it over USB");
     else if (onUsb) state = TR("Update available: update it on its own page");
     else if (!air) state = TR("Update available: plug it in here to update it");
     else state = TR("Update available");
     ImGui::PushID("repeater");   // (apart from the device cards, which use the slot number)
     ImGui::PushID(k);
     CardBegin(width);
-    const bool button = old && air && !onUsb && j.state != "sending" && j.state != "done";
+    const bool button = old && air && !onUsb && r->paired != 1 && j.state != "sending" && j.state != "done";
     CardLine(c, lh::i18n::Fmt(TR("Repeater %s"), dongle::ShortSerial(r->serial).c_str()), r->firmware ? Hex4(r->firmware) : "", button ? "" : state);
     if (button) {
       ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(TR("Update")).x - ImGui::GetStyle().FramePadding.x * 2);
