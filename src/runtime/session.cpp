@@ -337,6 +337,21 @@ class SessionImpl final : public Session, public InputSinkBase {
     std::lock_guard lock(mutex_);
     if (room_.SetBluetooth(s, name, id) && persist_) { room_.MarkDirty(); QueueSave(); }
   }
+  bool SetFingerDiagnosticMode(const std::string& serial, const std::string& mode, std::string* error) override {
+#ifdef LH_RUNTIME_USB
+    if (usb_) return usb_->SetFingerDiagnosticMode(serial, mode, error);
+#else
+    (void)serial; (void)mode;
+#endif
+    if (error) *error = "no USB transport";
+    return false;
+  }
+  std::map<std::string, FingerDiagState> FingerDiagnostics() const override {
+#ifdef LH_RUNTIME_USB
+    if (usb_) return usb_->FingerDiagnostics();
+#endif
+    return {};
+  }
 
   // IInputSink (transport thread)
   void OnDeviceAttached(const DeviceId&, const std::string& configJson) override;

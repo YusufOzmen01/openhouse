@@ -1,3 +1,4 @@
+#include <cmath>
 #include "telemetry_client.hpp"
 
 #include "common/tracker_names.hpp"
@@ -60,7 +61,8 @@ uint64_t TelemetryClient::SendCommand(const std::string& text) {
   if (!j.is_object()) return 0;
   const uint64_t id = nextCommand_++;
   j["type"] = "command";
-  j["id"] = id;
+  // Zero is reserved for background touch-map lease renewals.
+  j["id"] = j.value("cmd", "") == "fingerDiag" ? 0ull : id;
   const std::string line = j.dump() + "\n";
   // Loopback and short: it goes at once (a full send buffer drops it, as a lost reply would).
   if (net::SendSome(socket_, line.data(), line.size()) != long(line.size())) return 0;
@@ -122,6 +124,46 @@ void TelemetryClient::Handle(const std::string& line) {
       x.serial = d.value("serial", "");
       x.role = d.value("role", "");
       x.name = lh::telemetry::TrackerDisplayName(j, x.serial);   // trackers from the overlay, any device from its dongle
+      const auto sensors = d.value("indexSensors", json::object());
+      x.indexController = sensors.value("index", false);
+      if (const auto in = sensors.find("input"); in != sensors.end() && in->is_object()) {
+        x.input.present = true;
+        x.input.gesture = in->value("gesture", 0);
+        x.input.rawFingers = Array<4>(in->value("rawFingers", json()), x.input.rawFingers);
+        x.input.fingers = Array<4>(in->value("fingers", json()), x.input.fingers);
+        x.input.trigger = in->value("trigger", 0.0);
+        x.input.rawGripForce = in->value("rawGripForce", 0.0);
+        x.input.gripForce = in->value("gripForce", 0.0);
+        x.input.gripValue = in->value("gripValue", 0.0);
+        x.input.gripTouch = in->value("gripTouch", false);
+        x.input.padForce = in->value("padForce", 0.0);
+        x.input.stick = Array<2>(in->value("stick", json()), x.input.stick);
+        x.input.stickTravel = in->value("stickTravel", std::hypot(x.input.stick[0], x.input.stick[1]));
+        x.input.pad = Array<2>(in->value("pad", json()), x.input.pad);
+        x.input.rawTouches = in->value("rawTouches", 0);
+        x.input.touches = in->value("touches", 0);
+        x.input.clicks = in->value("clicks", 0);
+      }
+      if (const auto fd = sensors.find("fingerDiag"); fd != sensors.end() && fd->is_object()) {
+        x.fingerDiag.present = true;
+        x.fingerDiag.mode = fd->value("mode", "off");
+        x.fingerDiag.active = fd->value("active", false);
+        x.fingerDiag.age = fd->value("age", -1.0);
+        x.fingerDiag.frames = fd->value("frames", uint64_t(0));
+        if (const auto pads = fd->find("pads"); pads != fd->end() && pads->is_array() && pads->size() == 42) {
+          for (size_t k = 0; k < 42; ++k)
+            if ((*pads)[k].is_number_integer()) x.fingerDiag.pads[k] = (*pads)[k].get<int>();
+        }
+        x.fingerDiag.haveAdc = fd->value("haveAdc", false);
+        x.fingerDiag.triggerAdc = fd->value("triggerAdc", 0);
+        x.fingerDiag.fsrTopAdc = fd->value("fsrTopAdc", 0);
+        x.fingerDiag.fsrGripAdc = fd->value("fsrGripAdc", 0);
+        if (const auto sr = fd->find("stickRaw"); sr != fd->end() && sr->is_array() && sr->size() == 2) {
+          x.fingerDiag.stickRawX = (*sr)[0].get<int>();
+          x.fingerDiag.stickRawY = (*sr)[1].get<int>();
+        }
+
+      }
       x.model = d.value("model", "");
       x.hand = d.value("hand", "");
       x.state = d.value("state", "");
@@ -188,6 +230,7 @@ void TelemetryClient::Handle(const std::string& line) {
     r.id = j.value("id", 0ull);
     r.ok = j.value("ok", false);
     r.error = j.value("error", "");
+    if (!r.id && r.ok) return;
     replies_.push_back(std::move(r));
     if (replies_.size() > 256) replies_.erase(replies_.begin());
   }
