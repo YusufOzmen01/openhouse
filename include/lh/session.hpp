@@ -336,9 +336,11 @@ class Session {
   virtual void SetDeviceEnabled(const std::string& serial, bool enabled) = 0;
   // Optical-only tracking for a device with a broken IMU; saved in settings.json (disableImuDevices).
   virtual void SetDeviceImuDisabled(const std::string& serial, bool disabled) = 0;
-  // Output tuning, for every device, applied at once: how long corrections take to show
-  // (glide time constants, s; 0 = at once) and whether poses carry the acceleration for
-  // the host to predict with. Defaults 0.06 s, 0.06 s, true.
+  // Output tuning applies to every device immediately. Position and rotation time constants
+  // are in seconds. Zero shows ordinary corrections at once. For 0.5 s after a primary
+  // station change, corrections glide with a minimum time constant of 0.25 s. The remaining
+  // offset keeps decaying at that rate. Defaults are 0.06 s, 0.06 s and true (report
+  // acceleration for host prediction).
   virtual void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) = 0;
   // settings.json "holdCoveredTrackers"/"holdCoveredControllers": a tracker (or controller) that loses all light
   // keeps a valid pose, held in place and turned by its gyro, for up to holdSeconds (the driver: no limit), and is

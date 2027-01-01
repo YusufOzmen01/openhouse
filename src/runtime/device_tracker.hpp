@@ -248,7 +248,7 @@ class DeviceTracker {
   int backwardPulses_ = 0;  // consecutive pulses timestamped behind the filter
   // Output stage (UpdateOutput)
   bool predictOutput_ = true, smoothOutput_ = true;
-  // Output glide time constants in s (settings.json "smoothing"; 0 = corrections show at once).
+  // Ordinary correction time constants in seconds. Primary handovers have a 0.25 s minimum.
   double smoothPosition_ = kDefaultSmoothing, smoothRotation_ = kDefaultSmoothing;
   bool reportAcceleration_ = true;
   bool imuDisabled_ = false;

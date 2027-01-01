@@ -2008,6 +2008,36 @@ TEST_F(SupportedPoseRecovery, EqualTimeReturnAndSubsequentOrdinaryCorrections) {
   }
 }
 
+TEST_F(SupportedPoseRecovery, ZeroSmoothingGlidesOnlyTheHandover) {
+  tracker->SetSmoothing(0, 0);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto held = tracker->Output().worldFromImu;
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.calibrated = true;
+  for (int i = 0; i <= 220; ++i) {
+    // After the glide settles, apply an ordinary correction on the same station.
+    const bool ordinary = i == 220;
+    seed.time = 10.216 + i * .016;
+    seed.baseFromImu = held;
+    seed.baseFromImu.translation().x() += ordinary ? .218 : .2;
+    seed.baseFromImu.linear() = Eigen::AngleAxisd(ordinary ? .12 : .1, Eigen::Vector3d::UnitX()) * held.linear();
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+    DeviceTrackerTestAccess::Now(*tracker, seed.time);
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const auto& out = tracker->Output();
+    ASSERT_TRUE(out.valid);
+    ASSERT_EQ(out.primary, 3u);
+    const auto& pose = out.worldFromImu;
+    const double glide = 1 - std::exp(-(i + 1) * .016 / .25);
+    EXPECT_NEAR(pose.translation().x() - held.translation().x(), ordinary ? .218 : .2 * glide, 1e-6) << i;
+    EXPECT_NEAR(Eigen::AngleAxisd(pose.linear() * held.linear().transpose()).angle(),
+                ordinary ? .12 : .1 * glide, 1e-6) << i;
+  }
+}
+
 TEST_F(SupportedPoseRecovery, LargeHandoverKeepsTheConfiguredSlowGlide) {
   tracker->SetSmoothing(.15, .005);
   DeviceTrackerTestAccess::UpdateOutput(*tracker);
