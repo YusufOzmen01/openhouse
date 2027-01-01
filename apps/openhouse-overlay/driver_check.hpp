@@ -1,6 +1,10 @@
-// The session check: a SteamVR update replaced openhouse's driver (while the installer's
-// driver_lighthouse.*.stock backup is there: after uninstalling, SteamVR's driver is wanted and
-// this stays quiet), or a newer openhouse release is out. Run by the overlay when SteamVR starts
+// The session check: SteamVR doesn't run openhouse's driver, or a newer openhouse release is out.
+// With openhouse in the place of SteamVR's lighthouse driver, that is a SteamVR update having
+// replaced it (while the installer's driver_lighthouse.*.stock backup is there: after
+// uninstalling, SteamVR's driver is wanted and this stays quiet). With openhouse as SteamVR's
+// driver "openhouse" in a folder of its own, it is SteamVR's settings leaving it out: its own
+// lighthouse driver on again, openhouse's turned off or blocked by safe mode, or its folder no
+// longer among SteamVR's driver folders. Run by the overlay when SteamVR starts
 // it (desktop dialog + dashboard banner + headset notification), and alone with --check (Linux:
 // the Monado / WiVRn service; the dialog only). On Linux every run is logged to
 // ~/.local/share/openhouse/check.log.
@@ -20,7 +24,8 @@ enum class NoticeAction { Update, Uninstall, Ignore };
 // What the check found, for the overlay's banner; shared by the dialog and the banner.
 struct NoticeState {
   NoticeKind kind = NoticeKind::None;
-  std::string tag;      // Newer: the release ("v1.0.5"); Firmware: what needs it, one per line
+  std::string tag;      // Newer: the release ("v1.0.5"); Firmware: what needs it, one per line;
+                        // Replaced: why SteamVR doesn't run the driver ("": a SteamVR update replaced its file)
   bool handled = false; // updated or ignored: nothing to show any more
   bool updating = false;
   std::string error;    // the installer couldn't be started
@@ -44,8 +49,9 @@ void OfferUpdate(const std::string& tag);
 // headset notification too), again for every dongle plugged in later. Update starts the installer
 // with --dongles. Under Monado / WiVRn it returns once the driver goes away.
 void RunFirmwareCheck(bool underSteamVR);
-// The check for DRIVER_DIR (SteamVR/drivers/lighthouse/bin/<platform>); blocks while its dialog is
-// up. 0: nothing to say or an update offered, 1: the driver was replaced, 2: no folder.
+// The check for DRIVER_DIR, the folder the installer put the driver in (SteamVR/drivers/lighthouse/bin/<platform>,
+// or openhouse's own driver folder's bin/<platform>); blocks while its dialog is up. 0: nothing to
+// say or an update offered, 1: SteamVR doesn't run the driver, 2: no folder.
 // underSteamVR: run by the overlay SteamVR started (what the confirmation lists).
 int RunDriverCheck(const std::string& folder, bool underSteamVR = false);
 // argv[first..] as one path: SteamVR passes a manifest's arguments with their quotes and may split

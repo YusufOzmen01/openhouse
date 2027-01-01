@@ -14,6 +14,7 @@
 // them, or Steam is starting.
 #include "watchdog.hpp"
 
+#include "install_mode.hpp"
 #include "../platform/platform.hpp"
 #include "../transport/usb/hid_list.hpp"
 #include "../transport/usb/usb_transport.hpp"
@@ -52,6 +53,12 @@ class Watchdog final : public IVRWatchdogProvider {
       EVRSettingsError e = VRSettingsError_None;
       const bool on = VRSettings()->GetBool("power", "autoLaunchSteamVROnButtonPress", &e);
       if (e == VRSettingsError_None && !on) return VRInitError_Init_WatchdogDisabledInSettings;
+    }
+    // A driver of its own beside SteamVR's lighthouse driver (install_mode.hpp): while that one is on, its
+    // watchdog has the dongles, and this one asks them nothing (two asking at once wedge a dongle).
+    if (RegisteredDriver() && StockDriverOn(VRSettings())) {
+      if (VRDriverLog()) VRDriverLog()->Log("[INFO] watchdog: SteamVR's own lighthouse driver is on; openhouse's watchdog stays off\n");
+      return VRInitError_Init_WatchdogDisabledInSettings;
     }
     if (hid_init() != 0) return VRInitError_Init_InitCanceledByUser;
     stop_ = false;

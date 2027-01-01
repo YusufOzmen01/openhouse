@@ -127,7 +127,7 @@ Monado only takes devices at startup, so normally you have to turn on all of you
 To set it up, close SteamVR/Monado, turn on all of your devices and run `lhtool configs ~/.config/lh/preinit`. If the config of a device changes later, openhouse updates the file for you
 
 ## Recording from the start
-If a problem happens right when SteamVR starts, you can't click **Record session** in time. For this, you can record the whole session from the start by setting `LH_CAPTURE=/some/folder`, or by adding `"capture": "C:\\lh-capture\\run1"` under `"driver_lighthouse"` in `steamvr.vrsettings`. This one doesn't get put into a zip, so send me that folder along with SteamVR's `vrserver.txt`. Don't use **Record session** at the same time, as it takes over the recording
+If a problem happens right when SteamVR starts, you can't click **Record session** in time. For this, you can record the whole session from the start by setting `LH_CAPTURE=/some/folder`, or by adding `"capture": "C:\\lh-capture\\run1"` under `"driver_lighthouse"` or `"driver_openhouse"` in `steamvr.vrsettings`. This one doesn't get put into a zip, so send me that folder along with SteamVR's `vrserver.txt`. Don't use **Record session** at the same time, as it takes over the recording
 
 You can also record without SteamVR by using `lhcapture` (close SteamVR first). You can type a note and press enter while it's recording to mark that moment, like `left foot jumping`
 
@@ -144,7 +144,7 @@ Normally, you don't need any of these. On Linux, put them in SteamVR's launch op
 | `LH_NO_AUTO_RADIO_UPDATE=1` | Don't update devices automatically when their Doorman firmware is too old for this openhouse version |
 | `LH_NO_UPDATER_WINDOW=1` | Don't open `openhouse-updater` automatically. You'll need to open it yourself to update your dongles and repeaters |
 | `LH_STOCK_HMD=1` / `LH_NO_STOCK_HMD=1` | Always/never load SteamVR's display driver for the headset |
-| `LH_STOCK_DRIVER=PATH` | Where SteamVR's original driver is, if it's not next to ours |
+| `LH_STOCK_DRIVER=PATH` | Where SteamVR's original driver is, if it's not next to ours or in SteamVR's folder |
 | `LH_STOCK_ALL_DEVICES=1` | Let SteamVR's driver see every device instead of only the headset. Not recommended as it causes issues with tracking |
 | `LH_ROOM_MAP=FILE` | Use another room file |
 | `LH_STEAM_DB=auto\|-` | `auto` imports the base station positions from SteamVR's own room, and `-` never imports them. You can also give it a file with `=FILE`. On SteamVR, it's on with **Use SteamVR's rooms** |
@@ -152,6 +152,7 @@ Normally, you don't need any of these. On Linux, put them in SteamVR's launch op
 | `LH_MULTISTATION=on\|off` | Force the lhbs multi-station mode on or off for 1.0 base stations |
 | `LH_PREFER_STEAM_CONFIG=1` | Use SteamVR's cached device configs instead of reading them from the devices |
 | `LH_STEAM_ROOT`, `LH_STEAM_CONFIG_DIR`, `STEAMVR_PATH` | Where Steam and SteamVR are, if they can't be found |
+| `OPENHOUSE_INSTALL_MODE=registered\|dropin` | For the installer: `registered` adds openhouse to SteamVR as a driver of its own and switches SteamVR's lighthouse driver off in its settings (the default), `dropin` puts it in the place of SteamVR's driver file (what Monado and WiVRn need, and the default where the installer finds them). Same as the **I use Monado or WiVRn** box on the install page. See [Installing the driver](../README.md#installing-the-driver) |
 | `LH_HAND_POSES`, `LH_HAND_ANIMS` | Where the Index hand animation files are, if they can't be found |
 | `LH_REPLAY=FILE.lhraw` | Run the driver on a recording instead of your devices |
 | `LH_STOCK_FILTER=1` | Turns off openhouse's tracking improvements. This is only for testing and it's not the same as SteamVR's own tracking |

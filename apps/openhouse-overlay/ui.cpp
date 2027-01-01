@@ -505,8 +505,9 @@ void Ui::FirmwareCard() {
   if (ImGui::Button(TR("Ignore"), ImVec2(ignore, 0))) ActOnNotice(NoticeAction::Ignore);
 }
 
-// A SteamVR update replaced the driver: across the top, above the sidebar and the page (which
-// get what's left, so nothing is covered).
+// A SteamVR update replaced the driver, or SteamVR's settings leave openhouse's own driver out (the
+// notice's tag says which): across the top, above the sidebar and the page (which get what's left,
+// so nothing is covered).
 void Ui::ReplacedBanner() {
   const NoticeState n = Notice();
   if (n.kind != NoticeKind::Replaced || (n.handled && n.error.empty())) return;
@@ -514,7 +515,7 @@ void Ui::ReplacedBanner() {
   ImGui::BeginChild("replaced", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
   ImGui::PopStyleColor();
   ImGui::AlignTextToFramePadding();
-  ImGui::TextUnformatted(TR("A SteamVR update replaced the openhouse driver"));
+  ImGui::TextUnformatted(n.tag.empty() ? TR("A SteamVR update replaced the openhouse driver") : n.tag.c_str());
   if (!n.error.empty()) { ImGui::SameLine(); ImGui::TextColored(kBad, "%s", n.error.c_str()); }
   const float w = ImGui::GetFontSize() * 7, wide = ImGui::CalcTextSize(TR("Uninstall openhouse")).x + ImGui::GetStyle().FramePadding.x * 4;
   ImGui::SameLine(ImGui::GetContentRegionMax().x - w * 2 - wide - ImGui::GetStyle().ItemSpacing.x * 2);

@@ -123,10 +123,37 @@ inline std::string DataDirectory() {
   return (dir.empty() ? Home() + "/.local/share" : dir) + "/openhouse";
 #endif
 }
+// openhouse as a SteamVR driver of its own, "openhouse", in a folder SteamVR is told about
+// (vrpathreg adddriver) instead of in place of SteamVR's lighthouse driver: nothing of SteamVR's
+// is replaced, and its own lighthouse driver is turned off in SteamVR's settings
+// (driver_lighthouse.enable). The library is the same one under another file name, which is how
+// the driver tells which of the two it is (IsRegisteredDriverFile).
+inline constexpr const char* kRegisteredDriverName = "openhouse";
+#ifdef _WIN32
+inline constexpr const char* kRegisteredDriverFile = "driver_openhouse.dll";
+inline constexpr const char* kDriverPlatform = "win64";
+#elif defined(__APPLE__)
+inline constexpr const char* kRegisteredDriverFile = "driver_openhouse.so";
+inline constexpr const char* kDriverPlatform = "osx";
+#else
+inline constexpr const char* kRegisteredDriverFile = "driver_openhouse.so";
+inline constexpr const char* kDriverPlatform = "linux64";
+#endif
+inline bool IsRegisteredDriverFile(const std::filesystem::path& file) {
+  std::string name = PathUtf8(file.filename());
+  for (char& c : name)
+    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');  // Windows' file names don't tell case apart
+  return name == kRegisteredDriverFile;
+}
+// Where the installer keeps that driver: the folder SteamVR is given (driver.vrdrivermanifest,
+// resources, bin/<platform>/driver_openhouse).
+inline std::string RegisteredDriverDirectory() { return DataDirectory() + "/driver"; }
 // SteamVR's own record of where it is installed: openvrpaths.vrpath, "runtime" (a list,
 // SteamVR first; other OpenVR runtimes such as xrizer may follow). Works for any Steam
 // library and for a driver installed outside SteamVR's folder.
 inline std::string OpenVRPathsFile() {
+  // SteamVR's own override of where that file is (vrserver and vrpathreg read it too).
+  if (auto file = Env("VR_PATHREG_OVERRIDE"); !file.empty()) return file;
 #ifdef _WIN32
   auto dir = Env("LOCALAPPDATA");
   return (dir.empty() ? Home() + "/AppData/Local" : dir) + "/openvr/openvrpaths.vrpath";

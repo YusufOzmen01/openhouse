@@ -4,6 +4,10 @@
 // devices: Index controllers (with input), trackers and base stations. Head-mounted
 // displays are intentionally not exposed (no display/direct-mode support).
 //
+// The same library is also SteamVR's driver "openhouse" when it is installed in a folder of its
+// own under the name driver_openhouse and registered with SteamVR (install_mode.hpp): nothing of
+// SteamVR's is replaced then, and its own lighthouse driver is turned off in SteamVR's settings.
+//
 // Hosts: SteamVR (vrserver) and Monado's steamvr_lh driver. For Monado:
 //   * devices are only accepted during its discovery window after Init
 //     (LH_DISCOVER_WAIT_MS), so devices are registered as soon as their config is read;
@@ -52,6 +56,7 @@ extern char** environ;
 #endif
 
 #include "device_abi.hpp"
+#include "install_mode.hpp"
 #include "pairing_mailbox.hpp"
 #include "stock_hmd.hpp"
 #include "watchdog.hpp"
@@ -836,7 +841,7 @@ class Device : public ITrackedDeviceServerDriver {
     SetRepeaterIcons();
   }
   void SetRepeaterIcons() {
-    const std::string base = std::string("{lighthouse}/icons/openhouse_repeater") + (info_.repeaterGradient ? "2" : "") + "_status_";
+    const std::string base = std::string(lh::openvr::OwnIconRoot()) + "/icons/openhouse_repeater" + (info_.repeaterGradient ? "2" : "") + "_status_";
     auto* props = VRProperties();
     const PropertyContainerHandle_t c = container_;
     const auto set = [&](ETrackedDeviceProperty prop, const char* name) { props->SetStringProperty(c, prop, (base + name + ".png").c_str()); };
@@ -1456,6 +1461,15 @@ class Provider : public IServerTrackedDeviceProvider {
     // LH_HOST_FRAME=steamvr pins the host frame to lighthousedb.json's anchor in any room.
     const bool steamvrHost = HostName().rfind("vrserver", 0) == 0;
     steamvrHost_ = steamvrHost;
+    // A driver of its own beside SteamVR's lighthouse driver (install_mode.hpp): while SteamVR runs that
+    // one, this one adds no device and opens none, so the two never share the dongles and the headset.
+    passive_ = steamvrHost && lh::openvr::RegisteredDriver() && lh::openvr::StockDriverOn(VRSettings());
+    if (passive_) {
+      Log("openhouse " + std::string(lh::kVersion) + ": SteamVR's own lighthouse driver is on, so openhouse stays off for this session. "
+          "To use openhouse, run openhouse-installer (it turns that driver off: driver_lighthouse / enable = false in "
+          "steamvr.vrsettings), then start SteamVR again");
+      return VRInitError_None;
+    }
     const char* hostFrame = std::getenv("LH_HOST_FRAME");
     const std::string hostFrameMode = hostFrame ? hostFrame : "";
     steamFrame_ = hostFrameMode == "steamvr";
@@ -1584,6 +1598,9 @@ class Provider : public IServerTrackedDeviceProvider {
     ApplyTuning(true);
     Log("openhouse " + std::string(lh::kVersion) + ": liblh session started (" + std::string(options.replayPath.empty() ? "live USB" : "replay " + options.replayPath) +
         "); head-mounted displays: tracked by us, displayed through the stock driver when one is present");
+    if (lh::openvr::RegisteredDriver())
+      Log("registered with SteamVR as the driver \"openhouse\" (" + lh::platform::PathUtf8(lh::openvr::RegisteredDriverFolder()) + ")" +
+          (steamvrHost ? "; SteamVR's own lighthouse driver is off" : ""));
     // A testing switch: the filter without openhouse's improvements, not SteamVR's own tracking.
     if (std::getenv("LH_STOCK_FILTER"))
       Log("LH_STOCK_FILTER is set: running without openhouse's tracking improvements. Remove it unless you're testing");
@@ -1661,6 +1678,11 @@ class Provider : public IServerTrackedDeviceProvider {
   }
 
   void Cleanup() override {
+    if (passive_) {  // nothing was started
+      passive_ = false;
+      VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+      return;
+    }
     // SteamVR aborts (a "critical error") when quitting takes over ~11 s: each step's time is logged.
     const double t0 = SteadyNow();
     double last = t0;
@@ -1757,6 +1779,7 @@ class Provider : public IServerTrackedDeviceProvider {
   }
 
   void RunFrame() override {
+    if (passive_) return;
     SlowCall slow("RunFrame");
     const double frameStart = SteadyNow();
     double stockTook = 0;
@@ -1820,6 +1843,7 @@ class Provider : public IServerTrackedDeviceProvider {
   // here, as the stock driver does: if vrserver goes down on its way out, Cleanup may
   // never run.
   void EnterStandby() override {
+    if (passive_) return;
     SlowCall slow("EnterStandby");
     Log("SteamVR entering standby");
     PowerOffForExit("SteamVR entering standby");
@@ -1849,6 +1873,7 @@ class Provider : public IServerTrackedDeviceProvider {
   }
   bool poweredOffForExit_ = false;
   void LeaveStandby() override {
+    if (passive_) return;
     poweredOffForExit_ = false;  // back from standby: the next one (or the exit) powers off again
     Log("SteamVR leaving standby");
     stock_.LeaveStandby();
@@ -3022,19 +3047,30 @@ class Provider : public IServerTrackedDeviceProvider {
   bool wakingShown_ = false;   // links saved to the room map this session   // openhouse-updater started for an automatic radio update
   std::set<std::string> updaterFor_;   // the receivers it was started for (once each)
   bool steamvrHost_ = false;
+  bool passive_ = false;   // registered beside SteamVR's own lighthouse driver, which is on: nothing runs (InitImpl)
   std::set<std::string> failsafeWarned_;   // dongles in the USB fail-safe already warned about (WarnUsbFailsafe)
   bool repeaterIcons_ = false;    // the repeaters' icons are next to SteamVR's: repeaters are listed
 
   // The repeaters' status icons, written next to the stock lighthouse ones (SteamVR finds an icon only
   // through a driver's resources; ours replaces the lighthouse driver's binary, not its folder). A SteamVR
   // update that restores the folder takes them away: they're written again at the next start.
+  // Registered as a driver of its own (install_mode.hpp), they go into its own resources instead, and
+  // SteamVR's folder is left alone.
   void InstallRepeaterIcons() {
-    if (!VRResources()) return;
-    char path[4096]{};
-    VRResources()->GetResourceFullPath("{lighthouse}/icons/base2_status_ready.png", "", path, sizeof path);
-    if (!*path) { Log("repeater icons: SteamVR's lighthouse icons not found; repeaters aren't listed"); return; }
-    const std::filesystem::path dir = std::filesystem::u8path(path).parent_path();
     const auto utf8 = [](const std::filesystem::path& p) { const auto u = p.u8string(); return std::string(u.begin(), u.end()); };
+    std::filesystem::path dir;
+    if (lh::openvr::RegisteredDriver()) {
+      dir = lh::openvr::RegisteredDriverFolder() / "resources" / "icons";
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      if (ec) { Log("repeater icons: couldn't create " + utf8(dir) + "; repeaters aren't listed"); return; }
+    } else {
+      if (!VRResources()) return;
+      char path[4096]{};
+      VRResources()->GetResourceFullPath("{lighthouse}/icons/base2_status_ready.png", "", path, sizeof path);
+      if (!*path) { Log("repeater icons: SteamVR's lighthouse icons not found; repeaters aren't listed"); return; }
+      dir = std::filesystem::u8path(path).parent_path();
+    }
     int written = 0;
     for (const auto& f : lh::embedded::kRepeaterIcons) {
       // "gradient/repeater_status_ready.png" -> "openhouse_repeater2_status_ready.png" (as base2_), "green/..." without 2

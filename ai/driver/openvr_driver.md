@@ -49,6 +49,132 @@ notices available from the host distro and a dependency manifest accompany it.
 The bundle targets this machine's runtime ABI; it is not a universal Linux binary.
 Do not bundle glibc or the dynamic loader.
 
+## As SteamVR's driver `openhouse` (registered)
+
+The same library under another file name, `driver_openhouse.{dll,so}`, is SteamVR's driver
+`openhouse` in a folder of its own that SteamVR is told about (`vrpathreg adddriver`). Nothing in
+SteamVR's folder is replaced. `build/openvr/openhouse` is that folder (target `driver_openhouse`):
+`driver.vrdrivermanifest` and `resources/settings/default.vrsettings` from `resources/driver`, and
+`bin/<platform>/driver_openhouse.*`, a copy of `driver_lighthouse.*`. The installer writes the same
+folder to `<DataDirectory>/driver` from the files embedded in it (`lh_driver_folder`,
+`generated/driver_folder.hpp`). `src/openvr/install_mode.hpp` tells the install from the library's
+own file name (`RegisteredDriver()`); the names are in `platform.hpp`.
+
+Two drivers can't share the dongles and devices, so SteamVR's own lighthouse driver is turned off:
+`"driver_lighthouse": {"enable": false}` in `steamvr.vrsettings`. Its file stays where it is, and
+openhouse loads it from there for a headset's display (`stock_hmd.cpp`, `FindStockDriver`). On
+Windows it is then loaded under its own name, `driver_lighthouse.dll`, and its HID access is not
+routed through openhouse's `hid_*`: a driver that hooks that module finds it as it does without
+openhouse.
+
+What vrserver does with drivers, read from its disassembly (SteamVR build 1796954977). Seen in a
+running SteamVR 2.19.7 on Windows (2026-12-22, no hardware plugged in): the registered folder loaded
+with `lighthouse` skipped as disabled, openhouse passive with `lighthouse` on, `{lighthouse}/...`
+resolving with that driver off and, replaying a recorded session (`LH_REPLAY`), devices added under
+`openhouse` and SteamVR's DLL loaded from its own folder for the headset. The rest is from the
+disassembly alone:
+
+* its own drivers (`drivers/`) are listed before `external_drivers`, and an external driver whose
+  name is already listed is skipped: a folder can't be registered as `lighthouse`;
+* order: `redirectsDisplay` drivers, then `loadPriority` descending, then name ascending. The search
+  for a headset stops at the first driver that adds one; after it only `alwaysActivate` drivers have
+  their devices added (the manifest sets it; `default.vrsettings` gives `loadPriority` 1, above
+  SteamVR's lighthouse driver's 0);
+* `driver_<name>.enable` is read once, when vrserver starts. Every driver gets the defaults of
+  `resources/settings/driver_defaults.vrsettings` (`enable` true, `blocked_by_safe_mode` false,
+  `loadPriority` 0), so `GetBool("driver_lighthouse", "enable")` has a default;
+* resource roots are registered for every listed driver, enabled or not: `{lighthouse}/...` still
+  resolves with that driver off;
+* safe mode (`steamvr.enableSafeMode`, after a crash at start) spares the drivers in
+  `resources/safe_mode_driver_whitelist.json`, which has `lighthouse` and no third party's. A
+  blocked `openhouse` with `lighthouse` off leaves no lighthouse driver until it is unblocked;
+* vrclient's watchdog mode asks every enabled driver that isn't `resourceOnly` for a watchdog; one
+  that fails to start is logged, not fatal.
+
+Passive (`StockDriverOn`, `InitImpl`, `watchdog.cpp`): under vrserver, registered, and SteamVR runs
+its own lighthouse driver. `Init` returns `VRInitError_None` having opened nothing, no device is
+added, and the watchdog returns `VRInitError_Init_WatchdogDisabledInSettings`. That driver counts as
+on unless SteamVR's `GetBool` says off with no error and `steamvr.vrsettings` says off too (a file
+that can't be read, or isn't whole, adds nothing to SteamVR's answer). Other hosts (Monado's
+`steamvr_lh`, lhsession) don't load the library by this name.
+
+Repeater icons go to `<driver folder>/resources/icons` and are named `{openhouse}/icons/...`
+(`OwnIconRoot()`); in SteamVR's driver's place they stay `{lighthouse}`.
+
+Installer (`apps/openhouse-installer/registered_driver.{hpp,cpp}` has what both kinds of install do
+with the driver's files, `driver_install.cpp` the rest; `InstallMode`): Registered is the default on
+Windows and Linux. DropIn is for Monado and WiVRn, which load the file in SteamVR's folder
+(`steamvr_lh` opens `drivers/lighthouse/bin/<platform>/driver_lighthouse.*` and reads neither
+`external_drivers` nor `driver_lighthouse.enable`): it is chosen when `FindMonadoOrWivrn` finds one
+of them (a program on PATH, a settings or data folder, WiVRn's Flatpak, the active OpenXR runtime) or the install
+page's box "I use Monado or WiVRn" is ticked, and always for Flatpak Steam (`CanRegister`: its
+sandbox sees neither the folder nor the list; `FlatpakSteamVR` tells its SteamVR by the folder, or, in
+a Steam library on another disk, by the `openvrpaths.vrpath` it keeps under
+`~/.var/app/com.valvesoftware.Steam/.config`). `OPENHOUSE_INSTALL_MODE=registered|dropin` overrides.
+A pick (the box or the variable) is kept as `installMode` in the installer's settings; what the
+installer chose by itself is chosen again on every install.
+
+A registered install is in two parts. `PrepareRegisteredDriver` writes the driver folder, which
+nothing loads yet. `ActivateRegisteredDriver` is the very last thing `InstallDriver` does: it checks
+that the settings and the list can be edited, undoes an older drop-in (SteamVR's file back from
+`.stock`), sets the switches (`driver_lighthouse.enable` false; `driver_openhouse.enable` and
+`blocked_by_safe_mode` cleared) and only then lists the folder in `external_drivers`; if that fails,
+SteamVR's driver is turned back on. vrpathreg forces that order (below): a SteamVR it opens reads
+`steamvr.vrsettings` and its list of apps once and writes them back from memory, so what is written
+for SteamVR after the folder is listed can be lost. A step that fails leaves a lighthouse driver
+that works: the driver and its libraries (`lh-libs`) are copied beside the ones there first, in both
+kinds of install (`PutDriver`), so a full disk stops an update with the old driver whole. Uninstall
+turns SteamVR's driver back on first, then unregisters, then removes the folder. Other folders in
+`external_drivers` whose manifest says `openhouse` are unregistered: vrserver would load the first
+and skip the rest.
+
+`vrpathreg` on Windows takes its arguments in the ANSI code page and stores the bytes as they came: a
+non-ASCII path ends up as bytes that aren't UTF-8, or with its letters replaced, and the exit code
+is 0 either way. It prints nothing, doesn't check the folder and writes an empty list as `null`. So
+it is only given plain ASCII paths, what it did is read back, and otherwise `openvrpaths.vrpath` is
+written directly (`src/platform/steamvr_config.hpp`, which also carries bytes that aren't UTF-8
+through nlohmann). `VR_PATHREG_OVERRIDE` and `VR_CONFIG_PATH`, SteamVR's own, are followed; the tests
+use them to stay in temporary folders.
+
+`vrpathreg adddriver` that changed the list also tells SteamVR (disassembly of vrpathreg.exe 2.19.7,
+and seen in a real install on 2026-12-22): it calls `VR_InitInternal2(VRApplication_Background)`
+and, unless that returns 121 (`Init_NoServerForBackgroundApp`), opens `vrmonitor://driverinstalled`.
+With no headset plugged in the client-side presence check fails first (108, `HmdNotFound`), so the
+URL is opened and SteamVR starts; with a headset plugged in and SteamVR closed it is 121 and nothing
+starts. `removedriver` opens nothing. That SteamVR inherits vrpathreg's environment
+(`VR_PATHREG_OVERRIDE` included, so the real vrpathreg is no tool for experiments). The installer
+runs vrpathreg with `RunUnheard` (its output isn't read, 30 s at most): `RunProcess` reads the
+output to its end, which on Linux lasts as long as anything started with that output open. What the
+Linux `vrpathreg.sh` does when it adds a driver isn't known.
+
+Session check (`apps/openhouse-overlay/driver_check.cpp`): given `--driver <driver folder>/bin/<platform>`
+it reads the same two files. Folder not listed, SteamVR's driver on, or openhouse off or blocked
+raises the "Replaced" notice with the reason in `NoticeState::tag`; Fix runs the saved installer
+with `--repair`.
+
+Tests: `SteamVRConfig.*` (unit), `installer` (`lh_installer_tests`: the installer's steps, the choice
+between the two kinds, whole installs, moves between the kinds, uninstalls and failed steps, on
+temporary folders with `tests/unit/fake_vrpathreg.cpp` for vrpathreg), `InstallMode.*`
+(openvr_components), `openvr_driver_registered` (the mock host on `driver_openhouse`),
+`openvr_driver_passive` (`tests/openvr/passive_host.cpp`, a host named `vrserver_passive_test`).
+Run in a real SteamVR on Windows on 2026-12-22 with the installer module's own functions (install,
+SteamVR's driver switched both ways, a replay, a repeated install, uninstall), then undone. On
+Linux the same day (WSL2, Ubuntu 24.04; zig 0.17.1's clang with libc++, not GCC): `lh_installer_tests`,
+`SteamVRConfig.*` and `InstallMode.*` built and passed, the library told its two names apart
+(`dladdr` gives the name it was loaded by), the installer's search for Monado and WiVRn was run in
+made-up home folders, and with `RunProcess` in `RunUnheard`'s place
+`DoesNotWaitForWhatVrpathregLeavesRunning` fails there (8 s). Every source file was compiled for
+Linux (OpenGL from a stand-in header) and, with mingw-w64's headers, for Windows: 134 and 120 of 140
+compile, and the rest stop at the same errors without this change (no OpenXR header, `environ`
+declared again without `extern "C"`, POSIX names a strict `-std=c++20` hides, a header vcpkg
+configured for MSVC, the oracle tests' path to SteamVR's driver and libstdc++ layouts, Linux-only
+programs); `lh_installer_tests` built that way passes on Windows. Not verified: a real
+headset, controllers or dongles with the registered driver, the installer's window and its whole
+`InstallDriver` in a real SteamVR, the watchdog inside Steam, GCC with libstdc++ and the whole build
+and its CMake on Linux and under MinGW (CI builds both), the driver's own tests on Linux
+(`openvr_driver_registered`, `openvr_driver_passive`), SteamVR for Linux itself, drivers that hook
+`driver_lighthouse.dll`, a driver folder under a non-ASCII path in a running SteamVR.
+
 ## What a host sees
 
 | device | class | properties |
