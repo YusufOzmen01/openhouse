@@ -4,6 +4,8 @@
 // Runs the driver on a replayed capture (LH_REPLAY) and checks what a host sees.
 #include "../../apps/lhsession/headless_host.hpp"
 
+#include <fstream>
+
 namespace {
 
 int failures = 0;
@@ -77,6 +79,9 @@ int main(int argc, char** argv) {
   // Discovery window like Monado's LH_DISCOVER_WAIT_MS (real time, replay runs in real time).
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+  std::ofstream poseCounts;
+  if (const auto path = std::getenv("LH_TEST_POSE_COUNTS")) poseCounts.open(path);
+  double nextCount = 0;
   bool standbyTested = false;
   while (elapsed() < seconds) {
     if (!live && elapsed() > 8.0 && !standbyTested) {
@@ -87,6 +92,16 @@ int main(int argc, char** argv) {
     }
     if (elapsed() > 6.0) g.discovering = false;
     provider->RunFrame();
+    if (poseCounts.is_open() && elapsed() >= nextCount) {
+      int count = 0;
+      {
+        std::lock_guard lock(g.mutex);
+        for (const auto& d : g.devices)
+          if (d.cls == TrackedDeviceClass_GenericTracker) count += d.poses;
+      }
+      poseCounts << count << std::endl;
+      nextCount = elapsed() + 0.05;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(11));
   }
   provider->Cleanup();
@@ -98,6 +113,8 @@ int main(int argc, char** argv) {
         "the driver is still loaded after Cleanup and FreeLibrary");
 #endif
 
+  // Other captures exercise the telemetry protocol without the fixture-specific controller assertions.
+  if (argc > 4 && std::string(argv[4]) == "--telemetry") return 0;
   std::lock_guard lock(g.mutex);
   std::printf("devices accepted %zu, declined %d\n", g.devices.size(), g.declined);
   const Recorded::Dev* controller = nullptr;
