@@ -22,6 +22,8 @@
 #undef SendMessage  // IVRMailbox::SendMessage, below
 #elif defined(__linux__)
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -852,6 +854,26 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   server.Stop();
 }
 
+#ifdef __linux__
+TEST(Telemetry, HelpersDoNotInheritLoopbackSockets) {
+  const auto listener = lh::net::ListenLoopback(0);
+  ASSERT_NE(listener, lh::net::kInvalid);
+  sockaddr_in address{};
+  socklen_t size = sizeof address;
+  ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size), 0);
+  const auto client = lh::net::ConnectLoopback(ntohs(address.sin_port));
+  ASSERT_NE(client, lh::net::kInvalid);
+  pollfd incoming{int(listener), POLLIN, 0};
+  ASSERT_EQ(poll(&incoming, 1, 1000), 1);
+  const auto peer = lh::net::Accept(listener);
+  ASSERT_NE(peer, lh::net::kInvalid);
+  for (auto socket : {listener, client, peer}) {
+    EXPECT_EQ(fcntl(socket, F_GETFD), FD_CLOEXEC);
+    lh::net::Close(socket);
+  }
+}
+#endif
+
 TEST(LogLevels, ClassifiesAndParses) {
   EXPECT_EQ(lh::ClassifyLog("LHR-1: [multi] multi: base X at relative slot 3"), lh::LogLevel::Debug);
   EXPECT_EQ(lh::ClassifyLog("LHR-1: Resetting tracking: no optical samples for 2000ms"), lh::LogLevel::Warn);
@@ -960,37 +982,8 @@ TEST(Watchdog, APluggedInTrackerOrControllerIsCharging) {
 
 // SteamVR's pairing menu, as its page (pairing.js) talks to the "lighthouse_pairing" mailbox.
 #undef SendMessage  // <windows.h> renames it (IVRMailbox was declared without it)
+#include "fake_mailbox.hpp"
 namespace {
-struct FakeMailbox : lh::openvr::IVRMailbox {
-  std::deque<std::string> inbox;
-  std::vector<nlohmann::json> sent;
-  int RegisterMailbox(const char*, uint64_t* handle, char* address, uint32_t size) override {
-    *handle = 1;
-    std::snprintf(address, size, "lighthouse_pairing/1");
-    return 0;
-  }
-  int UndoRegisterMailbox(uint64_t) override { return 0; }
-  int SendMessage(uint64_t, const char*, const char* message) override {
-    sent.push_back(nlohmann::json::parse(message));
-    return 0;
-  }
-  int ReadMessage(uint64_t, char* buffer, uint32_t size, uint32_t* needed) override {
-    *needed = 0;
-    if (inbox.empty()) return 1;
-    *needed = uint32_t(inbox.front().size() + 1);
-    if (*needed > size) return 1;
-    std::memcpy(buffer, inbox.front().c_str(), *needed);
-    inbox.pop_front();
-    return 0;
-  }
-  std::vector<std::string> Results() const {
-    std::vector<std::string> results;
-    for (const auto& m : sent)
-      if (m.value("type", "") == "pairing_result") results.push_back(m.value("result", ""));
-    return results;
-  }
-};
-
 struct FakeContext : vr::IVRDriverContext {
   lh::openvr::IVRMailbox* mailbox;
   explicit FakeContext(lh::openvr::IVRMailbox* m) : mailbox(m) {}

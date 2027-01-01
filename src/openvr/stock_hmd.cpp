@@ -172,10 +172,11 @@ bool HideOtherDevices(void* library) {
   if (!g_name) return false;
   void* next = HookImport(library, "udev_list_entry_get_next", reinterpret_cast<void*>(&StockNext));
   if (!next) return false;
-  g_realNext = reinterpret_cast<GetNext>(next);
+  // The library stays loaded across Cleanup. Never save our own hook as its original.
+  if (next != reinterpret_cast<void*>(&StockNext)) g_realNext = reinterpret_cast<GetNext>(next);
   void* first = HookImport(library, "udev_enumerate_get_list_entry", reinterpret_cast<void*>(&StockFirst));
   if (!first) return false;
-  g_realFirst = reinterpret_cast<GetFirst>(first);
+  if (first != reinterpret_cast<void*>(&StockFirst)) g_realFirst = reinterpret_cast<GetFirst>(first);
   return true;
 }
 }  // namespace
@@ -453,7 +454,7 @@ bool HideOtherDevices(HMODULE module) {
   if (!g_realDetail) return false;
   void* real = HookImport(module, "SETUPAPI.dll", "SetupDiEnumDeviceInterfaces", reinterpret_cast<void*>(&StockEnumInterfaces));
   if (!real) return false;
-  g_realEnum = reinterpret_cast<EnumInterfaces>(real);
+  if (real != reinterpret_cast<void*>(&StockEnumInterfaces)) g_realEnum = reinterpret_cast<EnumInterfaces>(real);
   return true;
 }
 }  // namespace
@@ -911,11 +912,27 @@ void StockHmd::Cleanup() {
   std::deque<DeviceProxy*> devices;
   {
     std::lock_guard lock(mutex_);
-    devices = devices_;
+    devices.swap(devices_);
   }
   for (auto* proxy : devices) proxy->Close();
   if (provider_) provider_->Cleanup();
   provider_ = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    activated_.clear();
+    events_.clear();
+    owned_.clear();
+    vendorEvents_.clear();
+  }
+  {
+    std::lock_guard lock(g_openMutex);
+    g_allowedHeadsets.clear();
+    g_deniedLogged.clear();
+    g_openLog = {};
+#ifdef _WIN32
+    g_mainboardWait.clear();
+#endif
+  }
   // The library, proxies and context stay alive: the host may still hold the headset's
   // proxy until it shuts down, and unloading code that may still run is worse than a leak.
 }
