@@ -1709,7 +1709,7 @@ class Provider : public IServerTrackedDeviceProvider {
       const bool sidecar = recorderForRecording_;
       try {
         StopRecording();
-        PublishRecording(path, false, sidecar);
+        FinishReportInputs(path, false, sidecar);
       } catch (const std::exception& e) { Log(e.what()); }
     }
     if (session_) session_->Stop();
@@ -2934,25 +2934,26 @@ class Provider : public IServerTrackedDeviceProvider {
     recording_.clear();
   }
 
-  // The final raw name is also the viewer's discovery marker. Publish it last.
-  void PublishRecording(const std::string& path, bool recent, bool sidecar) {
+  void FinishReportInputs(const std::string& path, bool recent, bool sidecar) {
     using lh::platform::FsPath;
     if (recent) {
       std::string error;
       if (!session_->SaveRecentCapture(path + ".part", &error))
         throw std::runtime_error(error.empty() ? "couldn't save recent recording" : error);
-    } else {
-      if (!session_->FinishRecording()) throw std::runtime_error("couldn't finish recording " + path + ".part");
-      if (sidecar) {
-        g_writer.Drain();
-        if (g_recorder.Failed()) throw std::runtime_error("couldn't finish driver log for " + path + ".part");
-        std::filesystem::rename(FsPath(DriverLogFor(path, true)), FsPath(DriverLogFor(path, false)));
-      }
+    } else if (!path.empty() && !session_->FinishRecording()) {
+      throw std::runtime_error("couldn't finish recording " + path + ".part");
     }
+    g_writer.Drain();  // Every report includes queued diagnostics, even without a pose log.
+    if (path.empty()) return;
+    if (!recent && sidecar) {
+      if (g_recorder.Failed()) throw std::runtime_error("couldn't finish driver log for " + path + ".part");
+      std::filesystem::rename(FsPath(DriverLogFor(path, true)), FsPath(DriverLogFor(path, false)));
+    }
+    // The final raw name is also the viewer's discovery marker. Publish it last.
     std::filesystem::rename(FsPath(path + ".part"), FsPath(path));
   }
 
-  bool HandleRecording(const std::string& cmd, bool start, std::string* error) {
+  std::optional<bool> HandleRecording(const std::string& cmd, bool start, std::string* error) {
     if (cmd == "record" && start == !recording_.empty()) return true;
     const bool recent = cmd == "saveRecent";
     if (recent && replay_) { *error = "nothing recorded here"; return false; }
@@ -2960,16 +2961,19 @@ class Provider : public IServerTrackedDeviceProvider {
     if (reportBusy_) { *error = "a bug report is still being saved"; return false; }
     if (cmd == "saveReport" && !recording_.empty()) { *error = "stop recording first"; return false; }
     if (start) {
-      const auto path = RecordingPath(false);
-      if (!session_->SetCapture(path + ".part")) {
-        *error = "recording needs the USB devices (not available here)";
-        return false;
-      }
-      recording_ = path;
-      Log("recording to " + recording_);
-      recorderForRecording_ = !g_recorder.On();
-      if (recorderForRecording_) g_recorder.OpenLater(DriverLogFor(path, true));
-      return true;
+      return Defer([](Edit& edit) {
+        edit.path = "recording";
+        edit.path = RecordingPath(false);
+        return Edit::Prepared;
+      }, [this] {
+        const auto& path = edit_->path;
+        if (!session_->SetCapture(path + ".part"))
+          throw std::runtime_error("recording needs the USB devices (not available here)");
+        recording_ = path;
+        Log("recording to " + recording_);
+        recorderForRecording_ = !g_recorder.On();
+        if (recorderForRecording_) g_recorder.OpenLater(DriverLogFor(path, true));
+      });
     }
     if (reportThread_.joinable()) reportThread_.join();
     lh::BugReportOptions options;
@@ -2981,7 +2985,7 @@ class Provider : public IServerTrackedDeviceProvider {
       try {
         { std::lock_guard started(reportMutex_); }  // wait for the recording to detach
         if (recent) options.recording = RecordingPath(true);
-        if (!options.recording.empty()) PublishRecording(options.recording, recent, sidecar);
+        FinishReportInputs(options.recording, recent, sidecar);
         path = lh::SaveBugReport(options, &error);
       } catch (const std::exception& e) {
         error = e.what();

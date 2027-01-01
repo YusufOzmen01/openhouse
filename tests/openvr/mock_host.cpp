@@ -6,6 +6,38 @@
 
 #include <fstream>
 
+#ifdef __linux__
+#include <cerrno>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
+// Hold individual filesystem calls until the test has seen the driver keep publishing poses.
+static void HoldStorage(char operation) {
+  if (const auto gate = std::getenv("LH_TEST_RECORDING_GATE")) {
+    const int fd = std::atoi(gate);
+    if (send(fd, &operation, 1, MSG_NOSIGNAL) == 1) recv(fd, &operation, 1, 0);
+  }
+}
+
+extern "C" int stat(const char* path, struct stat* result) noexcept {
+  if (const auto marker = std::getenv("LH_TEST_DELAY_STORAGE"); marker &&
+      std::strstr(path, "/recordings/recording-") && unlink(marker) == 0) HoldStorage('p');
+  return reinterpret_cast<decltype(&stat)>(dlsym(RTLD_NEXT, "stat"))(path, result);
+}
+
+extern "C" ssize_t write(int fd, const void* data, size_t size) {
+  if (fd > 2 && std::string_view(static_cast<const char*>(data), size).find("hold-log-") != std::string_view::npos)
+    HoldStorage('l');
+  return reinterpret_cast<decltype(&write)>(dlsym(RTLD_NEXT, "write"))(fd, data, size);
+}
+
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*run)(void*), void* arg) noexcept {
+  if (const char* path = std::getenv("LH_TEST_FAIL_THREAD"); path && unlink(path) == 0) return EAGAIN;
+  return reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, run, arg);
+}
+#endif
+
 namespace {
 
 int failures = 0;
