@@ -417,27 +417,98 @@ TEST(MappedInput, ReadsTheBitsOfARecord) {
   EXPECT_DOUBLE_EQ(named.fingerMiddle, 1.0);
 }
 
-TEST(ModelScale, ReplacingCalibrationDropsOnlyThatDevicesViews) {
+TEST(ModelScale, RejectedReplacementLeavesLastGoodConfigurationForRetry) {
+  auto session = Session::Create();
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(input, nullptr);
+  input->OnDeviceAttached("a", kTestTrackerConfig);
+  input->OnBattery("a", {1, 75});
+  input->OnDeviceDetached("a");
+  auto replacement = nlohmann::json::parse(kTestTrackerConfig);
+  replacement["model_number"] = "replacement";
+  replacement["lighthouse_config"]["modelPoints"][0][0] = .012;
+  replacement["manufacturer"] = 12;
+  input->OnDeviceAttached("a", replacement.dump());
+  auto snap = session->Snapshot();
+  ASSERT_EQ(snap.devices.size(), 1u);
+  EXPECT_EQ(snap.devices.front().info.configJson, kTestTrackerConfig);
+  EXPECT_TRUE(snap.devices.front().info.model.empty());
+  EXPECT_EQ(snap.devices.front().info.batteryPercent, 75);
+  EXPECT_FALSE(snap.devices.front().info.connected);
+
+  input->OnDeviceAttached("a", "");
+  snap = session->Snapshot();
+  ASSERT_EQ(snap.devices.size(), 1u);
+  EXPECT_TRUE(snap.devices.front().info.connected);
+  EXPECT_FALSE(snap.devices.front().info.batteryPercent);
+  EXPECT_EQ(snap.devices.front().info.configJson, kTestTrackerConfig);
+
+  replacement["manufacturer"] = "synthetic";
+  input->OnDeviceAttached("a", replacement.dump());
+  snap = session->Snapshot();
+  ASSERT_EQ(snap.devices.size(), 1u);
+  const auto& info = snap.devices.front().info;
+  EXPECT_EQ(info.model, "replacement");
+  EXPECT_EQ(info.configJson, replacement.dump());
+  ASSERT_EQ(info.sensors.size(), 1u);
+  EXPECT_DOUBLE_EQ(info.sensors.front()[0], .012);
+}
+
+TEST(KeyframeStore, EquivalentCalibrationKeepsViewsAndPendingSolve) {
+  RoomMap room;
   KeyframeStore store;
-  for (const auto* id : {"a", "b", "a", "b"}) {
-    auto view = std::make_shared<Keyframe>();
-    view->device = id;
-    ASSERT_TRUE(store.Add(view, std::nullopt));
-  }
-  auto input = store.TakeInput();
-  input.models["a"] = std::make_shared<TrackedObjectModel>();
-  input.models["b"] = std::make_shared<TrackedObjectModel>();
-  auto current = input.models;
-  current["c"] = std::make_shared<TrackedObjectModel>();
-  EXPECT_TRUE(input.ModelsCurrent(current));
-  current["a"] = std::make_shared<TrackedObjectModel>();
-  EXPECT_FALSE(input.ModelsCurrent(current));
-  store.DropDevice("a");
-  ASSERT_EQ(store.Size(), 2u);
-  for (const auto& view : store.TakeInput().keyframes) EXPECT_EQ(view->device, "b");
-  store.DropDevice("b");
+  auto model = std::make_shared<TrackedObjectModel>();
+  store.SetModel("a", model);
+  auto view = std::make_shared<Keyframe>();
+  view->device = "a";
+  ASSERT_TRUE(store.Add(view, std::nullopt));
+  const auto input = store.TakeInput();
+  store.SetModel("a", std::make_shared<TrackedObjectModel>(*model));
+  store.SetModel("unused", std::make_shared<TrackedObjectModel>());
+  EXPECT_TRUE(AcceptRoomSolve(room, store, room.Bumps(), input));
+  EXPECT_EQ(store.Size(), 1u);
   EXPECT_FALSE(store.HasFresh());
+  auto changed = std::make_shared<TrackedObjectModel>(*model);
+  changed->gyroBias[0] = .01;
+  store.SetModel("a", changed);
   EXPECT_EQ(store.Size(), 0u);
+}
+
+TEST(KeyframeStore, RejectedSolveRetriesOnlySurvivingFreshViews) {
+  for (int arrivals : {0, 1, 4}) {
+    SCOPED_TRACE(arrivals);
+    RoomMap room;
+    KeyframeStore store(4);
+    for (auto id : {"a", "b"}) store.SetModel(id, std::make_shared<TrackedObjectModel>());
+    auto add = [&](const char* id, uint32_t base) {
+      auto view = std::make_shared<Keyframe>();
+      view->device = id;
+      view->primary = base;
+      EXPECT_TRUE(store.Add(view, std::nullopt));
+      return view;
+    };
+    add("b", 1);
+    EXPECT_EQ(store.TakeInput().fresh, 1);
+    add("a", 1);
+    const auto retained = add("b", 1);
+    add("b", 2);
+    const auto input = store.TakeInput();
+    ASSERT_EQ(input.fresh, 3);
+    store.DropBase(2);
+    auto changed = std::make_shared<TrackedObjectModel>();
+    changed->points = {{.012, 0, 0}};
+    store.SetModel("a", changed);
+    for (int i = 0; i < arrivals; ++i) add("b", 1);
+
+    EXPECT_FALSE(AcceptRoomSolve(room, store, room.Bumps(), input));
+    ASSERT_TRUE(store.HasFresh());
+    const auto retry = store.TakeInput();
+    EXPECT_EQ(retry.fresh, std::min(arrivals + 1, 4));
+    EXPECT_EQ(retry.keyframes.size(), size_t(std::min(arrivals + 2, 4)));
+    if (arrivals < 4) EXPECT_EQ(retry.keyframes.at(1), retained);
+    EXPECT_TRUE(AcceptRoomSolve(room, store, room.Bumps(), retry));
+    EXPECT_FALSE(store.HasFresh());
+  }
 }
 
 TEST(ModelScale, LaterResourcesOnlyApplyOnReattachment) {
@@ -2681,8 +2752,10 @@ TEST(SessionRoom, BumpDuringSolveRetriesOnlySurvivingSubmissions) {
     room.ApplySolved(base, Pose(base, 0, -3, 0), 1e-6, 1e-7, 150, 1e-4);
   }
   KeyframeStore store;
-  auto add = [&](uint32_t other) {
+  for (auto id : {"a", "b"}) store.SetModel(id, std::make_shared<TrackedObjectModel>());
+  auto add = [&](uint32_t other, const char* device = "a") {
     auto view = std::make_shared<Keyframe>();
+    view->device = device;
     view->primary = 1;
     view->samples[other] = {};
     EXPECT_TRUE(store.Add(view, std::nullopt));
@@ -2692,25 +2765,30 @@ TEST(SessionRoom, BumpDuringSolveRetriesOnlySurvivingSubmissions) {
   EXPECT_EQ(store.TakeInput().fresh, 1);
   const auto good = add(2);
   add(3);
+  add(2, "b");
   const auto bumps = room.Bumps();
   const auto input = store.TakeInput();
-  ASSERT_EQ(input.fresh, 2);
+  ASSERT_EQ(input.fresh, 3);
+  auto changed = std::make_shared<TrackedObjectModel>();
+  changed->gyroBias[0] = .01;
+  store.SetModel("b", changed);
   room.Bump(3, "station turned during solve");
-  EXPECT_FALSE(AcceptRoomSolve(room, store, bumps));
+  EXPECT_FALSE(AcceptRoomSolve(room, store, bumps, input));
   ASSERT_TRUE(store.HasFresh());
   const auto retry = store.TakeInput();
   ASSERT_EQ(retry.keyframes.size(), 2u);
   EXPECT_EQ(retry.keyframes.front(), old);
   EXPECT_EQ(retry.keyframes.back(), good);
   EXPECT_EQ(retry.fresh, 1);
-  EXPECT_TRUE(AcceptRoomSolve(room, store, room.Bumps()));
+  EXPECT_TRUE(AcceptRoomSolve(room, store, room.Bumps(), retry));
   EXPECT_FALSE(store.HasFresh());
 
   add(2);
   const auto before = room.Bumps();
-  EXPECT_EQ(store.TakeInput().fresh, 1);
+  const auto affected = store.TakeInput();
+  EXPECT_EQ(affected.fresh, 1);
   room.Bump(2, "all views affected");
-  EXPECT_FALSE(AcceptRoomSolve(room, store, before));
+  EXPECT_FALSE(AcceptRoomSolve(room, store, before, affected));
   EXPECT_FALSE(store.HasFresh());
   EXPECT_EQ(store.Size(), 0u);
 }

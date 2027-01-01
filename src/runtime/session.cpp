@@ -669,7 +669,6 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::thread replay_;
   // Room solver.
   KeyframeStore keyframes_;
-  std::map<std::string, std::shared_ptr<const TrackedObjectModel>> models_;
   bool syncSolve_ = false;
   double lastSolve_ = -1e300;   // session time of the last solve
   double solveInterval_ = 1.0;  // grows while solves stop moving the bases (see ApplySolve)
@@ -941,8 +940,14 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
   std::lock_guard lock(mutex_);
   Tick();
   auto& d = devices_[id];
-  const bool wasAttached = d.attached;
   const std::string config = configJson.empty() ? d.info.configJson : configJson;
+  // A radio reconnect starts a new clock epoch even if the config is identical.
+  const bool duplicate = d.attached && d.tracker && d.info.configJson == config;
+  if (!config.empty() && !duplicate) {
+    Emit(SessionEventType::Log, id, id + (d.attached ? ": reattached with a new radio epoch" : ": attached"));
+    if (!SetUpDevice(id, config)) return;
+    if (!configJson.empty()) UpdatePreinit(id, configJson);
+  }
   d.attached = true;
   d.preinitConnected = false;
   d.info.serial = id;
@@ -951,63 +956,47 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
   // not only with its first IMU sample. A Shiftall FlipVR on a Doorman Dongle sends nothing, IMU included,
   // until the host's mode and verbosity reach it (as on a cable), so it waited for us and we for its IMU.
   d.lightMode = -1;
-  if (config.empty() || (wasAttached && d.tracker && d.info.configJson == config)) {
-    if (d.tracker) {
-      Emit(SessionEventType::DeviceConnected, id, id + " connected");
-      UpdateLightMode(id, d);
-    }
-    return;
-  }
-  // A radio reconnect is a new timestamp/protocol epoch, even when the device
-  // JSON is identical; never take the duplicate-attach shortcut above for it.
-  Emit(SessionEventType::Log, id, id + (wasAttached ? ": reattached with a new radio epoch" : ": attached"));
-  if (SetUpDevice(id, config) && !configJson.empty()) UpdatePreinit(id, configJson);
+  if (duplicate) Emit(SessionEventType::DeviceConnected, id, id + " connected");
   if (d.tracker) UpdateLightMode(id, d);
 }
 
 bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
-  auto& d = devices_[id];
+  DeviceInfo info;
+  std::unique_ptr<DeviceTracker> tracker;
+  Eigen::Isometry3d imuFromHead;
   try {
     const json j = json::parse(config);
     TrackedObjectModel model;
     std::string err;
     if (!TrackedObjectModel::FromJson(config, &model, &err)) throw std::runtime_error(err);
-    ApplyModelScale(id, j.value("resource_root", ""), &model);
-    ApplyLearnedImu(id, j.contains("imu") ? j.at("imu") : j, &model);
-    // A radio reconnect is a new timestamp/protocol epoch, not a duplicate attach.
-    if (d.tracker) keyframes_.DropDevice(id);
-    d.haveClock = false;
-    d.clockOffset = 0;
-    d.info.batteryPercent.reset();
-    d.info.charging = false;
-    d.input.reset();
-    d.info.configJson = config;
-    d.info.role = RoleFromConfig(config);
-    d.info.controllerType = ControllerTypeFromConfig(config);
-    d.info.deviceClass = j.value("device_class", "");
-    d.info.model = j.value("model_number", "");
-    d.info.manufacturer = j.value("manufacturer", "");
-    d.info.renderModel = j.value("render_model", "");
-    d.info.resourceRoot = j.value("resource_root", "");
-    d.info.inputProfile = j.value("input_profile", "");
-    d.info.registeredType = j.value("registered_device_type", "");
-    d.info.configSerial = j.value("device_serial_number", "");
-    d.info.controllerRole = j.value("tracked_controller_role", "");
-    if (const auto r = roles_.find(id); r != roles_.end() && d.info.role != DeviceRole::Hmd) {
+    info.serial = id;
+    info.configJson = config;
+    info.role = RoleFromConfig(config);
+    info.controllerType = ControllerTypeFromConfig(config);
+    info.deviceClass = j.value("device_class", "");
+    info.model = j.value("model_number", "");
+    info.manufacturer = j.value("manufacturer", "");
+    info.renderModel = j.value("render_model", "");
+    info.resourceRoot = j.value("resource_root", "");
+    info.inputProfile = j.value("input_profile", "");
+    info.registeredType = j.value("registered_device_type", "");
+    info.configSerial = j.value("device_serial_number", "");
+    info.controllerRole = j.value("tracked_controller_role", "");
+    if (const auto r = roles_.find(id); r != roles_.end() && info.role != DeviceRole::Hmd) {
       // settings.json "roles": the values of tracked_controller_role.
       if (r->second == "generic_tracker") {
-        d.info.role = DeviceRole::Tracker;
-        d.info.controllerRole.clear();
+        info.role = DeviceRole::Tracker;
+        info.controllerRole.clear();
       } else {
-        d.info.role = DeviceRole::Controller;
-        d.info.controllerRole = r->second;
+        info.role = DeviceRole::Controller;
+        info.controllerRole = r->second;
       }
-    } else if (explicitControllers_ && d.info.role != DeviceRole::Hmd) {
-      d.info.controllerRole.clear();
-      d.info.role = DeviceRole::Tracker;
+    } else if (explicitControllers_ && info.role != DeviceRole::Hmd) {
+      info.controllerRole.clear();
+      info.role = DeviceRole::Tracker;
       if (id == leftController_ || id == rightController_) {
-        d.info.role = DeviceRole::Controller;
-        d.info.controllerRole = id == leftController_ ? "left_hand" : "right_hand";
+        info.role = DeviceRole::Controller;
+        info.controllerRole = id == leftController_ ? "left_hand" : "right_hand";
       }
     }
     // imuFromHead = (objectFromImu)^-1 * objectFromHead.
@@ -1021,7 +1010,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     // Tundra Trackers ship an identity head, so their pose (and model) came out bottom-up.
     // The stock driver replaces exactly that case (in 0x1dec60): plus_x -1,0,0,
     // plus_z 0,0,-1 (180 deg about Y), position 0,0,0.001577.
-    if (d.info.IsTundraTracker() &&
+    if (info.IsTundraTracker() &&
         objectFromHead.isApprox(Eigen::Isometry3d::Identity(), 1e-9)) {
       AxesRotation(json{{"plus_x", {-1.0, 0.0, 0.0}}, {"plus_z", {0.0, 0.0, -1.0}}, {"position", {0.0, 0.0, 0.001577}}},
                    &objectFromHead);
@@ -1030,35 +1019,45 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     // stock driver gives them the Index controller's (same function, from "EV2.0" in the
     // model number, "Right" for the right one): without it the model came out tilted about
     // 25 deg and a few cm off the controller.
-    if (d.info.model.find("Knuckles") != std::string::npos && d.info.model.find("EV2.0") != std::string::npos &&
+    if (info.model.find("Knuckles") != std::string::npos && info.model.find("EV2.0") != std::string::npos &&
         objectFromHead.translation().isZero(1e-9)) {
-      const bool right = d.info.model.find("Right") != std::string::npos;
+      const bool right = info.model.find("Right") != std::string::npos;
       AxesRotation(json{{"plus_x", {right ? 0.984808 : 0.979413, right ? 0.0217501 : -0.0217501, right ? 0.200692 : -0.200692}},
                         {"plus_z", {right ? -0.173648 : 0.173648, -0.416198, 0.892539}},
                         {"position", {right ? 0.010757 : -0.010757, 0.021781, -0.04214}}},
                    &objectFromHead);
     }
-    d.imuFromHead = objectFromImu.inverse() * objectFromHead;
+    imuFromHead = objectFromImu.inverse() * objectFromHead;
+    ApplyModelScale(id, info.resourceRoot, &model);
+    ApplyLearnedImu(id, j.contains("imu") ? j.at("imu") : j, &model);
     model.serial = id;
-    d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
-    ConfigureTracker(id, d);
-    models_[id] = d.tracker->ImuModel();
-    d.info.sensors = models_[id]->points;
-    PushIdentities();
-    // HTC and Tundra tracker inputs (their expansion pins and power button) use the wand's button bits.
-    const bool htc = d.info.manufacturer.empty() || Lower(d.info.manufacturer) == "htc";
-    if (d.info.role == DeviceRole::Controller) d.input.emplace(d.info.controllerType);
-    else if (d.info.role == DeviceRole::Tracker && (htc || d.info.IsTundraTracker()))
-      d.input.emplace(ControllerType::ViveWand);
-    else d.input.reset();
-    Emit(SessionEventType::DeviceActivated, id,
-         id + " activated as " + ToString(d.info.role) + (d.info.model.empty() ? "" : " (" + d.info.model + ")") +
-             (Enabled(id) ? "" : " [disabled]"));
-    return true;
+    tracker = std::make_unique<DeviceTracker>(id, std::move(model), &room_);
+    info.sensors = tracker->ImuModel()->points;
   } catch (const std::exception& e) {
     Emit(SessionEventType::Log, id, id + ": unusable device configuration: " + e.what());
     return false;
   }
+
+  // Commit only a complete replacement. A new clock epoch need not change the optical model.
+  auto& d = devices_[id];
+  keyframes_.SetModel(id, tracker->ImuModel());
+  d.haveClock = false;
+  d.clockOffset = 0;
+  d.info = std::move(info);
+  d.imuFromHead = imuFromHead;
+  d.tracker = std::move(tracker);
+  ConfigureTracker(id, d);
+  PushIdentities();
+  // HTC and Tundra tracker inputs (their expansion pins and power button) use the wand's button bits.
+  const bool htc = d.info.manufacturer.empty() || Lower(d.info.manufacturer) == "htc";
+  if (d.info.role == DeviceRole::Controller) d.input.emplace(d.info.controllerType);
+  else if (d.info.role == DeviceRole::Tracker && (htc || d.info.IsTundraTracker()))
+    d.input.emplace(ControllerType::ViveWand);
+  else d.input.reset();
+  Emit(SessionEventType::DeviceActivated, id,
+       id + " activated as " + ToString(d.info.role) + (d.info.model.empty() ? "" : " (" + d.info.model + ")") +
+           (Enabled(id) ? "" : " [disabled]"));
+  return true;
 }
 
 void SessionImpl::LoadPreinit() {
@@ -2044,7 +2043,6 @@ RoomSolveInput SessionImpl::SolveInput() {
       in.calibration[serial] = cal;
       in.baseModels[serial] = b.config.model;
     }
-  in.models = models_;
   in.refineBases = !std::getenv("LH_EVALUATE_ROOM");  // diagnostics: score a fixed room
   return in;
 }
@@ -2251,8 +2249,8 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
   return bumped;
 }
 
-bool AcceptRoomSolve(RoomMap& room, KeyframeStore& store, uint64_t bumps) {
-  if (bumps == room.Bumps()) return true;
+bool AcceptRoomSolve(RoomMap& room, KeyframeStore& store, uint64_t bumps, const RoomSolveInput& input) {
+  if (bumps == room.Bumps() && store.ModelsCurrent(input)) return true;
   RetryRoomSolve(room, store);
   return false;
 }
@@ -2270,9 +2268,8 @@ void SessionImpl::SolverMain() {
     lock.unlock();
     const RoomSolveOutput out = SolveRoom(input);
     lock.lock();
-    if (resets != roomResets_ || !AcceptRoomSolve(room_, keyframes_, bumps)) continue;
-    if (input.ModelsCurrent(models_)) ApplySolve(out);
-    else keyframes_.RetrySubmitted();
+    if (resets != roomResets_) continue;
+    if (AcceptRoomSolve(room_, keyframes_, bumps, input)) ApplySolve(out);
   }
 }
 
