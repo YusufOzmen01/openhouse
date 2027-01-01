@@ -254,8 +254,10 @@ void TelemetryServer::Main() {
           it->in.append(chunk, size_t(n));
         }
         size_t start = 0;
-        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1)
+        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1) {
+          if (nl - start > kMaxCommand) { drop = true; break; }
           if (commands_.size() < kMaxPending) commands_.push_back({it->id, it->in.substr(start, nl - start)});
+        }
         it->in.erase(0, start);
         if (it->in.size() > kMaxCommand) drop = true;
         if (drop) { net::Close(it->socket); it = clients_.erase(it); }

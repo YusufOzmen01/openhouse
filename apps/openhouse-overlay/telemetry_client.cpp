@@ -46,12 +46,21 @@ void TelemetryClient::Poll(double now) {
     if (n == 0) break;
     buffer_.append(chunk, size_t(n));
   }
+  constexpr size_t kMaxLine = 16u << 20;
   size_t start = 0;
-  for (size_t nl; (nl = buffer_.find('\n', start)) != std::string::npos; start = nl + 1)
-    Handle(buffer_.substr(start, nl - start));
+  try {
+    for (size_t nl; (nl = buffer_.find('\n', start)) != std::string::npos; start = nl + 1) {
+      if (nl - start > kMaxLine) { Disconnect(); return; }
+      Handle(buffer_.substr(start, nl - start));
+    }
+  } catch (const json::exception&) {
+    // A malformed field must not unwind out of Poll or leave a partial handshake.
+    Disconnect();
+    return;
+  }
   buffer_.erase(0, start);
   // An unfinished line far longer than any the driver sends: not our driver on the port.
-  if (buffer_.size() > (16u << 20)) Disconnect();
+  if (buffer_.size() > kMaxLine) Disconnect();
 }
 
 uint64_t TelemetryClient::SendCommand(const std::string& text) {
