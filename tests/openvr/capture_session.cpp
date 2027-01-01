@@ -22,12 +22,19 @@ class CaptureSession final : public DriverSession {
   static constexpr auto kTracker = "LHR-002169E6";
   mutable int snapshots_ = 0;
   bool hold_ = true;
+  bool headReported_ = false;
 
  public:
   bool Start(std::string*) override { return true; }
   void Stop() override {}
   bool Running() const override { return true; }
   bool Finished() const override { return false; }
+  void SetHostHead(const std::optional<Pose>& head) override {
+    if (head && !headReported_ && std::getenv("LH_TEST_STARTS")) {
+      std::ofstream(std::string(std::getenv("LH_TEST_STARTS")) + ".heads", std::ios::app) << head->position[0] << '\n';
+      headReported_ = true;
+    }
+  }
   double HostNow() const override {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
@@ -36,6 +43,9 @@ class CaptureSession final : public DriverSession {
     tracker.serial = kTracker;
     tracker.connected = tracker.enabled = true;
     tracker.pose.hostTime = HostNow();
+    tracker.pose.valid = true;
+    tracker.pose.state = TrackingState::Tracking;
+    tracker.pose.result = TrackingResult::RunningOk;
     return {tracker};
   }
   SessionSnapshot Snapshot() const override {
