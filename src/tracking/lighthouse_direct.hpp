@@ -194,13 +194,13 @@ class LighthouseDirect {
   double BaseDistance(const double* state, int slot) const;
   std::vector<OpticalSample> Gather(const std::vector<OpticalSample>&) const;
   void FilterOutliers(std::vector<OpticalSample>* samples, double distance) const;
-  void FollowRotorWobble(uint32_t serial, double time, const std::vector<direct::Residual>& residuals,
+  void FollowRotorWobble(uint32_t serial, double time, const std::vector<direct::Jet>& predictions,
                          const std::vector<bool>& sorted, bool referenced, std::vector<double>* z, const direct::Mat& R);
 
   TrackedObjectModel model_;
   std::array<int, 32> sensorIndex_;  // immutable channel map in the IMU frame
   direct::DirectFilter filter_;
-  std::vector<direct::Residual> imuResiduals_;
+  std::vector<direct::Jet> opticalPredictions_;
   direct::Mat imuNoise_;
   struct Base { BaseConfig config; BaseDynamicState dynamic; };
   std::map<uint32_t, Base> bases_;

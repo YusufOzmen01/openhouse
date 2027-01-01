@@ -119,24 +119,29 @@ void DirectFilter::ComputeProcessNoise(double dt) {
 }
 
 void DirectFilter::Predict(double dtPos, double dtRot) {
-  Jet xj[kStateSize], r[kStateSize];
-  for (int i = 0; i < kStateSize; i++) xj[i] = Jet(x[i], i);
-  StateTimestep(xj, dtPos, dtRot, r);
-  for (int i = 0; i < kStateSize; i++) xLin[i] = r[i].a;
+  using MotionJet = ceres::Jet<double, kMotionSize>;
+  MotionJet xj[kMotionSize], r[kMotionSize];
+  for (int i = 0; i < kMotionSize; ++i) xj[i] = MotionJet(x[i], i);
+  MotionTimestep(xj, dtPos, dtRot, r);
+  for (int i = 0; i < kMotionSize; ++i) xLin[i] = r[i].a;
+  std::copy(x + kMotionSize, x + kStateSize, xLin + kMotionSize);
   // Ppred = F P F^T + Q. F is the identity except in the rows of the states that move over a
   // step (position, velocity, orientation: 10 of 31-49, with ~37 entries off the identity), so
   // only those rows of F P and those columns of (F P) F^T are summed; the others are copies.
   // The same products as the dense form up to summation order; the dense pair of 49x49 GEMMs
   // per IMU sample was most of the driver's CPU time.
-  struct Row { int i; int count; int j[kStateSize]; double v[kStateSize]; };
-  Row rows[kStateSize];
+  // Only F is restricted. Both products still run over the full covariance
+  // to propagate cross-correlations with calibration and alternate bases.
+  struct Row { int i; int count; int j[kMotionSize]; double v[kMotionSize]; };
+  Row rows[kMotionSize];
+  const int motion = std::min(n, kMotionSize);
   int moving = 0;
-  for (int i = 0; i < n; i++) {
+  for (int i = 0; i < motion; i++) {
     Row& row = rows[moving];
     row.i = i;
     row.count = 0;
     bool identity = true;
-    for (int j = 0; j < n; j++) {
+    for (int j = 0; j < motion; j++) {
       const double f = r[i].v[j];
       if (f != (i == j ? 1.0 : 0.0)) identity = false;
       if (f != 0.0) { row.j[row.count] = j; row.v[row.count] = f; ++row.count; }
@@ -144,7 +149,7 @@ void DirectFilter::Predict(double dtPos, double dtRot) {
     if (!identity) ++moving;
   }
   const auto Pn = P.topLeftCorner(n, n);
-  Mat& A = predictedRows_;
+  Mat& A = stateScratch_;
   A = Pn;  // F P
   for (int k = 0; k < moving; k++) {
     const Row& row = rows[k];
@@ -226,30 +231,78 @@ bool DirectFilter::RejectCorrection(const Vec& dx) {
   return false;
 }
 
+OpticalLinearization::OpticalLinearization(const double* x, int alt) : alt_(alt) {
+  for (int i = 0; i < kMotionSize; ++i) state_[i] = Local(x[i], i);
+  if (alt >= 0)
+    for (int i = 0; i < 6; ++i) state_[kMotionSize + i] = Local(x[alt + i], kMotionSize + i);
+}
+
+Jet OpticalLinearization::Angle(double dt, const double* point, int axis, const double* cal, int model) const {
+  // Every hit in a frame is relative to the same base. Pack just that base
+  // immediately after motion, irrespective of which of the three slots it uses.
+  const Local a = SensorAngular(state_, dt, point, axis, cal, alt_ < 0 ? -1 : kMotionSize, model);
+  Jet result(a.a);
+  result.v.head<kMotionSize>() = a.v.head<kMotionSize>();
+  if (alt_ >= 0) result.v.segment<6>(alt_) = a.v.segment<6>(kMotionSize);
+  return result;
+}
+
+void LinearizeImu(const double* x, Jet gyro[3], Jet accel[3]) {
+  // Neither instrument reads position, velocity or base poses.
+  using Local = ceres::Jet<double, 28>;
+  Local state[kAltBase0], g[3], a[3];
+  for (int i = kAcc; i < kAltBase0; ++i) state[i] = Local(x[i], i - kAcc);
+  ImuGyro(state, g);
+  ImuAccel(state, a);
+  constexpr int count = kAltBase0 - kAcc;
+  for (int i = 0; i < 3; ++i) {
+    gyro[i] = Jet(g[i].a);
+    gyro[i].v.segment<count>(kAcc) = g[i].v.head<count>();
+    accel[i] = Jet(a[i].a);
+    accel[i].v.segment<count>(kAcc) = a[i].v.head<count>();
+  }
+}
+
+Jet LinearizeNormalizer(const double* x) {
+  using Local = ceres::Jet<double, 4>;
+  Local state[kQuat + 4];
+  for (int i = 0; i < 4; ++i) state[kQuat + i] = Local(x[kQuat + i], i);
+  const Local q = QuaternionNormalizer(state);
+  Jet result(q.a);
+  result.v.segment<4>(kQuat) = q.v;
+  return result;
+}
+
 bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, Eigen::Ref<const Vec> z, bool gate) {
   int m = 0;
   for (auto& r : res) m += r.m;
+  Jet xj[kStateSize];
+  for (int i = 0; i < kStateSize; i++) xj[i] = Jet(xLin[i], i);
+  outputs_.resize(size_t(m));
+  int row = 0;
+  for (auto& r : res) {
+    r.evalJet(xj, outputs_.data() + row);
+    row += r.m;
+  }
+  return UpdateLinearized(outputs_, R, z, gate, res.empty() ? 0 : res.back().m);
+}
+
+bool DirectFilter::UpdateLinearized(std::span<const Jet> rows, const Mat& R, Eigen::Ref<const Vec> z,
+                                    bool gate, int normalizers) {
+  const int m = int(rows.size());
   auto& [H, PHt, S, Sinv, K, h, y, ldlt] = imuUpdate ? imuScratch_ : opticalScratch_;
   H.resize(m, n);
   h.resize(m);
-  Jet xj[kStateSize];
-  for (int i = 0; i < kStateSize; i++) xj[i] = Jet(xLin[i], i);
-  int row = 0;
-  auto& out = outputs_;
-  for (auto& r : res) {
-    out.resize(size_t(r.m));
-    r.evalJet(xj, out.data());
-    for (int k = 0; k < r.m; k++, row++) {
-      h[row] = out[size_t(k)].a;
-      for (int j = 0; j < n; j++) H(row, j) = out[size_t(k)].v[j];
-    }
+  for (int i = 0; i < m; ++i) {
+    h[i] = rows[i].a;
+    H.row(i) = rows[i].v.head(n).transpose();
   }
   PHt.noalias() = Ppred * H.transpose();
   S.noalias() = H * PHt + R;
   y = z - h;
   Mat gatedR;
   lastOutliers = 0; lastWorstSigma = 0;
-  const int opticalRows = m - (res.empty() ? 0 : res.back().m);
+  const int opticalRows = m - normalizers;
   for (int i = 0; i < opticalRows; ++i) {
     const double sigma = std::abs(y[i]) / std::sqrt(S(i, i));
     lastWorstSigma = std::max(lastWorstSigma, sigma);
@@ -372,7 +425,11 @@ bool DirectFilter::Update(const std::vector<Residual>& res, const Mat& R, Eigen:
   if (walked) { P.topLeftCorner(n, n) = Ppred; return true; }
   // The dense Joseph form stays: expanding or regrouping it (n^2 m instead of n^3, another 25 %
   // of replay CPU) cost testswing ~1.4 % tracking in fresh rooms, losing its numerical care.
-  const Mat IKH = Mat::Identity(n, n) - K * H;
+  // The prediction has finished with its n x n buffer. Build I - K H in
+  // that storage without materializing another dense matrix on each update.
+  Mat& IKH = stateScratch_;
+  IKH.noalias() = -K * H;
+  IKH.diagonal().array() += 1.0;
   P.topLeftCorner(n, n) = IKH * Ppred * IKH.transpose() + K * Rk * K.transpose();
   return true;
 }

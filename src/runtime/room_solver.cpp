@@ -29,6 +29,14 @@ constexpr double kHuber = 3.0;         // in sigmas
 constexpr int kCalPerAxis = model::kCalPerAxis;
 
 struct Block {
+  // Updated by the evaluation callback once per pose, before the observation
+  // costs are evaluated in parallel.
+  Eigen::Quaterniond unit;
+  Eigen::Matrix3d rotation;
+  void PrepareRotation() {
+    unit = Eigen::Quaterniond(q[0], q[1], q[2], q[3]).normalized();
+    rotation = unit.toRotationMatrix();
+  }
   double v[7] = {1, 0, 0, 0, 0, 0, 0};  // q (w x y z), t (x y z): one block per pose
   double* q = v;
   double* t = v + 4;
@@ -45,6 +53,15 @@ struct Block {
     pose.linear() = Eigen::Quaterniond(q[0], q[1], q[2], q[3]).normalized().toRotationMatrix();
     pose.translation() = Eigen::Vector3d(t[0], t[1], t[2]);
     return pose;
+  }
+};
+
+struct PoseRotations final : ceres::EvaluationCallback {
+  std::vector<Block*> poses;
+
+  void PrepareForEvaluation(bool, bool newPoint) override {
+    if (newPoint)
+      for (Block* pose : poses) pose->PrepareRotation();
   }
 };
 
@@ -128,20 +145,20 @@ struct AngleResidual {
 };
 
 // AngleResidual with the rigid transform differentiated by hand: only the sweep model is
-// auto-differentiated, against the 3 coordinates of the sensor in the base frame (Jet<3>
-// instead of Jet<14> through both rotations). Same Jacobian, several times cheaper.
+// auto-differentiated, against the 3 coordinates of the sensor in the base frame
+// instead of all 14 pose parameters. Same Jacobian, several times cheaper.
 class AngleCost : public ceres::SizedCostFunction<1, 7, 7> {
  public:
-  explicit AngleCost(const AngleResidual& r) : r_(r) {}
+  AngleCost(const AngleResidual& r, const Block& base, const Block& device)
+      : r_(r), base_(base), device_(device) {}
 
   bool Evaluate(double const* const* parameters, double* residuals, double** jacobians) const override {
-    const double* bq = parameters[0];
     const double* bt = parameters[0] + 4;
-    const double* dq = parameters[1];
     const double* dt = parameters[1] + 4;
-    const Eigen::Quaterniond qb = Eigen::Quaterniond(bq[0], bq[1], bq[2], bq[3]).normalized();
-    const Eigen::Quaterniond qd = Eigen::Quaterniond(dq[0], dq[1], dq[2], dq[3]).normalized();
-    const Eigen::Matrix3d rb = qb.toRotationMatrix(), rd = qd.toRotationMatrix();
+    const auto& qb = base_.unit;
+    const auto& qd = device_.unit;
+    const auto& rb = base_.rotation;
+    const auto& rd = device_.rotation;
     const Eigen::Vector3d rotated = rd * r_.sensor;
     const Eigen::Vector3d w = rotated + Eigen::Vector3d(dt[0], dt[1], dt[2]) + r_.offset - Eigen::Vector3d(bt[0], bt[1], bt[2]);
     const Eigen::Vector3d b = rb.transpose() * w;
@@ -153,8 +170,9 @@ class AngleCost : public ceres::SizedCostFunction<1, 7, 7> {
       residuals[0] = std::isfinite(angle.a) ? (angle.a - r_.angle) / kSigma : 0;
       return true;
     }
-    using J3 = ceres::Jet<double, 3>;
-    const J3 angle = model::BaseAngle(r_.model, r_.axis, J3(b.x(), 0), J3(b.y(), 1), J3(b.z(), 2), r_.cal, r_.tilt);
+    // Pad the three independent derivatives to one AVX register.
+    using XYZ = ceres::Jet<double, 4>;
+    const XYZ angle = model::BaseAngle(r_.model, r_.axis, XYZ(b.x(), 0), XYZ(b.y(), 1), XYZ(b.z(), 2), r_.cal, r_.tilt);
     if (!std::isfinite(angle.a)) {  // LH2: outside the plane model's domain; no information
       residuals[0] = 0;
       for (int k = 0; k < 2; ++k)
@@ -162,7 +180,7 @@ class AngleCost : public ceres::SizedCostFunction<1, 7, 7> {
       return true;
     }
     residuals[0] = (angle.a - r_.angle) / kSigma;
-    const Eigen::RowVector3d dAngle = angle.v.transpose() / kSigma;  // d residual / d b
+    const Eigen::RowVector3d dAngle = angle.v.head<3>().transpose() / kSigma;  // d residual / d b
     const Eigen::RowVector3d dW = dAngle * rb.transpose();
     if (jacobians[0]) {  // base: b = Rb^T (w), via conj(qb) rotating w; and -Rb^T for its translation
       const Eigen::Matrix<double, 3, 4> dq4 =
@@ -195,6 +213,8 @@ class AngleCost : public ceres::SizedCostFunction<1, 7, 7> {
     return j;
   }
   AngleResidual r_;
+  const Block& base_;
+  const Block& device_;
 };
 
 BaseConfig ConfigFrom(uint32_t serial, const std::array<double, 14>& cal, int baseModel = 1) {
@@ -339,17 +359,28 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
       if (bases.count(base)) next += samples.size();
     firstSample.push_back(next);
   }
+  // All blocks have their final addresses. The callback reads Ceres' current
+  // user parameters and owns no state shared with another solve.
+  PoseRotations rotations;
+  for (auto& kf : kfs) rotations.poses.push_back(&kf.pose);
+  for (auto& entry : bases) rotations.poses.push_back(&entry.second);
   std::vector<std::optional<AngleCost>> costs(firstSample.back());
   ceres::HuberLoss loss(kHuber);
+  ceres::ProductManifold<ceres::QuaternionManifold, ceres::EuclideanManifold<3>> poseManifold;
+  ceres::Problem::Options po;
+  po.evaluation_callback = &rotations;
+  po.manifold_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+  po.cost_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+  po.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+  std::unique_ptr<ceres::Problem> lastProblem;
+  std::set<uint32_t> used;
+  std::vector<double*> kfBlocks;
   auto solve = [&](const std::vector<char>& use, std::vector<double>* kfRms) {
-    ceres::ProductManifold<ceres::QuaternionManifold, ceres::EuclideanManifold<3>> poseManifold;
-    ceres::Problem::Options po;
-    po.manifold_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-    po.cost_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-    po.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-    ceres::Problem problem(po);
+    lastProblem = std::make_unique<ceres::Problem>(po);
+    auto& problem = *lastProblem;
+    used.clear();
+    kfBlocks.clear();
     auto* ordering = new ceres::ParameterBlockOrdering;
-    std::set<uint32_t> used;
     int observations = 0;
     std::vector<std::vector<ceres::ResidualBlockId>> ids(kfs.size());
     for (size_t i = 0; i < kfs.size(); ++i) {
@@ -379,7 +410,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
           const Eigen::Vector3d toSensor = (point - worldFromBase.translation()).normalized();
           if (-normal.dot(toSensor) < 0.3) continue;
           if (!cost) cost.emplace(AngleResidual{ks.point, Eigen::Vector3d::Zero(), s.axis, cal.data(),
-                                                s.angle, baseModel, &tilt[s.axis]});
+                                                s.angle, baseModel, &tilt[s.axis]}, b->second, kf.pose);
           ids[i].push_back(problem.AddResidualBlock(&*cost, &loss, b->second.v, kf.pose.v));
           ++observations;
           // Only a base with a residual is in the problem: one whose samples all failed the
@@ -388,6 +419,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
         }
       }
       if (!ids[i].empty()) {
+        kfBlocks.push_back(kf.pose.v);
         problem.SetManifold(kf.pose.v, &poseManifold);
         ordering->AddElementToGroup(kf.pose.v, 0);
       }
@@ -418,41 +450,18 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
     if (kfRms) {
+      // Solve can return a different point from its last trial step.
+      rotations.PrepareForEvaluation(false, true);
       kfRms->assign(kfs.size(), -1);
       for (size_t i = 0; i < kfs.size(); ++i) {
         if (ids[i].empty()) continue;
         double sum = 0;
         for (auto id : ids[i]) {
           double cost = 0;
-          problem.EvaluateResidualBlock(id, false, &cost, nullptr, nullptr);
+          problem.EvaluateResidualBlockAssumingParametersUnchanged(id, false, &cost, nullptr, nullptr);
           sum += 2 * cost;  // cost = r²/2 (before loss)
         }
         (*kfRms)[i] = std::sqrt(sum / double(ids[i].size())) * kSigma;
-      }
-    }
-    // Covariance of the solved bases (tangent space), when computable.
-    if (summary.IsSolutionUsable()) {
-      std::vector<double*> kfBlocks, freeBases;
-      for (size_t i = 0; i < kfs.size(); ++i)
-        if (!ids[i].empty()) kfBlocks.push_back(kfs[i].pose.v);
-      for (uint32_t base : used)
-        if (base != in.origin && !problem.IsParameterBlockConstant(bases.at(base).v))
-          freeBases.push_back(bases.at(base).v);
-      std::vector<Eigen::Matrix<double, 6, 6>> covs;
-      const bool haveCov = BaseCovariances(problem, kfBlocks, freeBases, &covs);
-      for (uint32_t base : used) {
-        auto& sb = out.bases[base];
-        sb.worldFromBase = bases.at(base).Get();
-        if (base == in.origin || problem.IsParameterBlockConstant(bases.at(base).v)) continue;
-        const auto at = std::find(freeBases.begin(), freeBases.end(), bases.at(base).v) - freeBases.begin();
-        if (haveCov) {
-          const auto& c = covs[size_t(at)];  // tangent: [rotation(3), translation(3)]
-          sb.rotationVariance = 4 * c.diagonal().head<3>().sum();  // tangent δ is a half angle
-          sb.positionVariance = c.diagonal().tail<3>().sum();
-        } else {
-          sb.positionVariance = 1e-4;
-          sb.rotationVariance = 1e-4;
-        }
       }
     }
     out.observations = observations;
@@ -496,7 +505,6 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
           if (kfs[i].k->device == worst) { use[i] = 0; excluded[i] = 1; }
       }
       if (!out.excludedDevices.empty()) {
-        out.bases.clear();
         std::tie(ok, iterations) = solve(use, &rms);
         if (!ok) { out.summary = "solve failed after leaving a device out"; return out; }
       }
@@ -512,10 +520,34 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
   for (size_t i = 0; i < kfs.size(); ++i)
     if (!excluded[i] && rms[i] > limit) { use[i] = 0; ++rejected; }
   if (rejected) {
-    out.bases.clear();
     std::tie(ok, iterations) = solve(use, &rms);
     if (!ok) { out.summary = "solve failed after rejection"; return out; }
   }
+  // Rejection uses only the raw RMS. Evaluate the full Jacobian for base
+  // covariance once, on exactly the observations that survived the last fit.
+  std::vector<double*> freeBases;
+  std::vector<SolvedBase*> freeResults;
+  for (uint32_t base : used) {
+    auto& sb = out.bases[base];
+    auto& block = bases.at(base);
+    sb.worldFromBase = block.Get();
+    if (base == in.origin || lastProblem->IsParameterBlockConstant(block.v)) continue;
+    freeBases.push_back(block.v);
+    freeResults.push_back(&sb);
+  }
+  std::vector<Eigen::Matrix<double, 6, 6>> covs;
+  const bool haveCov = BaseCovariances(*lastProblem, kfBlocks, freeBases, &covs);
+  for (size_t i = 0; i < freeResults.size(); ++i) {
+    auto& sb = *freeResults[i];
+    if (haveCov) {
+      const auto& c = covs[i];  // tangent: [rotation(3), translation(3)]
+      sb.rotationVariance = 4 * c.diagonal().head<3>().sum();  // tangent δ is a half angle
+      sb.positionVariance = c.diagonal().tail<3>().sum();
+    } else {
+      sb.positionVariance = sb.rotationVariance = 1e-4;
+    }
+  }
+  lastProblem.reset();
   std::map<uint32_t, std::pair<int, int>> seenRejected;
   std::map<uint32_t, std::map<std::string, int>> rejectedBy;  // base -> device -> rejected keyframes
   std::map<uint32_t, std::set<std::string>> seenBy;           // base -> devices with a keyframe of it
@@ -537,6 +569,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
     const int baseModel = bm == in.baseModels.end() ? 1 : bm->second;
     Block knownBlock;
     knownBlock.Set(known);
+    knownBlock.PrepareRotation();
     const double* solvedV = bases.at(base).v;
     for (size_t i = 0; i < kfs.size(); ++i) {
       if (!use[i] || !kfs[i].k->settled) continue;
@@ -546,14 +579,14 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
       a[2] += 1;
       for (const auto& ks : s->second) {
         if (ks.sample.axis < 0 || ks.sample.axis > 1) continue;
-        const AngleCost cost(AngleResidual{ks.point, Eigen::Vector3d::Zero(), ks.sample.axis, cal.data(),
-                                          ks.sample.angle, baseModel, &tilt[ks.sample.axis]});
+        const AngleResidual sample{ks.point, Eigen::Vector3d::Zero(), ks.sample.axis, cal.data(),
+                                          ks.sample.angle, baseModel, &tilt[ks.sample.axis]};
         double r = 0;
         const double* p1[2] = {solvedV, kfs[i].pose.v};
-        cost.Evaluate(p1, &r, nullptr);
+        AngleCost(sample, bases.at(base), kfs[i].pose).Evaluate(p1, &r, nullptr);
         a[0] += std::min(r * r, kHuber * kHuber * 4);
         const double* p2[2] = {knownBlock.v, kfs[i].pose.v};
-        cost.Evaluate(p2, &r, nullptr);
+        AngleCost(sample, knownBlock, kfs[i].pose).Evaluate(p2, &r, nullptr);
         a[1] += std::min(r * r, kHuber * kHuber * 4);
       }
     }

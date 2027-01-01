@@ -2491,9 +2491,39 @@ TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
   EXPECT_LT((solved.translation() - worldFromB.translation()).norm(), 0.002) << out.summary;
   EXPECT_LT(Eigen::AngleAxisd(solved.rotation().transpose() * worldFromB.rotation()).angle(), 0.0005);
   EXPECT_LT(out.rms, 1e-4);
-  EXPECT_GT(out.bases.at(2).positionVariance, 0);
+  const auto& ref = out.bases.at(2);
+  EXPECT_EQ(ref.checkedDevices, 1);
+  EXPECT_EQ(ref.supportingDevices, 1);
+  // The fallback is 1e-4 even before inflation. This room constrains both
+  // quantities tightly enough to detect a missing covariance calculation.
+  EXPECT_GT(ref.positionVariance, 0);
+  EXPECT_GT(ref.rotationVariance, 0);
+  EXPECT_LT(ref.positionVariance, 1e-4);
+  EXPECT_LT(ref.rotationVariance, 1e-4);
   // The origin never moves.
   EXPECT_TRUE(out.bases.at(1).worldFromBase.isApprox(worldFromA));
+
+  // Give one extra keyframe contradictory hits at the same sensor. Its
+  // rejected observations must not make the final base look more certain.
+  auto bad = std::make_shared<Keyframe>(*in.keyframes.front());
+  for (auto& [base, samples] : bad->samples) {
+    const auto original = samples;
+    for (auto& hit : samples) hit.sample.angle += 0.02;
+    for (auto hit : original) {
+      hit.sample.angle -= 0.02;
+      samples.push_back(hit);
+    }
+  }
+  in.keyframes.push_back(bad);
+  const auto retry = SolveRoom(in);
+  ASSERT_TRUE(retry.ok) << retry.summary;
+  ASSERT_EQ(retry.keyframesRejected, out.keyframesRejected + 1);
+  ASSERT_EQ(retry.observations, out.observations);
+  const auto& after = retry.bases.at(2);
+  EXPECT_EQ(after.checkedDevices, ref.checkedDevices);
+  EXPECT_EQ(after.supportingDevices, ref.supportingDevices);
+  EXPECT_NEAR(after.positionVariance, ref.positionVariance, ref.positionVariance * 1e-3);
+  EXPECT_NEAR(after.rotationVariance, ref.rotationVariance, ref.rotationVariance * 1e-3);
 }
 
 }  // namespace

@@ -44,17 +44,20 @@ void AngleAxisRotate(const T aa[3], const T p[3], T out[3]) {
   }
 }
 
-// CStateTimestep (0x34bbb0): constant acceleration / angular velocity propagation.
+// The motion block ends before gravity tilt. Its transition is independent of
+// the calibration and base poses, so prediction only needs these derivatives.
+constexpr int kMotionSize = kGravTilt;
+
 template <typename T>
-void StateTimestep(const T* x, double dtPos, double dtRot, T* out) {
+void MotionTimestep(const T* x, double dtPos, double dtRot, T* out) {
   using std::cos;
   using std::sin;
   using std::sqrt;
-  for (int i = 0; i < kStateSize; i++) out[i] = x[i];
   for (int i = 0; i < 3; i++) {
     out[kPos + i] = (dtPos * 0.5 * x[kAcc + i] + x[kVel + i]) * dtPos + x[kPos + i];
     out[kVel + i] = dtPos * x[kAcc + i] + x[kVel + i];
     out[kAcc + i] = x[kAcc + i];
+    out[kOmega + i] = x[kOmega + i];
   }
   T wx = dtRot * x[13], wy = dtRot * x[14], wz = dtRot * x[15];
   T n2 = wx * wx + wy * wy + wz * wz;
@@ -72,6 +75,13 @@ void StateTimestep(const T* x, double dtPos, double dtRot, T* out) {
   out[10] = qw * wx + qx * c + (qy * wz - qz * wy);
   out[11] = qw * wy + qy * c + (qz * wx - qx * wz);
   out[12] = wz * qw + wy * qx + (c * qz - wx * qy);
+}
+
+// CStateTimestep (0x34bbb0): constant acceleration / angular velocity propagation.
+template <typename T>
+void StateTimestep(const T* x, double dtPos, double dtRot, T* out) {
+  MotionTimestep(x, dtPos, dtRot, out);
+  for (int i = kMotionSize; i < kStateSize; ++i) out[i] = x[i];
 }
 
 // CQuaternionNormalizer (0x349f60)
@@ -211,12 +221,10 @@ T SensorAngular(const T* x, double dt, const double sensor[3], int axis, const d
 // direction from the base to the sensor (positive when the sensor faces the base).
 // Note: the normal is rotated with the non-extrapolated orientation.
 template <typename T>
-T SensorNormalCosAngle(const T* x, double dt, const double sensor[3], const double normal[3], int altIdx) {
+T SensorFacing(const T* x, const T p[3], const double normal[3], int altIdx) {
   using std::sqrt;
   using std::cos;
   using std::sin;
-  T p[3];
-  SensorInBase(x, dt, sensor, altIdx, p);
   T w = x[9], qx = x[10], qy = x[11], qz = x[12];
   if (altIdx >= 0) {
     // 0x34c2b0: normal rotated by q_alt ⊗ q_obj.
@@ -240,6 +248,13 @@ T SensorNormalCosAngle(const T* x, double dt, const double sensor[3], const doub
   T c = (nx2 - qy * qy) * normal[2] + normal[1] * (qy * qz + w * qx) + normal[0] * (qx * qz - w * qy);
   const T n0 = a + a + normal[0], n1 = b + b + normal[1], n2 = c + c + normal[2];
   return -((n0 * p[0] + p[1] * n1 + p[2] * n2) * (1.0 / sqrt(p[1] * p[1] + p[0] * p[0] + p[2] * p[2])));
+}
+
+template <typename T>
+T SensorNormalCosAngle(const T* x, double dt, const double sensor[3], const double normal[3], int altIdx) {
+  T p[3];
+  SensorInBase(x, dt, sensor, altIdx, p);
+  return SensorFacing(x, p, normal, altIdx);
 }
 
 }  // namespace lh::direct

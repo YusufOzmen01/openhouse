@@ -15,26 +15,6 @@ namespace lh {
 namespace {
 using namespace direct;
 
-// Each instrument computes all three components together. Emit just the axes
-// retained by the saturation checks, in measurement order.
-struct ImuAxes {
-  int kind;
-  int count = 0;
-  int axes[3] = {};
-
-  template <typename T>
-  void operator()(const T* x, T* out) const {
-    T predicted[3];
-    if (kind == 0) ImuGyro(x, predicted);
-    else ImuAccel(x, predicted);
-    for (int i = 0; i < count; ++i) out[i] = predicted[axes[i]];
-  }
-};
-
-Residual Normalizer() {
-  return {1, [](const double* x, double* out) { out[0] = QuaternionNormalizer(x); },
-          [](const Jet* x, Jet* out) { out[0] = QuaternionNormalizer(x); }};
-}
 Eigen::Isometry3d SolverPose(const solver::Pose& p) {
   Eigen::Isometry3d t = Eigen::Isometry3d::Identity();
   t.translation() = Eigen::Vector3d(p.p.data());
@@ -154,10 +134,8 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
   // off. Reacquired from the light instead (HealthCheck).
   if (dt > kImuGapReset && filter_.updateCount >= 101) imuGap_ = std::max(imuGap_, dt);
   if (!(0 <= dt && dt <= 0.25)) return false;
-  auto& residuals = imuResiduals_;
-  residuals.clear();
-  residuals.reserve(3);
   // Three axes per instrument plus the quaternion normalizer.
+  std::array<Jet, 7> rows;
   std::array<double, 7> measurements, variances;
   int m = 0;
   filter_.ComputeProcessNoise(dt);
@@ -190,6 +168,7 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
       for (int i = 3; i < 9; ++i) filter_.P(i, i) += i < 6 ? kClipLetGo * kClipLetGo : 100 * kClipLetGo * kClipLetGo;
   }
   filter_.Predict(dt, dt);
+  LinearizeImu(filter_.xLin, rows.data(), rows.data() + 3);
   // Not stock: a saturated axis still says the true value is at least its reading
   // (the range limit), that way. Stock drops it, and the filter, left to the light
   // alone, believed spins of 4500 deg/s (testswing: 27 % of samples saturated).
@@ -198,7 +177,6 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
   double predicted[2][3] = {};
   if (sample.saturated && !stockSat) { ImuGyro(filter_.xLin, predicted[0]); ImuAccel(filter_.xLin, predicted[1]); }
   for (int kind = 0; kind < 2; ++kind) {
-    ImuAxes active{kind};
     for (int axis = 0; axis < 3; ++axis) {
       const int bit = kind == 0 ? axis + 3 : axis;
       bool bound = false;
@@ -208,12 +186,13 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
         if (limit == 0 || predicted[kind][axis] * (limit > 0 ? 1 : -1) >= std::fabs(limit)) continue;
         bound = true;
       }
-      active.axes[active.count++] = axis;
+      // Compact accepted axes in place, always towards lower indices.
+      const int source = 3 * kind + axis;
+      if (m != source) rows[m] = rows[source];
       measurements[m] = kind == 0 ? sample.gyro[size_t(axis)] : sample.accel[size_t(axis)];
       variances[m] = bound ? (kind == 0 ? 0.25 : 4.0) : kind == 0 ? 1.6e-5 : (axis == 2 ? 0.003 : 0.0015) * vibrationAccelScale_;
       ++m;
     }
-    if (active.count) residuals.push_back({active.count, active, active});
   }
   if (sample.saturated) filter_.flags |= 0x400;
   {
@@ -256,14 +235,14 @@ bool LighthouseDirect::ImuUpdate(const ImuSample& sample) {
     vibrationAccelScale_ = vibrating ? kVibrationAccelScale : 1.0;
     filter_.holdSlowStates = swing_ && sample.time < violentUntil_;
   }
-  residuals.push_back(Normalizer());
+  rows[m] = LinearizeNormalizer(filter_.xLin);
   measurements[m] = 0; variances[m] = 1e-8;
   ++m;
   Mat& R = imuNoise_;
   R.setZero(m, m);
   for (int i = 0; i < m; ++i) R(i, i) = variances[i];
   filter_.imuUpdate = true;
-  const bool updated = filter_.Update(residuals, R, Eigen::Map<Vec>(measurements.data(), m));
+  const bool updated = filter_.UpdateLinearized(std::span(rows).first(m), R, Eigen::Map<Vec>(measurements.data(), m));
   filter_.imuUpdate = false;
   if (!updated) return false;
   // Not stock: blind, the velocity is capped and fades. An IMU clipped by a hard swing (a Vive
@@ -539,7 +518,7 @@ bool LighthouseDirect::Bootstrap(const OpticalFrame& frame, const BaseConfig& ba
 // steadiness is all from taking the offset out: still jitter 0.25, 0.23, 0.23 mm (3.0 tracker,
 // Knuckles) to 0.16, 0.11, 0.12 with both, 0.17, 0.12, 0.12 without the shared scatter, 0.24, 0.22, 0.21
 // with it alone.
-void LighthouseDirect::FollowRotorWobble(uint32_t serial, double time, const std::vector<Residual>& residuals,
+void LighthouseDirect::FollowRotorWobble(uint32_t serial, double time, const std::vector<Jet>& predictions,
                                          const std::vector<bool>& sorted, bool referenced, std::vector<double>* z, const Mat& R) {
   std::vector<int> rows;
   for (size_t i = 0; i < sorted.size(); ++i)
@@ -555,15 +534,10 @@ void LighthouseDirect::FollowRotorWobble(uint32_t serial, double time, const std
   RotorWobble& wobble = wobbles_[serial];
   wobble.Predict(time, wobbleSpread_, wobbleMemory_);
   const int n = filter_.n;
-  Jet state[kStateSize];
-  for (int i = 0; i < kStateSize; ++i) state[i] = Jet(filter_.xLin[i], i);
   std::vector<double> off(rows.size());
-  std::vector<Eigen::RowVectorXd> jacobian(rows.size());
   for (size_t k = 0; k < rows.size(); ++k) {
-    Jet predicted;
-    residuals[size_t(rows[k])].evalJet(state, &predicted);
-    off[k] = (*z)[size_t(rows[k])] - predicted.a;
-    jacobian[k] = predicted.v.head(n).transpose();
+    const size_t i = size_t(rows[k]);
+    off[k] = (*z)[i] - predictions[i].a;
   }
   const std::vector<size_t> common = direct::HitsInCommon(off);
   if (!common.empty()) {
@@ -571,7 +545,7 @@ void LighthouseDirect::FollowRotorWobble(uint32_t serial, double time, const std
     double sum = 0, scatter = 0;
     for (const size_t k : common) {
       sum += off[k];
-      mean += jacobian[k];
+      mean += predictions[size_t(rows[k])].v.head(n).transpose();
       scatter += R(rows[k], rows[k]);
     }
     const double used = double(common.size());
@@ -595,16 +569,16 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
   const double dt = std::min(0.25, time - time_);
   filter_.ComputeProcessNoise(dt); filter_.Predict(dt, dt);
   const int alt = slot == 0 ? -1 : kAltBaseIndex[slot - 1];
-  std::vector<Residual> residuals;
+  const OpticalLinearization optical(filter_.xLin, alt);
+  auto& predictions = opticalPredictions_;
+  predictions.clear();
   std::vector<double> z, facing;
   std::vector<bool> sorted;
-  residuals.reserve(samples.size() + 1);
+  predictions.reserve(samples.size() + 1);
   z.reserve(samples.size() + 1);
   facing.reserve(samples.size());
   sorted.reserve(samples.size());
   bool referenced = false;  // FollowRotorWobble
-  // These callbacks run synchronously below. Borrow the model and calibration
-  // arrays for the frame instead of copying them into every residual.
   const double* cal = base.cal.data();
   const int baseModel = base.model;
   for (const auto& s : samples) {
@@ -617,10 +591,8 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
     // LH2: a point outside the plane model's domain has no prediction; skip it.
     if (baseModel != 1 && !std::isfinite(SensorAngular(filter_.xLin, offset, point, axis, cal, alt, baseModel)))
       continue;
-    const auto angular = [=](const auto* x, auto* r) {
-      r[0] = SensorAngular(x, offset, point, axis, cal, alt, baseModel);
-    };
-    residuals.push_back({1, angular, angular});
+    // Wobble adjusts the observation only. The EKF uses this same prediction.
+    predictions.push_back(optical.Angle(offset, point, axis, cal, baseModel));
     z.push_back(s.angle); facing.push_back(cos);
     sorted.push_back((s.flags2 & kSampleSorted) != 0);
     referenced |= (s.flags2 & kSampleReferenced) != 0;
@@ -629,7 +601,7 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
   // still returns PredictTo's result (true); x, P and time are left untouched.
   if (z.empty()) return true;
   const int hits = int(z.size());
-  residuals.push_back(Normalizer()); z.push_back(0);
+  predictions.push_back(LinearizeNormalizer(filter_.xLin)); z.push_back(0);
   const int m = int(z.size());
   Mat R = Mat::Zero(m, m);
   R.topLeftCorner(hits, hits).setConstant(1.579136704174297e-10);
@@ -658,7 +630,7 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
     }
   }
   R(m - 1, m - 1) = 1e-8;
-  if (wobbleSpread_ > 0) FollowRotorWobble(base.serial, time, residuals, sorted, referenced, &z, R);
+  if (wobbleSpread_ > 0) FollowRotorWobble(base.serial, time, predictions, sorted, referenced, &z, R);
   // Not stock: right after a reseed (reacquired with a carried calibration, so already
   // at 201 updates) the other bases' light isn't frame-gated: it is what corrects the
   // new pose, and gated, the device tracked from one base on a pose the others never fit
@@ -686,7 +658,7 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
   const double sinceLight = time - lastOpticalTime_;
   if (sinceLight > kGapGateAfter) filter_.frameRejectMove = std::max(filter_.frameRejectMove, DirectFilter::kFrameRejectMove + kGapGateGrowth * sinceLight);
   const uint64_t gatedBefore = filter_.gatedRows;
-  const bool ok = filter_.Update(residuals, R, Eigen::Map<Vec>(z.data(), m), true);
+  const bool ok = filter_.UpdateLinearized(predictions, R, Eigen::Map<Vec>(z.data(), m), true);
   filter_.frameGateOff = false;
   if (!ok) {
     if (recovery) recovery->rejectedRows = hits - int(filter_.gatedRows - gatedBefore);
@@ -902,16 +874,17 @@ int LighthouseDirect::ExpectedHits(int sensor, double t, ExpectedHit* out) const
     if (base == bases_.end()) continue;
     const int alt = slot == 0 ? -1 : kAltBaseIndex[slot - 1];
     const auto& config = base->second.config;
-    const double facing = SensorNormalCosAngle(expectedState_, dt, point.data(), normal.data(), alt);
+    // Both axes, the distance and the facing test use the same extrapolated point.
     double inBase[3];
     SensorInBase(expectedState_, dt, point.data(), alt, inBase);
+    const double facing = SensorFacing(expectedState_, inBase, normal.data(), alt);
     const double distance = std::max(0.3, Eigen::Vector3d(inBase).norm());
     for (int axis = 0; axis < 2; ++axis) {
       ExpectedHit& e = out[n++];
       e.base = slots_[slot];
       e.lh2 = config.model != 1;
       e.axis = axis;
-      e.angle = SensorAngular(expectedState_, dt, point.data(), axis, config.cal.data(), alt, config.model);
+      e.angle = model::BaseAngle(config.model, axis, inBase[0], inBase[1], inBase[2], config.cal.data());
       e.facing = facing > 0 && std::isfinite(e.angle);
       e.window = std::min(kMostWindow, adrift / distance);
     }

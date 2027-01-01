@@ -15,6 +15,7 @@
 
 #include <Eigen/Dense>
 #include <functional>
+#include <span>
 #include <vector>
 
 #include "lh/angles.hpp"
@@ -25,6 +26,22 @@ namespace lh::direct {
 using Vec = Eigen::VectorXd;
 using Mat = Eigen::MatrixXd;
 using Jet = ceres::Jet<double, kStateSize>;
+
+// Differentiate only the states read by each sensor, then restore the full
+// column layout for the EKF. Widths are rounded up to groups of four doubles.
+class OpticalLinearization {
+ public:
+  OpticalLinearization(const double* x, int alt);
+  Jet Angle(double dt, const double* point, int axis, const double* cal, int model) const;
+
+ private:
+  using Local = ceres::Jet<double, 24>;
+  Local state_[kMotionSize + 6];
+  int alt_;
+};
+
+void LinearizeImu(const double* x, Jet gyro[3], Jet accel[3]);
+Jet LinearizeNormalizer(const double* x);
 
 // A residual block: m residuals as a function of the full state (templated twice).
 struct Residual {
@@ -146,6 +163,9 @@ class DirectFilter {
   void Predict(double dtPos, double dtRot);    // 0x366610 (uses current Q)
   // 0x36cae0. Returns false if rejected (flags |= 0x200).
   bool Update(const std::vector<Residual>& res, const Mat& R, Eigen::Ref<const Vec> z, bool gate = false);
+  // Rows already differentiated at xLin. The trailing normalizer is never gated.
+  bool UpdateLinearized(std::span<const Jet> rows, const Mat& R, Eigen::Ref<const Vec> z,
+                        bool gate = false, int normalizers = 1);
   bool RejectCorrection(const Vec& dx);  // 0x34f570 (records lastRejectReason)
   // Runtime safety check for reusing IMU calibration after a tracking reset.
   // Does not change the verified EKF update/rejection maths.
@@ -160,7 +180,7 @@ class DirectFilter {
     Eigen::LDLT<Mat> ldlt;
   };
   UpdateScratch imuScratch_, opticalScratch_;
-  Mat predictedRows_;
+  Mat stateScratch_;  // n x n, F P during prediction and I - K H during correction
   Vec correction_;
   std::vector<Jet> outputs_;
   std::vector<int> keptRows_;

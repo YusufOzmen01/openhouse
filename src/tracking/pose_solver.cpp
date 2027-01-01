@@ -24,7 +24,8 @@ constexpr double kStopTol = 1e-8;                // 0x1a99c0
 constexpr double kSpread = 0.0085;               // 0x1a9748
 constexpr double kMultiStartNoise = 2.5 * 0.0001884955592153876;
 
-using Jet7 = ceres::Jet<double, 7>;
+// Seven pose parameters. Pad the derivatives to two AVX vectors.
+using PoseJet = ceres::Jet<double, 8>;
 
 double Wrap(double r) {
   // 0x3a2220
@@ -244,9 +245,9 @@ Result Solve(const TrackedObjectModel& obj, const BaseConfig& base, std::vector<
       converged = false;
     }
     // Residuals and Jacobian.
-    Jet7 xj[7];
-    for (int i = 0; i < 7; i++) xj[i] = Jet7(x[i], i);
-    std::vector<Jet7> h;
+    PoseJet xj[7];
+    for (int i = 0; i < 7; i++) xj[i] = PoseJet(x[i], i);
+    std::vector<PoseJet> h;
     pr.Eval(xj, &h);
     Eigen::MatrixXd J(pr.N, 7);
     Eigen::VectorXd r(pr.N);
