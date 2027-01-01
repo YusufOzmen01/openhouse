@@ -679,7 +679,8 @@ if(LH_BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
         $<TARGET_FILE:lh_capture_fixture> live)
       add_test(NAME openvr_replay_reports COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/tests/openvr/replay_reports.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:driver_lighthouse>)
+        ${CMAKE_SOURCE_DIR}/tests/openvr/replay_reports.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:driver_lighthouse>
+        ${CMAKE_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw)
       set_tests_properties(openvr_replay_reports PROPERTIES TIMEOUT 30)
       add_test(NAME openvr_tracker_commands COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_SOURCE_DIR}/tests/openvr/tracker_commands.py $<TARGET_FILE:lh_openvr_host_test>

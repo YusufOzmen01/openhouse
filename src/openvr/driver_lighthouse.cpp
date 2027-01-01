@@ -2981,7 +2981,8 @@ class Provider : public IServerTrackedDeviceProvider {
         return true;
       }, [this, serial, role] {
         ApplyTuning(false);
-        if (role.empty() && !roleSources_.count(serial) && !detection_) detection_.emplace().start = session_->HostNow();
+        if (role.empty() && !roleSources_.count(serial) && !detection_ && !session_->Finished())
+          detection_.emplace().start = session_->HostNow();
       });
     }
     if (cmd == "pair") {
