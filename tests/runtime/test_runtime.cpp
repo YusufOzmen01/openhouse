@@ -1757,7 +1757,7 @@ class SupportedPoseRecovery : public testing::Test {
       Feed(2, 10.02 + i * 0.02, sensors);
     }
   }
-  void CheckLateRelease(int start, int sign = 0, double z = 0) {
+  void CheckLateRelease(int start, int sign = 0, double z = 0, bool gap = false) {
     tracker->SetSmoothing(.005, .005);
     DeviceTrackerTestAccess::UpdateOutput(*tracker);
     ExpectRecovery();
@@ -1772,7 +1772,13 @@ class SupportedPoseRecovery : public testing::Test {
       const int up = (i >= 100) + (i >= 108) + (i >= 116);
       const int down = start ? 0 : (i >= 127) + (i >= 135) + (i >= 143);
       const double shift = .018 * (up - down);
-      seed.time = 10.204 + .004 * i;
+      const double now = 10.204 + .004 * i + (gap && i >= 127 ? .048 : 0.);
+      seed.time = now;
+      if (gap && i >= 126 && i <= 128) {
+        // Optical time advances but prediction stops at the 52 ms IMU gap.
+        seed.time = std::array{10.705, 10.706, 10.728}[i - 126];
+        DeviceTrackerTestAccess::Core(*tracker).OnImu({now, {0, 9.80665, 0}});
+      }
       seed.baseFromImu.translation() = held.worldFromImu.translation() + shift * axis;
       if (sign) {
         seed.baseFromImu.translation() = held.worldFromImu.translation() + .018 * up * axis;
@@ -1782,8 +1788,11 @@ class SupportedPoseRecovery : public testing::Test {
       }
       ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
       DeviceTrackerTestAccess::Still(*tracker, start && i >= start && i <= start + 4);
-      DeviceTrackerTestAccess::Now(*tracker, seed.time);
+      DeviceTrackerTestAccess::Now(*tracker, now);
       DeviceTrackerTestAccess::UpdateOutput(*tracker);
+      if (gap && (i == 127 || i == 128)) {
+        EXPECT_NEAR(tracker->Output().deviceTime, i == 127 ? 10.708 : 10.764, 1e-9);
+      }
       const auto& pose = tracker->Output().worldFromImu;
       const Eigen::Vector3d delta = pose.translation() - held.worldFromImu.translation();
       if (sign) {
@@ -2064,6 +2073,8 @@ TEST_F(SupportedPoseRecovery, LongHoldReleasesOnlyTheRemainingDisplacement) {
   }
 }
 
+TEST_F(SupportedPoseRecovery, ResidualGlideAcrossImuGap) { CheckLateRelease(0, 1, .0082, true); }
+TEST_F(SupportedPoseRecovery, MirroredResidualGlideAcrossImuGap) { CheckLateRelease(0, -1, .0082, true); }
 TEST_F(SupportedPoseRecovery, AcuteReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .0082); }
 TEST_F(SupportedPoseRecovery, MirroredAcuteReversalDoesNotOvershoot) { CheckLateRelease(0, -1, .0082); }
 TEST_F(SupportedPoseRecovery, ObtuseReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .0078); }

@@ -1268,6 +1268,10 @@ void DeviceTracker::UpdateOutput() {
   }
   constexpr double kMicroJumpP = 1e-5, kMicroJumpQ = 5e-6;
   constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.25, kHandoverGlideFor = 0.5;
+  const auto gliding = [&] {
+    return Now() - handedOverAt_ < kHandoverGlideFor || handoverP_.norm() > kMicroJumpP ||
+           handoverQ_.vec().norm() > .5 * kMicroJumpQ;
+  };
   const Eigen::Vector3d p = raw.worldFromImu.translation();
   const Eigen::Quaterniond q(raw.worldFromImu.rotation());
   if (!haveSmooth_) {
@@ -1296,8 +1300,8 @@ void DeviceTracker::UpdateOutput() {
       offsetP_.setZero();
       offsetQ_.setIdentity();
     }
-    // A delayed bootstrap may predate the displayed hold. Retain filterTime for freshness.
-    const bool delayed = (returning || Now() - handedOverAt_ < kHandoverGlideFor) && Now() >= lastSmoothAt_ &&
+    // A delayed bootstrap or an IMU gap can leave pose time unchanged during a glide.
+    const bool delayed = (returning || gliding()) && Now() >= lastSmoothAt_ &&
                          raw.deviceTime <= lastRaw_.deviceTime && lastRaw_.deviceTime - raw.deviceTime < 0.25;
     if (delayed) raw.deviceTime = lastRaw_.deviceTime;
     const double dt = raw.deviceTime - lastRaw_.deviceTime;
@@ -1376,8 +1380,7 @@ void DeviceTracker::UpdateOutput() {
   Eigen::Vector3d outP = p + offsetP_ + handoverP_;
   Eigen::Quaterniond outQ = (handoverQ_ * offsetQ_ * q).normalized();
   // A hold replaces the displayed offset. Release it on the same glide as light corrections.
-  const bool switching = handoverHold_ || Now() - handedOverAt_ < kHandoverGlideFor ||
-                         handoverP_.norm() > kMicroJumpP || handoverQ_.vec().norm() > .5 * kMicroJumpQ;
+  const bool switching = handoverHold_ || gliding();
   handoverHold_ = false;
   const auto holdPosition = [&](const Eigen::Vector3d& shown) {
     handoverHold_ = switching;
