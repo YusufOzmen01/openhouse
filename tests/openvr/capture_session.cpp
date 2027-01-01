@@ -29,7 +29,7 @@ class CaptureSession final : public DriverSession {
     return true;
   }
   // Simulate a failed completion even though a readable file exists.
-  bool FinishRecording() override { return writer_.Drain(2) && writer_.Healthy() && ++stopped_ != 1; }
+  bool FinishRecording() override { return writer_.Drain() && writer_.Healthy() && ++stopped_ != 1; }
   std::vector<SessionEvent> PollEvents() override { return {}; }
   void SetDeviceEnabled(const std::string&, bool) override {}
   void SetDeviceImuDisabled(const std::string&, bool) override {}
@@ -50,5 +50,5 @@ class CaptureSession final : public DriverSession {
 };
 }  // namespace
 
-std::unique_ptr<DriverSession> DriverSession::Create(const SessionOptions&) { return std::make_unique<CaptureSession>(); }
+std::unique_ptr<DriverSession> DriverSession::Create(const SessionOptions&, SettingsReader) { return std::make_unique<CaptureSession>(); }
 }  // namespace lh::runtime

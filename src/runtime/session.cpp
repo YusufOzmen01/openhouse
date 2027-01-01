@@ -1,6 +1,6 @@
 // lh::Session implementation: transport -> per-device trackers + shared room map.
 #include "runtime/driver_session.hpp"
-#include "platform/platform.hpp"
+#include "platform/settings_file.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 #include "common/doorman_channel_settings.hpp"
 #include "device_role.hpp"
@@ -204,7 +205,8 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
     std::lock_guard lock(mutex_);
     Emit(SessionEventType::Log, "", text, level);
   }
-  explicit SessionImpl(SessionOptions options) : options_(std::move(options)) {
+  explicit SessionImpl(SessionOptions options, SettingsReader reader = {})
+      : options_(std::move(options)), settingsReader_(std::move(reader)) {
     air_ = AirExperiment::FromEnv({
         [this](const DeviceId& id, const ImuSample& s) { airForward_ = true; OnImu(id, s); airForward_ = false; },
         [this](const DeviceId& id, const Lh2BeamWord& w) { airForward_ = true; OnLh2BeamWord(id, w); airForward_ = false; },
@@ -476,7 +478,8 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   void ApplyModelScale(const DeviceId& id, const std::string& resourceRoot, TrackedObjectModel* model);
   std::vector<ScaleReference> scaleRefs_;
   std::set<std::string> scaleRoots_;
-  void SaveSettings();
+  std::mutex deviceSettingsMutex_;  // serialize standalone edits without blocking the pose lock
+  bool SaveDeviceSetting(const char* key, const std::string& serial, bool enabled);
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
   void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) override;
   void SetDeviceHoldCovered(const std::string& serial, bool hold) override;
@@ -591,6 +594,7 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   double HostTime(const Device& d, double deviceTime) const { return deviceTime + d.clockOffset; }
 
   SessionOptions options_;
+  SettingsReader settingsReader_;
   mutable std::mutex mutex_;
   std::map<DeviceId, Device> devices_;
   std::map<uint32_t, SessionBase> bases_;
@@ -2633,10 +2637,13 @@ void SessionImpl::ApplyLearnedImu(const DeviceId& id, const std::string& config,
 
 void SessionImpl::LoadSettings() {
   if (settingsPath_.empty()) return;
-  std::ifstream in(platform::FsPath(settingsPath_));
-  if (!in) return;
   try {
-    const json j = json::parse(in);
+    const auto file = settingsReader_ ? settingsReader_(settingsPath_) : platform::ReadSettingsFile(settingsPath_);
+    if (!file) {
+      Emit(SessionEventType::Log, "", "cannot read settings " + settingsPath_, LogLevel::Warn);
+      return;
+    }
+    const auto& j = *file;
     if (j.contains("controllers")) {
       const auto& controllers = j.at("controllers");
       if (!controllers.is_object()) throw std::runtime_error("controllers must be an object");
@@ -2822,36 +2829,23 @@ void SessionImpl::SetMixedLight(const MixedLightOptions& options) {
     for (auto& [id, d] : devices_) StartMixedLight(d);
 }
 
-void SessionImpl::SaveSettings() {
-  if (settingsPath_.empty()) return;
+bool SessionImpl::SaveDeviceSetting(const char* key, const std::string& serial, bool enabled) {
+  if (settingsReader_ || settingsPath_.empty()) return true;
   try {
-    json j = json::object();
-    {
-      std::ifstream in(platform::FsPath(settingsPath_));
-      if (in) j = json::parse(in);
-    }
-    j["disabledDevices"] = std::vector<std::string>(disabled_.begin(), disabled_.end());
-    if (!disableImuDevices_.empty() || j.contains("disableImuDevices"))
-      j["disableImuDevices"] = std::vector<std::string>(disableImuDevices_.begin(), disableImuDevices_.end());
-    if (!holdCoveredExcept_.empty() || j.contains("holdCoveredExcept"))
-      j["holdCoveredExcept"] = std::vector<std::string>(holdCoveredExcept_.begin(), holdCoveredExcept_.end());
-    const std::filesystem::path target(settingsPath_);
-    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
-    const std::string temp = settingsPath_ + ".tmp";
-    {
-      std::ofstream out(platform::FsPath(temp));
-      out << j.dump(2) << "\n";
-      out.close();
-      // A failed write must not replace the good file: its controllers and roles were lost.
-      if (!out) throw std::runtime_error("cannot write " + temp);
-    }
-    platform::ReplaceFile(temp, target);
+    platform::EditSettingsFile(settingsPath_, [&](auto& settings) {
+      return platform::SetDevicePreference(settings, key, serial, enabled);
+    });
+    return true;
   } catch (const std::exception& e) {
+    std::lock_guard lock(mutex_);
     Emit(SessionEventType::Log, "", "saving settings " + settingsPath_ + ": " + e.what());
+    return false;
   }
 }
 
 void SessionImpl::SetDeviceImuDisabled(const std::string& serial, bool disabled) {
+  std::lock_guard edit(deviceSettingsMutex_);
+  if (!SaveDeviceSetting("disableImuDevices", serial, !disabled)) return;
   std::lock_guard lock(mutex_);
   if ((disableImuDevices_.count(serial) > 0) == disabled) return;
   if (disabled) disableImuDevices_.insert(serial);
@@ -2863,20 +2857,22 @@ void SessionImpl::SetDeviceImuDisabled(const std::string& serial, bool disabled)
     found->second.lastState = TrackingState::Disconnected;
   }
   Emit(SessionEventType::Log, serial, serial + (disabled ? ": IMU disabled (optical-only)" : ": IMU enabled"), LogLevel::Info);
-  SaveSettings();
 }
 
 void SessionImpl::SetDeviceHoldCovered(const std::string& serial, bool hold) {
+  std::lock_guard edit(deviceSettingsMutex_);
+  if (!SaveDeviceSetting("holdCoveredExcept", serial, hold)) return;
   std::lock_guard lock(mutex_);
   if (!holdCoveredExcept_.count(serial) == hold) return;
   if (hold) holdCoveredExcept_.erase(serial);
   else holdCoveredExcept_.insert(serial);
   if (auto found = devices_.find(serial); found != devices_.end() && found->second.tracker) ApplyHold(found->second);
   Emit(SessionEventType::Log, serial, serial + (hold ? ": kept when covered" : ": not kept when covered"), LogLevel::Info);
-  SaveSettings();
 }
 
 void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
+  std::lock_guard edit(deviceSettingsMutex_);
+  if (!SaveDeviceSetting("disabledDevices", serial, enabled)) return;
   std::lock_guard lock(mutex_);
   if (Enabled(serial) == enabled) return;
   if (enabled) disabled_.erase(serial);
@@ -2910,7 +2906,6 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
     d.lastState = TrackingState::Disconnected;
   }
   Emit(SessionEventType::DeviceEnabledChanged, serial, serial + (enabled ? " enabled" : " disabled"));
-  SaveSettings();
 }
 
 void SessionImpl::ResetRoom() {
@@ -2993,14 +2988,14 @@ bool SessionImpl::SaveRoom(std::string* error) {
   return SaveRoomNow(error);
 }
 
-std::unique_ptr<DriverSession> DriverSession::Create(const SessionOptions& options) {
-  return std::make_unique<SessionImpl>(options);
+std::unique_ptr<DriverSession> DriverSession::Create(const SessionOptions& options, SettingsReader reader) {
+  return std::make_unique<SessionImpl>(options, std::move(reader));
 }
 
 }  // namespace runtime
 
 std::unique_ptr<Session> Session::Create(const SessionOptions& options) {
-  return runtime::DriverSession::Create(options);
+  return runtime::DriverSession::Create(options, {});
 }
 
 }  // namespace lh

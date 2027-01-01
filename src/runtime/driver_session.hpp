@@ -1,13 +1,17 @@
 #pragma once
 #include "lh/session.hpp"
+#include <functional>
+#include <optional>
+#include <nlohmann/json.hpp>
 
 namespace lh::runtime {
 
-// Keep the checked result private to the driver without changing Session's virtual interface.
+// The driver owns device edits and supplies the same baseline it uses for other preferences.
 class DriverSession : public Session {
  public:
+  using SettingsReader = std::function<std::optional<nlohmann::json>(const std::string&)>;
   virtual bool FinishRecording() = 0;
-  static std::unique_ptr<DriverSession> Create(const SessionOptions&);
+  static std::unique_ptr<DriverSession> Create(const SessionOptions&, SettingsReader);
 };
 
 }  // namespace lh::runtime

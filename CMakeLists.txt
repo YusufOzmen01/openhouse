@@ -651,6 +651,9 @@ if(LH_BUILD_TESTS)
       add_test(NAME openvr_recording COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_SOURCE_DIR}/tests/openvr/recording.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:lh_capture_fixture>)
       set_tests_properties(openvr_recording PROPERTIES TIMEOUT 30)
+      add_test(NAME openvr_settings_commands COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:driver_lighthouse> ${CMAKE_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw)
     endif()
   endif()
   add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp)

@@ -282,7 +282,6 @@ Ui::Ui() : driver_(lh::telemetry::kDefaultPort) {
           : p == "timing" ? Page::Timing : p == "repeater" ? Page::Repeater : p == "firmware" ? Page::Firmware
           : p == "testing" ? Page::Testing : p == "about" ? Page::About : Page::Overview;
   }
-  channelPolicy_ = lh::doorman_channels::LoadPolicyFromSettings();
 }
 
 Ui::~Ui() {
@@ -1721,8 +1720,10 @@ uint16_t Ui::AllowedMaskFor(const std::string& serial) const {
 }
 
 void Ui::ApplyChannelPolicy(const std::string& note) {
+  if (!policyLoaded_) return;
   std::string err;
   if (!lh::doorman_channels::SavePolicyToSettings(channelPolicy_, &err)) {
+    policyLoaded_ = false;
     Toast(lh::i18n::Fmt(TR("Couldn't save settings.json: %s"), err.c_str()), true);
     return;
   }
@@ -1760,8 +1761,17 @@ void Ui::ApplyChannelPolicy(const std::string& note) {
 
 void Ui::Channels(const DongleState& d) {
   Title(TR("Channels"), lh::ui::Icon::Channels);
+  if (!policyLoaded_ && now_ >= nextPolicyRead_) {
+    if (auto policy = lh::doorman_channels::LoadPolicyFromSettings()) {
+      channelPolicy_ = std::move(*policy);
+      policyLoaded_ = true;
+    } else {
+      nextPolicyRead_ = now_ + 1;
+    }
+  }
+  if (!policyLoaded_) ImGui::TextColored(kWarn, "settings.json  %s", TR("Reading..."));
   const int minCh = (d.firmware > 0 && d.firmware < 0x0030) ? 8 : lh::doorman_channels::kMinHomeChannels;
-  const bool homeSupported = d.firmware == 0 || d.firmware >= 0x002F;
+  const bool canEditHome = policyLoaded_ && (d.firmware == 0 || d.firmware >= 0x002F);
   const bool tuningSupported = d.firmware >= 0x0034;
 
   const auto ruleIt = channelPolicy_.dongles.find(d.serial);
@@ -1809,7 +1819,7 @@ void Ui::Channels(const DongleState& d) {
 
   // Mode bar: Auto (global) vs Manual Blacklist / Whitelist
   {
-    ImGui::BeginDisabled(!homeSupported);
+    ImGui::BeginDisabled(!canEditHome);
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled(TR("Mode:"));
     ImGui::SameLine();
@@ -1845,7 +1855,7 @@ void Ui::Channels(const DongleState& d) {
       }
     }
     ImGui::EndDisabled();
-    if (!homeSupported) {
+    if (policyLoaded_ && !canEditHome) {
       ImGui::TextColored(kWarn, TR("Firmware 0x%04X can't restrict channels: update it"), d.firmware);
     }
   }
@@ -1874,7 +1884,7 @@ void Ui::Channels(const DongleState& d) {
       ImGui::SetCursorScreenPos(ImVec2(p.x + k * bw, p.y));
       char btnId[24];
       std::snprintf(btnId, sizeof btnId, "##hop_%d", k);
-      const bool clicked = ImGui::InvisibleButton(btnId, ImVec2(bw, h)) && homeSupported;
+      const bool clicked = ImGui::InvisibleButton(btnId, ImVec2(bw, h)) && canEditHome;
       const bool hovered = ImGui::IsItemHovered();
       if (hovered) dl->AddRectFilled(ImVec2(p.x + k * bw + 1, p.y + 1), ImVec2(p.x + (k + 1) * bw - 1, p.y + h - 1),
                                      U32(kInfo, 0.10f), 3);
@@ -1935,7 +1945,7 @@ void Ui::Channels(const DongleState& d) {
           tip += lh::i18n::Fmt(TR("\nDongle RF: %s (peak %d dBm, avg %d dBm, busy %d%%)"),
                                gradeWord(rf.grade), rf.peakDbm, rf.avgDbm, rf.busyPct);
         }
-        if (homeSupported) tip += allowed ? TR("\nClick to block") : TR("\nClick to allow");
+        if (canEditHome) tip += allowed ? TR("\nClick to block") : TR("\nClick to allow");
         ImGui::SetTooltip("%s", tip.c_str());
       }
 
@@ -1966,7 +1976,7 @@ void Ui::Channels(const DongleState& d) {
   if (d.hopLossSamples > 0) {
     ImGui::SameLine();
     if (ImGui::SmallButton(TR("Reset stats"))) Current()->ResetChannelStats();
-    if (homeSupported) {
+    if (canEditHome) {
       ImGui::SameLine();
       if (ImGui::SmallButton(TR("Block high-loss"))) {
         const float cut = float(std::max<int>(4, channelPolicy_.tuning.badPct));
@@ -2087,7 +2097,7 @@ void Ui::Channels(const DongleState& d) {
         if (right - ImGui::GetItemRectMax().x >= width + ImGui::GetStyle().ItemSpacing.x) ImGui::SameLine();
       };
       bool haveAction = false;
-      if (homeSupported) {
+      if (canEditHome) {
         const char* label = TR("Auto-block recommended");
         if (TintButton(label, kBad, FitWidth(ImGui::GetFontSize() * 15.f, {label}))) {
           const uint16_t next =
@@ -2230,7 +2240,7 @@ void Ui::Channels(const DongleState& d) {
             ImGui::TextColored(gradeColor(s.grade), "%s", verdict);
           }
           ImGui::TableNextColumn();
-          ImGui::BeginDisabled(!homeSupported);
+          ImGui::BeginDisabled(!canEditHome);
           if (ImGui::SmallButton(allowed ? TR("Block") : TR("Allow"))) {
             const uint16_t next = allowed ? uint16_t(allowedMask & ~(1u << k)) : uint16_t(allowedMask | (1u << k));
             char note[256];
@@ -2248,6 +2258,7 @@ void Ui::Channels(const DongleState& d) {
 
   // Four-way split (driver side, saved in settings.json): for receivers with 4+ radios side by side.
   ImGui::Spacing();
+  ImGui::BeginDisabled(!policyLoaded_);
   ImGui::SeparatorText(TR("Several dongles side by side"));
   if (ImGui::Checkbox(TR("Split channels four ways (4 channels each instead of 3 shared blocks)"), &channelPolicy_.fourWaySplit))
     ApplyChannelPolicy(channelPolicy_.fourWaySplit ? TR("Four-way channel split on") : TR("Three-way channel split restored"));
@@ -2343,6 +2354,8 @@ void Ui::Channels(const DongleState& d) {
     ImGui::EndDisabled();
   }
 
+  ImGui::EndDisabled();
+
   // Low latency (fw 0x0051+): on, with answers being lost the radios drop late frames
   // instead of resending a backlog, and never send big answers.
   if (d.haveLatency) {
@@ -2371,7 +2384,7 @@ void Ui::Channels(const DongleState& d) {
     ImGui::SameLine();
   if (BigButton(deepScanLabel, deepScanWidth)) Current()->Scan(Report(TR("Deep RF scan")), 12);
   ImGui::EndDisabled();
-  if (haveRf && homeSupported) {
+  if (haveRf && canEditHome) {
     const char* autoPickLabel = TR("Auto-pick cleanest");
     const float autoPickWidth = FitWidth(ImGui::GetFontSize() * 12.f, {autoPickLabel});
     if (ImGui::GetContentRegionMax().x - (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x) >=

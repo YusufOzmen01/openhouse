@@ -1463,13 +1463,9 @@ class Provider : public IServerTrackedDeviceProvider {
     settings_.Clear();   // a session starts with what the files say now
     if (steamvrHost) {
       MigrateSteamVRSettings();  // older versions' SteamVR settings page
-      const nlohmann::json settings = ReadSettings();
-      const auto rep = settings.find("showRepeatersInSteamVR");
-      if (rep == settings.end() || !rep->is_boolean() || rep->get<bool>()) InstallRepeaterIcons();  // no value: on
-      if (hostFrameMode.empty()) {
-        const auto on = settings.find("useSteamVRRooms");
-        steamRooms_ = on == settings.end() || !on->is_boolean() || on->get<bool>();  // no value: on
-      }
+      const auto settings = settings_.Get(SettingsPath());
+      if (Flag(settings, "showRepeatersInSteamVR", true)) InstallRepeaterIcons();
+      if (hostFrameMode.empty()) steamRooms_ = Flag(settings, "useSteamVRRooms", true);
     }
     if (const char* force = std::getenv("LH_STEAMVR_ROOMS"); force && *force && hostFrameMode.empty())
       steamRooms_ = std::string(force) == "1";  // any host (tests)
@@ -1573,7 +1569,13 @@ class Provider : public IServerTrackedDeviceProvider {
       std::filesystem::copy_file(reference, captureDir + "/lighthousedb.json", ec);
       Log("recording a diagnostic session to " + captureDir);
     }
-    session_ = lh::runtime::DriverSession::Create(options);
+    settings_.Get(SettingsPath());
+    session_ = lh::runtime::DriverSession::Create(options, [this](const auto& path) -> std::optional<nlohmann::json> {
+      bool loaded;
+      auto file = settings_.Get(path, &loaded);
+      if (!loaded) return {};
+      return file;
+    });
     std::string error;
     poweredOffForExit_ = false;
     if (!session_->Start(&error)) {
@@ -1581,6 +1583,7 @@ class Provider : public IServerTrackedDeviceProvider {
       session_.reset();
       return VRInitError_Init_HmdNotFound;
     }
+    settings_.Get(TrackerRolesPath());
     ApplyTuning(true);
     Log("openhouse " + std::string(lh::kVersion) + ": liblh session started (" + std::string(options.replayPath.empty() ? "live USB" : "replay " + options.replayPath) +
         "); head-mounted displays: tracked by us, displayed through the stock driver when one is present");
@@ -1675,6 +1678,13 @@ class Provider : public IServerTrackedDeviceProvider {
     StopHeadpose();
     stop_ = true;
     if (thread_.joinable()) thread_.join();
+    if (edit_) {
+      edit_->cancel = true;
+      g_writer.Drain();
+      FinishEdit();
+    }
+    for (const auto& c : commands_) Reply(c, false, "driver shutting down");
+    commands_.clear();
     step("main thread");
     if (baseStations_) {
       // The room's stations off (2.0: standby, or off as set) by the helper, after we've gone: not waited for.
@@ -2522,9 +2532,9 @@ class Provider : public IServerTrackedDeviceProvider {
     BaseSettings b;
     const nlohmann::json s = settings_.Get(SettingsPath());
     if (const auto it = s.find("baseStations"); it != s.end() && it->is_object()) {
-      b.manage = it->value("manage", false);
-      b.autoPower = it->value("autoPower", false);
-      b.sleep = it->value("sleep", std::string("standby")) == "off" ? "off" : "standby";
+      b.manage = Flag(*it, "manage", false);
+      b.autoPower = Flag(*it, "autoPower", false);
+      b.sleep = it->contains("sleep") && it->at("sleep") == "off" ? "off" : "standby";
       if (const auto n = it->find("noAutoOn"); n != it->end() && n->is_array())
         for (const auto& x : *n)
           if (x.is_string()) b.noAutoOn.insert(x.get<std::string>());
@@ -2651,29 +2661,90 @@ class Provider : public IServerTrackedDeviceProvider {
     b.d->SetAutoHand(da > db ? L : R);
   }
 
+  struct Command {
+    uint64_t client;
+    nlohmann::json json;
+  };
+  static void Reply(const Command& c, bool ok, const std::string& error = {}) {
+    nlohmann::json reply = {{"type", "reply"}, {"ok", ok}};
+    if (c.json.contains("id")) reply["id"] = c.json.at("id");
+    if (!error.empty()) reply["error"] = error;
+    g_telemetry.Reply(c.client, reply.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+  }
+  std::deque<Command> commands_;
+
+  // One edit at a time. Apply its result on the driver thread before the next command (including reports).
+  struct Edit {
+    std::atomic<bool> done{false}, cancel{false};
+    enum Result { Failed, Prepared, Saved } result = Failed;
+    std::string path;
+    std::function<void()> applied;
+  };
+  std::optional<Edit> edit_;
+  using Change = std::function<bool(nlohmann::json&)>;
+  std::optional<bool> Defer(std::function<Edit::Result(Edit&)> work, std::function<void()> applied) {
+    auto& edit = edit_.emplace();
+    edit.applied = std::move(applied);
+    g_writer.Post([&edit, work = std::move(work)] {
+      try { edit.result = work(edit); } catch (...) {}
+      edit.done = true;
+    });
+    return std::nullopt;
+  }
+
+  std::optional<bool> EditSettings(const std::string& path, Change change, std::function<void()> applied) {
+    return Defer([this, path, change = std::move(change)](Edit& edit) {
+      edit.path = path;
+      return UpdateSettings(path, change, &edit.cancel) ? Edit::Saved : Edit::Failed;
+    }, std::move(applied));
+  }
+
+  void FinishEdit() {
+    auto& edit = *edit_;
+    const auto& c = commands_.front();
+    try {
+      const bool ok = edit.result != Edit::Failed;
+      if (ok && !stop_) edit.applied();
+      else if (edit.result == Edit::Prepared) throw std::runtime_error("driver shutting down");
+      Reply(c, ok, ok ? "" : "couldn't save " + edit.path);
+    } catch (const std::exception& e) {
+      Reply(c, false, e.what());
+    }
+    edit_.reset();
+    commands_.pop_front();
+  }
+
   void HandleCommands() {
-    for (const auto& c : g_telemetry.TakeCommands()) {
-      const nlohmann::json j = nlohmann::json::parse(c.json, nullptr, false);
-      if (!j.is_object() || j.value("type", "") != "command") continue;
-      // openhouse-headpose's stream: no reply, no log line
-      if (j.value("cmd", "") == "hostPose") {
+    const auto incoming = g_telemetry.TakeCommands();
+    for (const auto& c : incoming) {
+      auto j = nlohmann::json::parse(c.json, nullptr, false);
+      if (!j.is_object() || !j.contains("type") || j["type"] != "command") continue;
+      // The live pose stream must never queue behind disk I/O.
+      if (j.contains("cmd") && j["cmd"] == "hostPose") {
         TakeHostPoses(j, hostClock_);
         continue;
       }
-      nlohmann::json reply = {{"type", "reply"}, {"ok", false}};
-      if (j.contains("id")) reply["id"] = j.at("id");
+      Command command{c.client, std::move(j)};
+      if (commands_.size() < lh::openvr::TelemetryServer::kMaxPending) commands_.push_back(std::move(command));
+      else Reply(command, false, "command queue full");
+    }
+    if (edit_ && edit_->done) FinishEdit();
+    while (!commands_.empty() && !edit_) {
+      const auto& c = commands_.front();
       try {
         std::string error;
-        reply["ok"] = RunCommand(j, &error);
-        if (!error.empty()) reply["error"] = error;
+        const auto ok = RunCommand(c.json, &error);
+        if (!ok.has_value()) break;  // only completion removes a deferred command
+        Reply(c, *ok, error);
       } catch (const std::exception& e) {
-        reply["error"] = e.what();
+        edit_.reset();
+        Reply(c, false, e.what());
       }
-      g_telemetry.Reply(c.client, reply.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+      commands_.pop_front();
     }
   }
 
-  bool RunCommand(const nlohmann::json& j, std::string* error) {
+  std::optional<bool> RunCommand(const nlohmann::json& j, std::string* error) {
     const std::string cmd = j.value("cmd", "");
     auto text = [&](const char* key) {
       const auto it = j.find(key);
@@ -2693,13 +2764,13 @@ class Provider : public IServerTrackedDeviceProvider {
         ApplyTuning(false);
         return true;
       }
-      if (!UpdateSettings([&](nlohmann::json& s) { SetSetting(s, key, *value); return true; })) {
-        *error = "couldn't save " + SettingsPath();
-        return false;
-      }
-      ApplyTuning(false);
-      Log("overlay set " + key + " to " + value->dump());
-      return true;
+      return EditSettings(SettingsPath(), [key, v = *value](auto& s) {
+        SetSetting(s, key, v);
+        return true;
+      }, [this, key, v = *value] {
+        ApplyTuning(false);
+        Log("overlay set " + key + " to " + v.dump());
+      });
     }
     if (cmd == "record" || cmd == "saveRecent" || cmd == "saveReport")
       return HandleRecording(cmd, cmd == "record" && j.value("on", false), error);
@@ -2707,7 +2778,7 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "detectRoles") {
       const auto guessed = session_->GuessBodyRoles();
       if (guessed.empty()) { *error = "stand up straight with your headset on, then try again"; return false; }
-      UpdateSettings(TrackerRolesPath(), [&](nlohmann::json& file) {
+      return EditSettings(TrackerRolesPath(), [guessed](nlohmann::json& file) {
         // the guess replaces the roles of every tracker it placed, and those roles leave other trackers
         for (const auto& [serial, role] : guessed)
           for (auto it = file.begin(); it != file.end();)
@@ -2715,12 +2786,12 @@ class Provider : public IServerTrackedDeviceProvider {
             else ++it;
         for (const auto& [serial, role] : guessed) file[serial] = lh::runtime::BodyRoleName(role);
         return true;
+      }, [this, guessed] {
+        std::string text = "roles detected:";
+        for (const auto& [serial, role] : guessed) text += " " + serial + "=" + lh::runtime::BodyRoleName(role);
+        Log(text);
+        ApplyTuning(false);
       });
-      std::string text = "roles detected:";
-      for (const auto& [serial, role] : guessed) text += " " + serial + "=" + lh::runtime::BodyRoleName(role);
-      Log(text);
-      ApplyTuning(false);
-      return true;
     }
     if (cmd == "calibrateBody") {
       session_->CalibrateBody("button");
@@ -2745,32 +2816,32 @@ class Provider : public IServerTrackedDeviceProvider {
       const auto value = j.find("name");
       const auto name = lh::openvr::ValidateTrackerRename(snapshot_.devices, serial, value == j.end() ? nlohmann::json{} : *value, error);
       if (!name) return false;
-      if (!UpdateSettings([&](nlohmann::json& settings) { return lh::openvr::SetTrackerName(settings, serial, *name); })) {
-        *error = "couldn't save " + SettingsPath();
-        return false;
-      }
-      // On a Doorman Dongle that keeps names: there too, so the name goes with the dongle.
-      for (const auto& r : session_->Receivers())
-        if (r.kind == "openhouse" && r.keepsName && r.connected == serial) session_->SetReceiverName(r.serial, *name);
-      ApplyTuning(false);
-      return true;
+      return EditSettings(SettingsPath(), [serial, name](auto& settings) {
+        return lh::openvr::SetTrackerName(settings, serial, *name);
+      }, [this, serial, name] {
+        // On a Doorman Dongle that keeps names: there too, so the name goes with the dongle.
+        for (const auto& r : session_->Receivers())
+          if (r.kind == "openhouse" && r.keepsName && r.connected == serial) session_->SetReceiverName(r.serial, *name);
+        ApplyTuning(false);
+      });
     }
     if (cmd == "identify") {
       // A short buzz on a controller or tracker, to tell which one it is.
       return session_->Haptic(serial, 160, 1.0, 0.4) || (*error = "no haptics for " + serial, false);
     }
     if (cmd == "powerOff") return session_->PowerOff(serial) || (*error = serial + " can't be powered off", false);
-    if (cmd == "enable") {
-      session_->SetDeviceEnabled(serial, j.value("enabled", true));
-      return true;
-    }
-    if (cmd == "imu") {
-      session_->SetDeviceImuDisabled(serial, !j.value("enabled", true));
-      return true;
-    }
-    if (cmd == "holdCovered") {
-      session_->SetDeviceHoldCovered(serial, j.value("enabled", true));
-      return true;
+    if (cmd == "enable" || cmd == "imu" || cmd == "holdCovered") {
+      const bool enabled = j.value("enabled", true);
+      const auto apply = [this, cmd, serial, enabled] {
+        if (cmd == "imu") session_->SetDeviceImuDisabled(serial, !enabled);
+        else if (cmd == "holdCovered") session_->SetDeviceHoldCovered(serial, enabled);
+        else session_->SetDeviceEnabled(serial, enabled);
+      };
+      if (replay_) { apply(); return true; }
+      const char* key = cmd == "enable" ? "disabledDevices" : cmd == "imu" ? "disableImuDevices" : "holdCoveredExcept";
+      return EditSettings(SettingsPath(), [key, serial, enabled](auto& settings) {
+        return lh::platform::SetDevicePreference(settings, key, serial, enabled);
+      }, apply);
     }
     if (cmd == "setBodyRole") {
       const std::string role = text("role");
@@ -2778,17 +2849,12 @@ class Provider : public IServerTrackedDeviceProvider {
             return d.info.serial == serial && d.info.role == lh::DeviceRole::Tracker;
           })) { *error = "unknown tracker " + serial; return false; }
       if (!role.empty() && lh::runtime::BodyRoleFromName(role) == lh::BodyRole::None) { *error = "unknown body role " + role; return false; }
-      if (!UpdateSettings(TrackerRolesPath(), [&](nlohmann::json& roles) {
-            if (role.empty()) return roles.erase(serial) > 0;
-            if (const auto it = roles.find(serial); it != roles.end() && *it == role) return false;
-            roles[serial] = role;
-            return true;
-          })) {
-        *error = "couldn't save " + TrackerRolesPath();
-        return false;
-      }
-      ApplyTuning(false);
-      return true;
+      return EditSettings(TrackerRolesPath(), [serial, role](nlohmann::json& roles) {
+        if (role.empty()) return roles.erase(serial) > 0;
+        if (const auto it = roles.find(serial); it != roles.end() && *it == role) return false;
+        roles[serial] = role;
+        return true;
+      }, [this] { ApplyTuning(false); });
     }
     if (cmd == "pair") {
       const double seconds = std::clamp(j.value("seconds", 30.0), 0.0, 300.0);
@@ -2801,7 +2867,7 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "baseStations") {
       // {"cmd":"baseStations","manage":B,"autoPower":B,"sleep":"standby"|"off"}: any of them
       // {"cmd":"baseStations","serial":"LHB-...","autoOn":B}: a station's "Turn on automatically"
-      const bool ok = UpdateSettings([&](nlohmann::json& settings) {
+      return EditSettings(SettingsPath(), [j, serial](nlohmann::json& settings) {
         nlohmann::json& b = settings["baseStations"];
         if (!b.is_object()) b = nlohmann::json::object();
         for (const char* key : {"manage", "autoPower"})
@@ -2817,11 +2883,10 @@ class Provider : public IServerTrackedDeviceProvider {
           b["noAutoOn"] = off;
         }
         return true;
+      }, [this] {
+        baseSettings_ = ReadBaseSettings();
+        lastBaseSettingsRead_ = 0;
       });
-      if (!ok) { *error = "couldn't save " + SettingsPath(); return false; }
-      baseSettings_ = ReadBaseSettings();
-      lastBaseSettingsRead_ = 0;
-      return true;
     }
     if (cmd == "basePower" || cmd == "baseChannel" || cmd == "baseScan") {
       if (!baseStations_ || !baseStations_->Status().value("running", false)) { *error = "base station management isn't running"; return false; }
@@ -3169,49 +3234,17 @@ class Provider : public IServerTrackedDeviceProvider {
   static std::string SettingsPath() { return lh::platform::ConfigDirectory() + "/settings.json"; }
   // Body roles set in the overlay, {"LHR-…": "left foot"}: by serial, so a role goes with its tracker.
   static std::string TrackerRolesPath() { return lh::platform::ConfigDirectory() + "/tracker_roles.json"; }
-  static std::optional<nlohmann::json> ReadSettingsFile(const std::string& file) {
-    const auto path = lh::platform::FsPath(file);
-    std::ifstream in(path);
-    if (!in) {
-      std::error_code ec;
-      if (std::filesystem::exists(path, ec) || ec) return std::nullopt;
-      return nlohmann::json::object();
-    }
-    nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
-    if (!j.is_object()) return std::nullopt;
-    return j;
+  static bool Flag(const nlohmann::json& j, const char* key, bool fallback) {
+    const auto it = j.find(key);
+    return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
   }
-  // From the disk, now: only where no poses wait for it. The driver thread takes settings_.Get().
-  static nlohmann::json ReadSettings(const std::string& file = SettingsPath()) {
-    return ReadSettingsFile(file).value_or(nlohmann::json::object());
-  }
-  lh::openvr::SettingsCache settings_{&ReadSettingsFile};
+  lh::openvr::SettingsCache settings_{[](const std::string& path) { return lh::platform::ReadSettingsFile(path); }};
   // Preserve unrelated settings and skip the write if the callback reports no change.
-  bool UpdateSettings(const std::function<bool(nlohmann::json&)>& change) { return UpdateSettings(SettingsPath(), change); }
-  bool UpdateSettings(const std::string& settingsPath, const std::function<bool(nlohmann::json&)>& change) {
+  bool UpdateSettings(const std::string& settingsPath, const Change& change, const std::atomic<bool>* cancel = nullptr) {
     try {
-      const auto path = lh::platform::FsPath(settingsPath);
-      nlohmann::json j = nlohmann::json::object();
-      {
-        std::ifstream in(path);
-        if (in) {
-          j = nlohmann::json::parse(in, nullptr, false);
-          // Never overwrite a file we can't read: its controllers and roles would be lost.
-          if (!j.is_object()) { Log("settings " + settingsPath + " isn't valid JSON: not changed"); return false; }
-        }
-      }
-      if (!change(j)) return true;
-      std::filesystem::create_directories(path.parent_path());
-      auto temp = path;
-      temp += ".tmp";
-      {
-        std::ofstream out(temp);
-        out << j.dump(2) << "\n";
-        out.close();
-        if (!out) { Log("cannot write " + settingsPath + ".tmp"); return false; }
-      }
-      lh::platform::ReplaceFile(temp, path);
-      settings_.Put(settingsPath, std::move(j));
+      auto contents = lh::platform::EditSettingsFile(settingsPath, change, cancel);
+      if (!contents) return false;
+      settings_.Put(settingsPath, std::move(*contents));
       return true;
     } catch (const std::exception& e) {
       Log(std::string("saving settings failed: ") + e.what());
@@ -3243,34 +3276,26 @@ class Provider : public IServerTrackedDeviceProvider {
   void MigrateSteamVRSettings() {
     // <Steam>/config/, not SteamConfigDirectory() (<Steam>/config/lighthouse): there it was never found.
     const std::string path = lh::platform::SteamRoot() + "/config/steamvr.vrsettings";
-    std::ifstream in(std::filesystem::u8path(path));
-    if (!in) return;
-    const nlohmann::json vr = nlohmann::json::parse(in, nullptr, false);
-    if (!vr.is_object() || !vr.contains("driver_openhouse") || !vr["driver_openhouse"].is_object()) return;
-    const nlohmann::json& old = vr["driver_openhouse"];
-    const nlohmann::json current = ReadSettings();
-    auto has = [&](const std::string& key) {
-      if (const char* field = MixedField(key))
-        return current.contains("mixedLight") && (current["mixedLight"].is_object() ? current["mixedLight"].contains(field) : std::string(field) == "enabled");
-      return current.contains(key);
-    };
-    std::vector<std::string> moved;
-    nlohmann::json values = nlohmann::json::object();
-    for (const char* key : {"positionSmoothingMs", "rotationSmoothingMs", "predictWithAcceleration", "hideLostDevices",
-                            "useSteamVRRooms", "mixedLight", "mixedLightControllers", "mixedLightTrackers",
-                            "mixedLightScout", "mixedLightPreferLh2", "mixedLightRotorReference"}) {
-      if (!old.contains(key) || has(key)) continue;
-      const auto& v = old[key];
-      if (!v.is_boolean() && !v.is_number()) continue;
-      values[key] = v;
-      moved.push_back(key);
-    }
-    if (moved.empty()) return;
-    if (UpdateSettings([&](nlohmann::json& j) {
-          for (const auto& [k, v] : values.items()) SetSetting(j, k, v);
-          return true;
-        }))
-      Log("moved " + std::to_string(moved.size()) + " settings from SteamVR's settings to " + SettingsPath());
+    const auto settings = lh::platform::ReadSettingsFile(path);
+    if (!settings || !settings->contains("driver_openhouse") || !settings->at("driver_openhouse").is_object()) return;
+    const nlohmann::json& old = settings->at("driver_openhouse");
+    int moved = 0;
+    const bool saved = UpdateSettings(SettingsPath(), [&](nlohmann::json& current) {
+      for (const char* key : {"positionSmoothingMs", "rotationSmoothingMs", "predictWithAcceleration", "hideLostDevices",
+                              "useSteamVRRooms", "mixedLight", "mixedLightControllers", "mixedLightTrackers",
+                              "mixedLightScout", "mixedLightPreferLh2", "mixedLightRotorReference"}) {
+        const auto value = old.find(key);
+        if (value == old.end() || !(value->is_boolean() || value->is_number())) continue;
+        if (const char* field = MixedField(key)) {
+          const auto mixed = current.find("mixedLight");
+          if (mixed != current.end() && (mixed->is_object() ? mixed->contains(field) : std::string(field) == "enabled")) continue;
+        } else if (current.contains(key)) continue;
+        SetSetting(current, key, *value);
+        ++moved;
+      }
+      return moved != 0;
+    });
+    if (saved && moved) Log("moved " + std::to_string(moved) + " settings from SteamVR's settings to " + SettingsPath());
   }
 
   // On the driver thread: a throw from here (a filesystem call when recording starts or

@@ -28,6 +28,32 @@ struct ScopedEnv {
 };
 
 #ifdef __linux__
+TEST(Platform, ManagerRetriesAnUnreadablePolicyBeforeEditing) {
+  using namespace lh::doorman_channels;
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() / ("lh-policy-" + std::to_string(getpid()));
+  ScopedEnv config("XDG_CONFIG_HOME", root.string());
+  const auto path = DriverSettingsPath();
+  fs::create_directories(path.parent_path());
+  std::optional<lh::DoormanChannelPolicy> policy = LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  EXPECT_TRUE(IsDefaultPolicy(*policy));
+  std::ofstream(path) << "{";
+  policy = LoadPolicyFromSettings();
+  EXPECT_FALSE(policy);
+  std::ofstream(path) << R"({"doormanChannels":{"blacklist":[2404],"tuning":{"badLossDelta":14}}})";
+  if (!policy) policy = LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  policy->fourWaySplit = true;
+  ASSERT_TRUE(SavePolicyToSettings(*policy));
+  policy = LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  EXPECT_TRUE(policy->fourWaySplit);
+  EXPECT_EQ(policy->globalBlacklist, 1);
+  EXPECT_EQ(policy->tuning.badPct, 14);
+  fs::remove_all(root);
+}
+
 TEST(Platform, ManagerAndDriverSerializeSettingsEdits) {
   using namespace lh;
   namespace fs = std::filesystem;
@@ -68,7 +94,9 @@ TEST(Platform, ManagerAndDriverSerializeSettingsEdits) {
   EXPECT_EQ(saved.at("keep"), 42);
   EXPECT_EQ(saved.at("vrchatCalibration"), false);
   EXPECT_EQ(saved.at("holdCoveredTrackers"), true);
-  EXPECT_EQ(doorman_channels::LoadPolicyFromSettings().globalBlacklist, 1);
+  const auto policy = doorman_channels::LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  EXPECT_EQ(policy->globalBlacklist, 1);
   std::string temp;
   std::ifstream(path.string() + ".tmp") >> temp;
   EXPECT_EQ(temp, "reserved");
