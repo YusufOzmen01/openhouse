@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -87,44 +88,66 @@ void RoomPublisher::Close() {
   mapping_ = nullptr;
 #endif
   shm_ = nullptr;
-  failed_ = false;
+  retryAt_ = retryDelay_ = 0;
+  settled_ = false;
   settle_ = {};
+  roomResets_ = 0;
+  lastLogKey_.clear();
+  pendingLog_.clear();
 }
 
-bool RoomPublisher::Open() {
+bool RoomPublisher::Open(double now) {
+  if (shm_) return true;
+  if (retryDelay_ && now < retryAt_) return false;
+  // Publication can fail even for a settled room. Keep estimating the room and
+  // publish the latest snapshot as soon as the mapping becomes available again.
+  const auto log = [&](const std::string& line) {
+    if (!pendingLog_.empty()) pendingLog_ += " | ";
+    pendingLog_ += line;
+  };
+  unsigned long error = 0;
+  if (!Map(&error)) {
+    if (!retryDelay_) log("room publication unavailable (mapping error " + std::to_string(error) + "), retrying");
+    retryDelay_ = retryDelay_ ? std::min(5.0, retryDelay_ * 2) : 0.25;
+    retryAt_ = now + retryDelay_;
+    return false;
+  }
+  if (retryDelay_) log("room publication recovered");
+  retryAt_ = retryDelay_ = 0;
+  return true;
+}
+
+bool RoomPublisher::Map(unsigned long* error) {
 #ifdef __linux__
-  if (shm_ || failed_) return shm_ != nullptr;
-  path_ = OPENHOUSE_ROOM_PATH_PREFIX + std::to_string(unsigned(getuid()));
+  if (path_.empty()) path_ = OPENHOUSE_ROOM_PATH_PREFIX + std::to_string(unsigned(getuid()));
   const int fd = shm_open(path_.c_str(), O_RDWR | O_CREAT, 0600);
-  if (fd < 0) { failed_ = true; return false; }
+  if (fd < 0) { *error = errno; return false; }
   void* m = ftruncate(fd, sizeof(openhouse_room)) == 0
                 ? mmap(nullptr, sizeof(openhouse_room), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+  if (m == MAP_FAILED) *error = errno;
   close(fd);
-  if (m == MAP_FAILED) { failed_ = true; return false; }
-  shm_ = static_cast<openhouse_room*>(m);
-  std::memset(shm_, 0, sizeof *shm_);
-  shm_->magic = OPENHOUSE_ROOM_MAGIC;
-  shm_->version = OPENHOUSE_ROOM_VERSION;
-  shm_->pid = int32_t(getpid());
-  return true;
+  if (m == MAP_FAILED) return false;
+  const auto pid = getpid();
 #elif defined(_WIN32)
-  if (shm_ || failed_) return shm_ != nullptr;
-  // Local\: this logon session's namespace, the Windows counterpart of the uid suffix.
-  path_ = OPENHOUSE_ROOM_WIN32_NAME;
+  if (path_.empty()) path_ = OPENHOUSE_ROOM_WIN32_NAME;
   HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(sizeof(openhouse_room)),
                                       path_.c_str());
-  if (!mapping) { failed_ = true; return false; }
+  if (!mapping) { *error = GetLastError(); return false; }
   void* m = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(openhouse_room));
-  if (!m) { CloseHandle(mapping); failed_ = true; return false; }
+  if (!m) { *error = GetLastError(); CloseHandle(mapping); return false; }
   mapping_ = mapping;
+  const auto pid = GetCurrentProcessId();
+#else
+  (void)error;
+  return false;
+#endif
+#if defined(__linux__) || defined(_WIN32)
   shm_ = static_cast<openhouse_room*>(m);
   std::memset(shm_, 0, sizeof *shm_);
   shm_->magic = OPENHOUSE_ROOM_MAGIC;
   shm_->version = OPENHOUSE_ROOM_VERSION;
-  shm_->pid = int32_t(GetCurrentProcessId());
+  shm_->pid = int32_t(pid);
   return true;
-#else
-  return false;
 #endif
 }
 
@@ -170,7 +193,7 @@ void RoomPublisher::Publish(const SessionSnapshot& snapshot, const Eigen::Isomet
     }
   }
 #if defined(__linux__) || defined(_WIN32)
-  if (!Open()) return;
+  if (!Open(now)) return;
   // Seqlock (room_shm.h): odd while a write is in progress, so a reader can tell a torn
   // read. atomic_ref is the portable spelling of the __atomic_* builtins this used, which
   // GCC and Clang have but MSVC does not; the field itself is a plain uint32_t in shared

@@ -2037,7 +2037,7 @@ class Provider : public IServerTrackedDeviceProvider {
         lastTelemetry_ = now;
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
                                  {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
-                                  session_->RoomResets()},
+                                  session_->RoomResets(), roomPublisher_.Publishing()},
                                  session_->DoormanDongles());
       }
       for (const auto& u : updates) {
@@ -2902,7 +2902,8 @@ class Provider : public IServerTrackedDeviceProvider {
   // The devices, bases and room as they are now, for a bug report's info.txt.
   std::string ReportSummary() const {
     std::string out = "room " + (snapshot_.roomId.empty() ? std::string("(none)") : snapshot_.roomId) +
-                      (roomPublisher_.Settled() ? ", settled" : ", not settled") + "\n\ndevices:\n";
+                      (roomPublisher_.Settled() ? ", settled" : ", not settled") +
+                      (roomPublisher_.Publishing() ? ", publishing" : ", publication unavailable") + "\n\ndevices:\n";
     char line[256];
     for (const auto& d : snapshot_.devices) {
       std::snprintf(line, sizeof line, "  %s %s %s: %s, %s%s\n", d.info.serial.c_str(), lh::ToString(d.info.role),

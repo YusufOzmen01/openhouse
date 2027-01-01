@@ -515,6 +515,92 @@ TEST(RawAlignment, PreservesHostFrameAcrossRoomRebuild) {
 }
 
 #if defined(__linux__) || defined(_WIN32)
+// A collision under a private name prevents mapping until the blocker is removed.
+// Use a second view to check what alignment tools actually see after recovery.
+TEST(RoomPublisher, RecoversTheLatestSnapshotAfterMappingFailuresWithoutResettingTheRoom) {
+#ifdef _WIN32
+  const std::string name = "Local\\openhouse-room-retry-" + std::to_string(GetCurrentProcessId());
+  HANDLE blocker = CreateEventA(nullptr, TRUE, FALSE, name.c_str());
+  ASSERT_NE(blocker, nullptr);
+#else
+  const std::string name = "/openhouse-room-retry-" + std::to_string(getpid());
+  const std::string blocker = "/dev/shm" + name;
+  ASSERT_TRUE(std::filesystem::create_directory(blocker));
+#endif
+  lh::openvr::RoomPublisher publisher(name);
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "before";
+  snapshot.levelSettled = true;
+  lh::BaseStationState base;
+  base.serial = "LHB-TEST";
+  base.known = base.seen = base.learned = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  const auto publish = [&](double now) { publisher.Publish(snapshot, Eigen::Isometry3d::Identity(), now); };
+  publish(0);
+  EXPECT_FALSE(publisher.Publishing());
+  const auto first = publisher.TakeLog();
+  EXPECT_NE(first.find("room publication unavailable"), std::string::npos);
+  EXPECT_NE(first.find("placed"), std::string::npos);
+  // Failed attempts at 0, .25, .75, 1.75, 3.75, 7.75. Further waits cap at 5 s.
+  for (int i = 1; i <= 31; ++i) {
+    publish(i * .25);
+    EXPECT_FALSE(publisher.Publishing());
+    EXPECT_EQ(publisher.TakeLog().find("publication"), std::string::npos);
+  }
+  EXPECT_TRUE(publisher.Settled());
+  const auto epoch = publisher.Epoch();
+#ifdef _WIN32
+  CloseHandle(blocker);
+#else
+  ASSERT_TRUE(std::filesystem::remove(blocker));
+#endif
+  snapshot.roomId = "latest";
+  publish(12.74);
+  EXPECT_FALSE(publisher.Publishing());
+  publish(12.75);
+  ASSERT_TRUE(publisher.Publishing());
+  EXPECT_TRUE(publisher.Settled());
+  EXPECT_EQ(publisher.Epoch(), epoch);
+  EXPECT_NE(publisher.TakeLog().find("publication recovered"), std::string::npos);
+#ifdef _WIN32
+  HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, name.c_str());
+  ASSERT_NE(mapping, nullptr);
+  const auto* view = static_cast<const openhouse_room*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(openhouse_room)));
+  ASSERT_NE(view, nullptr);
+#else
+  const int fd = shm_open(name.c_str(), O_RDONLY, 0);
+  ASSERT_GE(fd, 0);
+  void* m = mmap(nullptr, sizeof(openhouse_room), PROT_READ, MAP_SHARED, fd, 0);
+  close(fd);
+  ASSERT_NE(m, MAP_FAILED);
+  const auto* view = static_cast<const openhouse_room*>(m);
+#endif
+  const auto beat = view->beat;
+  EXPECT_GT(beat, 0);
+  EXPECT_NE(view->seq, 0u);
+  EXPECT_EQ(view->seq % 2, 0u);
+  EXPECT_EQ(view->epoch, epoch);
+  EXPECT_TRUE(view->settled);
+  EXPECT_STREQ(view->room, "latest");
+  EXPECT_EQ(view->count, 1);
+  EXPECT_STREQ(view->bases[0].serial, "LHB-TEST");
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  publish(13);
+  EXPECT_GT(view->beat, beat);
+  EXPECT_TRUE(publisher.TakeLog().empty());
+  publisher.Close();
+  EXPECT_FALSE(publisher.Publishing());
+  EXPECT_FALSE(publisher.Settled());
+  EXPECT_EQ(view->beat, 0);
+#ifdef _WIN32
+  UnmapViewOfFile(view);
+  CloseHandle(mapping);
+#else
+  munmap(m, sizeof(openhouse_room));
+#endif
+}
+
 // What a reader (an alignment tool) sees: the room under its published name, same layout on
 // Linux and Windows, with a live beat until the driver closes it.
 TEST(RoomPublisher, PublishesTheRoomWhereReadersLookForIt) {
@@ -764,13 +850,14 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   dongles[0].repeaters = {{0, true, 0.1, 60, 55}};
   dongles[1].serial = "OHDG-B"; dongles[1].role = 1; dongles[1].mainBase = 0x21436587; dongles[1].mainSerial = "OHDG-A";
   dongles[1].following = true; dongles[1].heardPerSec[2] = 100; dongles[1].heardRssi[2] = -62;
-  server.PublishState(2.0, snapshot, {}, receivers, {false, 3, 0.005}, dongles);
+  server.PublishState(2.0, snapshot, {}, receivers, {false, 3, 0.005, 0, true}, dongles);
   server.Log(2.1, lh::LogLevel::Debug, "", "[multi] chatter");
   auto next = readLines(2);
   ASSERT_GE(next.size(), 2u);
   EXPECT_EQ(next[0]["type"], "state");
   EXPECT_EQ(next[0]["room"]["epoch"], 3);
   EXPECT_FALSE(next[0]["room"]["settled"].get<bool>());
+  EXPECT_TRUE(next[0]["room"]["publishing"].get<bool>());
   EXPECT_NEAR(next[0]["bases"][0]["sigma"].get<double>(), 0.017, 1e-9);
   EXPECT_EQ(next[0]["bases"][0]["channel"], "3");
   const auto& rx = next[0]["receivers"];

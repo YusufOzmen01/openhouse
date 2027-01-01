@@ -9,7 +9,7 @@
 //   hello  {"type":"hello","protocol":1,"name":"openhouse","host":"...","pid":N}
 //   log    {"type":"log","t":S,"level":"DEBUG|INFO|WARN|ERR","serial":"...","text":"..."}
 //   state  {"type":"state","t":S,
-//           "room":{"id":"...","settled":B,"epoch":N,"settleSigma":M,"resets":N,
+//           "room":{"id":"...","settled":B,"publishing":B,"epoch":N,"settleSigma":M,"resets":N,
 //                   "learned":N,"seen":N},
 //           "bases":[{"serial","channel","mode","lh2","seen","placed","origin","locked",
 //                     "observations","sigma","learned","status","p":[x,y,z],"q":[w,x,y,z],"faults"}],

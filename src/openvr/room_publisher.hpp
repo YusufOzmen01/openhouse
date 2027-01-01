@@ -50,6 +50,7 @@ class RoomSettle {
 class RoomPublisher {
  public:
   RoomPublisher() = default;
+  explicit RoomPublisher(const std::string& mappingName) : path_(mappingName) {}  // isolated test mapping
   RoomPublisher(const RoomPublisher&) = delete;
   RoomPublisher& operator=(const RoomPublisher&) = delete;
   ~RoomPublisher() { Close(); }
@@ -57,21 +58,22 @@ class RoomPublisher {
   void Publish(const SessionSnapshot& snapshot, const Eigen::Isometry3d& rawFromWorld, double now,
                unsigned long long roomResets = 0);
 
-  // A line for the driver log when the room's settled state or set of placed bases
-  // changed (empty otherwise).
+  // Changes in room state, publication failures and recovery (empty otherwise).
   std::string TakeLog() { std::string out; out.swap(pendingLog_); return out; }
   bool Settled() const { return settled_; }
+  bool Publishing() const { return shm_ != nullptr; }
   unsigned long long Epoch() const { return settle_.epoch(); }
 
  private:
-  bool Open();
+  bool Open(double now);
+  bool Map(unsigned long* error);
   RoomSettle settle_;
   std::string lastLogKey_, pendingLog_;
   unsigned long long roomResets_ = 0;
   bool settled_ = false;
   openhouse_room* shm_ = nullptr;
   void* mapping_ = nullptr;  // Windows: the file mapping's HANDLE
-  bool failed_ = false;
+  double retryAt_ = 0, retryDelay_ = 0;
   std::string path_;
 };
 

@@ -24,6 +24,7 @@ struct RoomStatus {
   unsigned long long epoch = 0;
   double settleSigma = 0;  // m: what a base needs to count as placed
   unsigned long long resets = 0;  // room resets this session
+  bool publishing = false;  // shared-memory feed is available independently of settled
 };
 
 class TelemetryServer {

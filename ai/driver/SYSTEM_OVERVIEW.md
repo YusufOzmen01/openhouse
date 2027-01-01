@@ -176,7 +176,9 @@ switches were removed for the release). Details and numbers are in `tracking_imp
   `include/lh/room_shm.h`). It carries every base's pose in the host frame, with
   σ and an origin flag, a *settled* flag (no base moving, all σ < 5 mm) and an *epoch*
   that changes when the settled room differs. Alignment tools can use it instead of the
-  runtime's base station devices.
+  runtime's base station devices. If the mapping fails, publication retries after
+  250 ms and doubles the delay up to 5 s. Telemetry reports the shared memory
+  feed in `room.publishing` independently of `room.settled`.
 - **Hand skeleton:** ported from the stock hand logic. Monado reads only the
   "without controller" range. The thumb rises at once when nothing is touched and
   glides between buttons; the skeleton is sent periodically, not only with input

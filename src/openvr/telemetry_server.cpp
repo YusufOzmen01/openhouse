@@ -195,7 +195,7 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
   const std::string line =
       json{{"type", "state"}, {"t", time},
            {"room", {{"id", snapshot.roomId}, {"settled", room.settled}, {"epoch", room.epoch}, {"settleSigma", room.settleSigma},
-                     {"resets", room.resets}, {"learned", learned}, {"seen", seenBases}}},
+                     {"resets", room.resets}, {"publishing", room.publishing}, {"learned", learned}, {"seen", seenBases}}},
            {"bases", bases}, {"devices", devices}, {"receivers", rx}, {"dongles", dongles}}
           .dump(-1, ' ', false, json::error_handler_t::replace);
   std::lock_guard lock(mutex_);
