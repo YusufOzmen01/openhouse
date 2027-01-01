@@ -2681,8 +2681,11 @@ void SessionImpl::ApplyLearnedImu(const DeviceId& id, const std::string& config,
 }
 
 bool SessionImpl::LoadSettings() {
+  // A standalone edit must not commit between reading the baseline and applying it after preinit.
+  std::unique_lock edit(deviceSettingsMutex_, std::defer_lock);
   std::optional<json> file;
   if (!settingsPath_.empty()) {
+    if (!settingsReader_) edit.lock();
     file = settingsReader_ ? settingsReader_(settingsPath_) : platform::ReadSettingsFile(settingsPath_);
     if (!file) return false;
   }

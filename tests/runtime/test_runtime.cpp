@@ -2829,6 +2829,10 @@ TEST(DeviceSettings, AttachmentsMergeWithPreinitRegardlessOfBaselineTiming) {
   live["model_number"] = "live";
   for (const auto* id : {"LHR-EMPTY", "LHR-LIVE", "LHR-LATE", "LHR-SAVED", "LHR-BAD"})
     std::ofstream(root / "preinit" / (std::string(id) + ".json")) << saved;
+  // The first file's missing-serial warning marks the start of preinit after reading settings.
+  // Pad the next file so the edit can overlap parsing.
+  std::ofstream(root / "preinit/0.json") << "{}";
+  std::ofstream(root / "preinit/1.json") << std::string(1 << 20, ' ') << "{}";
   { std::ofstream(options.settingsPath) << "{"; }
   auto session = Session::Create(options);
   auto* sink = dynamic_cast<IInputSink*>(session.get());
@@ -2838,13 +2842,28 @@ TEST(DeviceSettings, AttachmentsMergeWithPreinitRegardlessOfBaselineTiming) {
   sink->OnDeviceAttached("LHR-EMPTY", "");
   sink->OnDeviceAttached("LHR-LIVE", live.dump());
   sink->OnDeviceAttached("LHR-BAD", "{");
-  { std::ofstream(options.settingsPath) << "{}"; }
+  std::ofstream(options.settingsPath) << R"({"disabledDevices":["LHR-SAVED"],"disableImuDevices":["LHR-SAVED"],
+                                            "holdCoveredExcept":["LHR-SAVED"]})";
   std::map<std::string, DeviceInfo> devices;
-  for (int i = 0; i < 100 && !devices.count("LHR-SAVED"); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  bool edited = false;
+  for (int i = 0; i < 2000 && !(edited && devices.count("LHR-SAVED")); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (const auto& e : session->PollEvents()) {
+      if (e.text.find("0.json") == std::string::npos) continue;
+      session->SetDeviceEnabled("LHR-SAVED", true);
+      session->SetDeviceImuDisabled("LHR-SAVED", false);
+      session->SetDeviceHoldCovered("LHR-SAVED", true);
+      edited = true;
+    }
     for (const auto& d : session->Snapshot().devices) devices[d.info.serial] = d.info;
   }
+  ASSERT_TRUE(edited);
+  const auto settings = nlohmann::json::parse(std::ifstream(options.settingsPath));
+  for (const auto* key : {"disabledDevices", "disableImuDevices", "holdCoveredExcept"}) EXPECT_TRUE(settings.at(key).empty());
   EXPECT_TRUE(devices["LHR-SAVED"].connected);
+  EXPECT_TRUE(devices["LHR-SAVED"].enabled);
+  EXPECT_FALSE(devices["LHR-SAVED"].imuDisabled);
+  EXPECT_TRUE(devices["LHR-SAVED"].holdCovered);
   for (const auto* id : {"LHR-EMPTY", "LHR-BAD", "LHR-LATE"}) EXPECT_EQ(devices[id].configJson, saved.dump());
   EXPECT_EQ(devices["LHR-LIVE"].model, "live");
   // Wait for a real pose before delaying storage. Timestamps during bootstrap only track clock offsets.
