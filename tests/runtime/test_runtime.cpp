@@ -2818,6 +2818,9 @@ TEST(CoveredHold, DeviceEditsPreserveOtherKeysAndRespectHostPersistence) {
         options, [](const auto& file) { return lh::platform::ReadSettingsFile(file); });
     std::string error;
     session->Start(&error);
+    auto* input = dynamic_cast<IInputSink*>(session.get());
+    ASSERT_NE(input, nullptr);
+    input->OnDeviceAttached("A", kTestTrackerConfig);
     // A second editor added B after startup.
     std::ofstream(path) << R"({"vrchatCalibration":false,"disabledDevices":["B"],"disableImuDevices":["B"],"holdCoveredExcept":["B"]})";
     session->SetDeviceEnabled("A", false);
@@ -2828,7 +2831,10 @@ TEST(CoveredHold, DeviceEditsPreserveOtherKeysAndRespectHostPersistence) {
     for (const auto* key : {"disabledDevices", "disableImuDevices", "holdCoveredExcept"})
       EXPECT_EQ(settings.at(key), standalone ? nlohmann::json({"A", "B"}) : nlohmann::json({"B"}));
     { std::ofstream(path) << "{"; }
-    session->SetDeviceEnabled("B", true);
+    session->SetDeviceEnabled("A", true);
+    const auto snapshot = session->Snapshot();
+    ASSERT_EQ(snapshot.devices.size(), 1u);
+    EXPECT_EQ(snapshot.devices.front().info.enabled, !standalone);
     EXPECT_EQ(std::filesystem::file_size(path), 1u);
     session->Stop();
   }
