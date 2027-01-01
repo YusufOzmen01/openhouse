@@ -1749,7 +1749,10 @@ class Provider : public IServerTrackedDeviceProvider {
     savedUniverse_ = startUniverse_ = 0;
     roomPublisher_.Close();
     warnedRoom_.clear();
-    lastSnapshot_ = -1e300;
+    // Replay clocks start over even when the host reuses the same provider.
+    lastSnapshot_ = lastTelemetry_ = lastSettings_ = lastTuning_ = lastBaseSettingsRead_ = lastKnownBases_ = -1e300;
+    baseConfigSent_.clear();
+    baseAutoOnSent_ = false;
     { std::lock_guard lock(eventMutex_); hapticEvents_.clear(); }
     loggedHaptic_.clear();
     loggedUnrouted_ = false;
