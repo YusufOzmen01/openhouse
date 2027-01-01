@@ -487,8 +487,9 @@ void UsbTransport::SetCapture(const std::string& path) {
   capture_.Request(path);
 }
 
-bool UsbTransport::FinishCapture(double timeout) {
-  return capture_.Drain(timeout) && capture_.Healthy();
+bool UsbTransport::FinishCapture() {
+  capture_.Drain();
+  return capture_.Healthy();
 }
 
 bool UsbTransport::Start() {

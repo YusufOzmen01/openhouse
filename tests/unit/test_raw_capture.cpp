@@ -72,7 +72,9 @@ TEST(RawCapture, QueueOmissionFollowsTheAffectedRecordingAndRecentWindow) {
   close(reader);
   EXPECT_FALSE(writer.Healthy());
   std::string error;
+  std::filesystem::remove(recent.path);
   EXPECT_FALSE(writer.SaveRecent(recent.path, &error));
+  EXPECT_FALSE(std::filesystem::exists(recent.path));
   EXPECT_NE(error.find("dropped"), std::string::npos);
   lh::usb::RawCaptureReader saved;
   EXPECT_TRUE(saved.Open(affected.path));

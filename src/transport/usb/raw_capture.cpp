@@ -1,4 +1,5 @@
 #include "raw_capture.hpp"
+#include "platform/platform.hpp"
 
 #include <zlib.h>
 
@@ -72,8 +73,9 @@ struct RawCaptureWriter::Segment {
       z.avail_out = uInt(room);
       const int r = deflate(&z, flush);
       out.resize(at + room - z.avail_out);
-      if (r == Z_STREAM_ERROR) { deflateEnd(&z); ok = false; return; }
-      if (flush == Z_FINISH ? r == Z_STREAM_END : z.avail_out != 0) break;
+      if (r == Z_STREAM_END) break;
+      if (r != Z_OK) { deflateEnd(&z); ok = false; return; }
+      if (flush == Z_NO_FLUSH && !z.avail_in) break;
     } while (true);
   }
   void Put(const void* data, size_t n) { Deflate(data, n, Z_NO_FLUSH); }
@@ -279,7 +281,10 @@ void RawCaptureWriter::EndSegment() {
   if (!recent_) return;
   std::string done = recent_->Finish();
   recent_.reset();
-  if (done.empty()) return;
+  if (done.empty()) {
+    incompleteSegments_ = recentKeep_;  // Rotate counts this missing minute before advancing
+    return;
+  }
   recentDone_.push_back(std::make_shared<const std::string>(std::move(done)));
   while (int(recentDone_.size()) > recentKeep_) recentDone_.pop_front();
 }
@@ -310,31 +315,41 @@ void RawCaptureWriter::SetRecent(double seconds, int keep) {
 
 bool RawCaptureWriter::SaveRecent(const std::string& path, std::string* error) {
   std::vector<std::shared_ptr<const std::string>> segments;
-  bool incomplete;
   Drain();  // what came in before the save is in it
   {
     std::lock_guard lock(mutex_);
     // The segment being written is finished in a copy and goes on itself: ending it at every save made each one
     // take a place in what's kept, and push the oldest minute out.
-    incomplete = incompleteSegments_ != 0;
+    if (incompleteSegments_) {
+      if (error) *error = "recording incomplete (reports dropped)";
+      return false;
+    }
     segments.assign(recentDone_.begin(), recentDone_.end());
-    if (recent_)
-      if (std::string now = Segment(*recent_).Finish(); !now.empty())
-        segments.push_back(std::make_shared<const std::string>(std::move(now)));
+    if (recent_) {
+      std::string now = Segment(*recent_).Finish();
+      if (now.empty()) {
+        if (error) *error = "couldn't compress recent recording";
+        return false;
+      }
+      segments.push_back(std::make_shared<const std::string>(std::move(now)));
+    }
     if (segments.empty()) {
       if (error) *error = "nothing recorded yet";
       return false;
     }
   }
-  std::ofstream out(std::filesystem::u8path(path), std::ios::binary);
+  const auto file = platform::FsPath(path);
+  std::ofstream out(file, std::ios::binary);
+  const bool opened = out.is_open();
   for (const auto& seg : segments) out.write(seg->data(), std::streamsize(seg->size()));
   out.close();
   if (!out) {
+    std::error_code ec;
+    if (opened && std::filesystem::is_regular_file(file, ec)) std::filesystem::remove(file, ec);
     if (error) *error = "couldn't write " + path;
     return false;
   }
-  if (incomplete && error) *error = "recording incomplete (reports dropped): " + path;
-  return !incomplete;
+  return true;
 }
 
 RawCaptureReader::~RawCaptureReader() {

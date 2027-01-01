@@ -197,8 +197,8 @@ class UsbTransport {
   // Starts (a path) or stops (empty) a .lhraw capture while running; every open device is
   // written first, so the file replays like one started with the session.
   void SetCapture(const std::string& path);
-  // Waits until the file of a SetCapture before is written (false on timeout or writer failure).
-  bool FinishCapture(double timeout = 10);
+  // Waits for the queued stop, including gzip close. False on writer failure.
+  bool FinishCapture();
   bool SaveRecentCapture(const std::string& path, std::string* error) { return capture_.SaveRecent(path, error); }
   // Queued to the HID reader: never issue feature reports from host callbacks.
   void Haptic(const DeviceId& serial, double frequency, double amplitude, double duration);
