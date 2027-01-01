@@ -1326,19 +1326,22 @@ void DeviceTracker::UpdateOutput() {
       const bool switching = Now() - handedOverAt_ < kHandoverGlideFor;
       auto& dp = switching ? handoverP_ : offsetP_;
       auto& dq = switching ? handoverQ_ : offsetQ_;
-      if (jumpP.norm() > threshP) dp -= jumpP;
-      if (Eigen::AngleAxisd(jumpQ).angle() > threshQ) dq = dq * jumpQ.conjugate();
-      // Opposing offsets must decay along the net correction, including an oblique reversal.
+      const bool correctP = jumpP.norm() > threshP;
+      const bool correctQ = Eigen::AngleAxisd(jumpQ).angle() > threshQ;
+      if (correctP) dp -= jumpP;
+      if (correctQ) dq = dq * jumpQ.conjugate();
+      // During a residual glide, split a new correction along the net motion.
+      // A dot product alone can hide a reversal on one axis behind motion on another.
       const auto fastShare = [](const Eigen::Vector3d& total, const Eigen::Vector3d& ordinary) {
         const double norm2 = total.squaredNorm();
         return norm2 > 0 ? std::clamp(total.dot(ordinary) / norm2, 0., 1.) : 0.;
       };
-      if (!switching && handoverP_.dot(offsetP_) < 0) {
+      if (!switching && correctP && handoverP_.squaredNorm() > 0) {
         const Eigen::Vector3d total = handoverP_ + offsetP_;
         offsetP_ = fastShare(total, offsetP_) * total;
         handoverP_ = total - offsetP_;
       }
-      if (!switching && handoverQ_.w() * offsetQ_.w() * handoverQ_.vec().dot(offsetQ_.vec()) < 0) {
+      if (!switching && correctQ && handoverQ_.vec().squaredNorm() > 0) {
         const Eigen::Quaterniond total = (handoverQ_ * offsetQ_).normalized();
         const Eigen::AngleAxisd net(total), ordinary(offsetQ_);
         const double share = fastShare(net.angle() * net.axis(), ordinary.angle() * ordinary.axis());

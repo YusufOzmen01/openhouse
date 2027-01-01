@@ -1757,7 +1757,7 @@ class SupportedPoseRecovery : public testing::Test {
       Feed(2, 10.02 + i * 0.02, sensors);
     }
   }
-  void CheckLateRelease(int start, int sign = 0) {
+  void CheckLateRelease(int start, int sign = 0, double z = 0) {
     tracker->SetSmoothing(.005, .005);
     DeviceTrackerTestAccess::UpdateOutput(*tracker);
     ExpectRecovery();
@@ -1776,7 +1776,7 @@ class SupportedPoseRecovery : public testing::Test {
       seed.baseFromImu.translation() = held.worldFromImu.translation() + shift * axis;
       if (sign) {
         seed.baseFromImu.translation() = held.worldFromImu.translation() + .018 * up * axis;
-        if (i >= 127) seed.baseFromImu.translation().x() -= .018 * sign;
+        if (i >= 127) seed.baseFromImu.translation() -= Eigen::Vector3d((z ? .016 : .018) * sign, 0, z);
       } else {
         seed.baseFromImu.linear() = Eigen::AngleAxisd(shift, axis) * held.worldFromImu.linear();
       }
@@ -1790,7 +1790,7 @@ class SupportedPoseRecovery : public testing::Test {
         EXPECT_GE(sign * delta.x(), -1e-8) << i;
         EXPECT_LE(sign * delta.x(), .054 * std::abs(axis.x()) + 1e-8) << i;
         EXPECT_LE(delta.z(), 1e-8) << i;
-        EXPECT_GE(delta.z(), .054 * axis.z() - 1e-8) << i;
+        EXPECT_GE(delta.z(), .054 * axis.z() - z - 1e-8) << i;
         if (i == 900) { EXPECT_LT((pose.translation() - seed.baseFromImu.translation()).norm(), 1e-6); }
         continue;
       }
@@ -2064,6 +2064,10 @@ TEST_F(SupportedPoseRecovery, LongHoldReleasesOnlyTheRemainingDisplacement) {
   }
 }
 
+TEST_F(SupportedPoseRecovery, AcuteReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .0082); }
+TEST_F(SupportedPoseRecovery, MirroredAcuteReversalDoesNotOvershoot) { CheckLateRelease(0, -1, .0082); }
+TEST_F(SupportedPoseRecovery, ObtuseReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .0078); }
+TEST_F(SupportedPoseRecovery, MirroredObtuseReversalDoesNotOvershoot) { CheckLateRelease(0, -1, .0078); }
 TEST_F(SupportedPoseRecovery, ObliqueReversalDoesNotOvershoot) { CheckLateRelease(0, 1); }
 TEST_F(SupportedPoseRecovery, MirroredObliqueReversalDoesNotOvershoot) { CheckLateRelease(0, -1); }
 TEST_F(SupportedPoseRecovery, ReversalCancelsOpposingOffsets) { CheckLateRelease(0); }
