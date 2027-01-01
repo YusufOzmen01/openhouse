@@ -386,14 +386,15 @@ class VrchatMonitor {
   }
   bool Ready() const { return ready_; }
 
-  std::optional<Result> Tick(double now) {
+  std::optional<Result> Tick(double now, bool requested = false) {
     if (busy_) return {};
     if (!lastPoll_) result_.reset();
     if (result_) {
       if (!result_->failed) ready_ = true;
       return std::exchange(result_, std::nullopt);
     }
-    if ((!started_ && now < retryStart_) || (lastPoll_ && now - *lastPoll_ < 0.5)) return {};
+    // Throttle automatic polls only. An explicit enable must finish even at a frozen replay timestamp.
+    if (!requested && ((!started_ && now < retryStart_) || (lastPoll_ && now - *lastPoll_ < 0.5))) return {};
     lastPoll_ = now;
     // Never post to an unstarted writer: its fallback runs synchronously on the pose thread.
     if (!started_) {

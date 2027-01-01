@@ -10,7 +10,7 @@ import time
 import zipfile
 
 
-with tempfile.TemporaryDirectory() as home:
+def check(home, restore_log):
     capture = Path(home) / "short.lhraw"
     # First 1.25 seconds of the five-device capture, through a complete report.
     with open(sys.argv[3], "rb") as source:
@@ -18,6 +18,10 @@ with tempfile.TemporaryDirectory() as home:
     roles = Path(home) / "lh/tracker_roles.json"
     roles.parent.mkdir()
     roles.write_text('{"LHR-002169E6":"waist","LHR-69965007":"none"}')
+    # Fail the automatic baseline by making the latest log unreadable.
+    log = (Path(home) / ".local/share/Steam/steamapps/compatdata/438100/pfx/drive_c/users/steamuser"
+           / "AppData/LocalLow/VRChat/VRChat/output_log_A.txt")
+    log.mkdir(parents=True)
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         address = reserve.getsockname()
@@ -49,13 +53,17 @@ with tempfile.TemporaryDirectory() as home:
                 sampling |= status == "sampling"
                 if sampling and status == "uncertain" and len(replies) == 1:
                     end = message["t"]
+                    if restore_log:
+                        log.rmdir()
+                        log.touch()
                     client.sendall(b'{"type":"command","id":2,"cmd":"detectRoles"}\n'
-                                   b'{"type":"command","id":3,"cmd":"setBodyRole","serial":"LHR-8B8377F2","role":"chest"}\n'
-                                   b'{"type":"command","id":4,"cmd":"setBodyRole","serial":"LHR-002169E6","role":""}\n'
-                                   b'{"type":"command","id":5,"cmd":"saveReport"}\n')
+                                   b'{"type":"command","id":3,"cmd":"set","key":"vrchatCalibration","value":true}\n'
+                                   b'{"type":"command","id":4,"cmd":"setBodyRole","serial":"LHR-8B8377F2","role":"chest"}\n'
+                                   b'{"type":"command","id":5,"cmd":"setBodyRole","serial":"LHR-002169E6","role":""}\n'
+                                   b'{"type":"command","id":6,"cmd":"saveReport"}\n')
                     sampling = False
-                if len(replies) == 5:
-                    assert replies == {1: True, 2: False, 3: True, 4: True, 5: True}, replies
+                if len(replies) == 6:
+                    assert replies == {1: True, 2: False, 3: restore_log, 4: True, 5: True, 6: True}, replies
                     report = message["settings"]["report"]
                     if report["count"] == 1:
                         assert status == "uncertain" and message["t"] == end
@@ -70,3 +78,8 @@ with tempfile.TemporaryDirectory() as home:
             else:
                 raise AssertionError(f"report completion missing after EOF ({replies})")
         assert host.wait() == 0
+
+
+for restored in (True, False):
+    with tempfile.TemporaryDirectory() as home:
+        check(home, restored)

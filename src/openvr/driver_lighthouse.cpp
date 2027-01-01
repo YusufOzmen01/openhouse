@@ -3223,7 +3223,7 @@ class Provider : public IServerTrackedDeviceProvider {
   }
   void FollowVrchat(double now) {
     if (!awaitingVrchat_ && (vrchatCalibration_ == false || vrchatEnableFailed_)) return;
-    auto result = vrchatMonitor_.Tick(now);
+    auto result = vrchatMonitor_.Tick(now, awaitingVrchat_);
     if (!result) return;
     if (result->failed) {
       if (awaitingVrchat_) {
