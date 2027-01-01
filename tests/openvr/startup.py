@@ -26,6 +26,10 @@ def record(address, starts, attempt):
         initial = settings()
         assert not initial["recording"] and not initial["recordingPath"]
         assert not initial["reportBusy"] and initial["report"] == dict(count=0, path="", error="")
+        # Only the first session has a tracker pose to align the host's headset.
+        devices = {"LHR-002169E6": [1, 0, 0, 1, 0, 0, 0]} if attempt == 1 else {}
+        pose = dict(type="command", cmd="hostPose", head=[3, 1.6, 0, 1, 0, 0, 0], devices=devices)
+        client.sendall((json.dumps(pose) + "\n").encode())
         if attempt == 1:
             client.sendall(b'{"type":"command","cmd":"saveReport","id":1}\n')
             while not settings(1)["report"]["count"]:
@@ -36,10 +40,14 @@ def record(address, starts, attempt):
         assert len(starts.read_text().splitlines()) == attempt
         # Let each helper receive both the one-shot wake and the steady configuration.
         trace = starts.parent / "base-commands"
-        while not trace.exists() or len(trace.read_text().splitlines()) < 2 * attempt:
+        while not trace.exists() or len(trace.read_text().splitlines()) < 3 * attempt:
             settings()
-        wake, steady = map(json.loads, trace.read_text().splitlines()[-2:])
-        assert wake.pop("autoOn") and wake == steady and steady["manage"]
+        launch, wake, steady = trace.read_text().splitlines()[3 * (attempt - 1):]
+        assert launch == "start"
+        wake, steady = json.loads(wake), json.loads(steady)
+        assert wake.pop("autoOn") and wake == steady and steady["manage"] and steady["autoPower"]
+        assert steady["cmd"] == "config"
+        assert starts.with_suffix(".heads").read_text().splitlines() == ["2"]
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -47,11 +55,12 @@ with tempfile.TemporaryDirectory() as directory:
     starts = home / "capture-starts"
     settings = home / ".config/lh/settings.json"
     settings.parent.mkdir(parents=True)
-    settings.write_text('{"vrchatCalibration":false,"baseStations":{"manage":true,"autoPower":true}}')
+    settings.write_text('{"moveCoveredBody":true,"vrchatCalibration":false,"baseStations":{"manage":true,"autoPower":true}}')
     (home / "notify-send").symlink_to("/bin/true")
     helper = home / "openhouse-basestations"
     # Like the real helper, close stdout before finishing the power operation.
     helper.write_text(r'''#!/bin/sh
+echo start >> "$HOME/base-commands"
 while IFS= read -r line; do
     case "$line" in
         *'"exit"'*) exec 1>&-

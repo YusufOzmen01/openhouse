@@ -3511,6 +3511,12 @@ class Provider : public IServerTrackedDeviceProvider {
 #ifndef _WIN32
     if (const int pid = headposePid_.exchange(0); pid > 0 && *headposeRunning_) kill(pid, SIGKILL);
 #endif
+    appPosesAt_ = lastHostHead_ = rawHmdMoved_ = -1e300;
+    lastRawHmd_ = {};
+    hostHeadSent_ = false;
+    appHead_.reset();
+    appDevices_.clear();
+    spaceOffset_.reset();
   }
   void StartHeadpose(double now) {
 #ifndef _WIN32
