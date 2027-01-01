@@ -456,6 +456,19 @@ TEST(ModelScale, AppliesTheMatchingReference) {
   EXPECT_FALSE(lh::runtime::ParseScaleReferences("[1, 2]", &none, &error));
 }
 
+TEST(ModelScale, FirstMatchingReferenceInFileWins) {
+  std::vector<ScaleReference> refs;
+  std::string error;
+  ASSERT_TRUE(ParseScaleReferences(R"({
+    "Z": {"scale": 1.01, "modelPoints": [[0.1, 0, 0]]},
+    "A": {"scale": 1.02, "modelPoints": [[0.1, 0, 0]]}})", &refs, &error)) << error;
+  std::vector<std::array<double, 3>> points = {{0.1, 0, 0}};
+  auto match = ApplyScaleReference(refs, &points);
+  ASSERT_NE(match.reference, nullptr);
+  EXPECT_EQ(match.reference->name, "Z");
+  EXPECT_DOUBLE_EQ(points[0][0], 0.101);
+}
+
 TEST(IndexInput, DecodesButtonsAxesAndExtendedRecord) {
   ControllerInputDecoder d;
   InputReport r;

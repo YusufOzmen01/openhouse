@@ -30,7 +30,7 @@ std::string Utf8(const std::filesystem::path& path) {
 
 bool ParseScaleReferences(const std::string& text, std::vector<ScaleReference>* out, std::string* error) {
   try {
-    const json j = json::parse(text, nullptr, true, /*ignore_comments=*/true);
+    const auto j = nlohmann::ordered_json::parse(text, nullptr, true, /*ignore_comments=*/true);
     if (!j.is_object()) throw std::runtime_error("not an object");
     std::vector<ScaleReference> refs;
     for (const auto& [name, r] : j.items()) {
