@@ -1232,6 +1232,7 @@ void DeviceTracker::UpdateOutput() {
     handoverHold_ = false;
     offsetP_.setZero();
     offsetQ_.setIdentity();
+    glidedP_ = glidedQ_ = 0;
     handoverP_.setZero();
     handoverQ_.setIdentity();
     return;
@@ -1278,6 +1279,7 @@ void DeviceTracker::UpdateOutput() {
     haveSmooth_ = true;
     offsetP_.setZero();
     offsetQ_.setIdentity();
+    glidedP_ = glidedQ_ = 0;
     handoverP_.setZero();
     handoverQ_.setIdentity();
     if (darkPose_) {  // light back after a covered hold: glide from the held pose as shown
@@ -1294,6 +1296,7 @@ void DeviceTracker::UpdateOutput() {
   } else {
     // A reset after contradictory light can change primary just like a seeded handover.
     if (raw.primary != lastRaw_.primary) {
+      glidedP_ = glidedQ_ = 0;
       handedOverAt_ = Now();
       handoverP_ += offsetP_;
       handoverQ_ = offsetQ_ * handoverQ_;
@@ -1334,15 +1337,22 @@ void DeviceTracker::UpdateOutput() {
       const bool correctQ = Eigen::AngleAxisd(jumpQ).angle() > threshQ;
       if (correctP) dp -= jumpP;
       if (correctQ) dq = dq * jumpQ.conjugate();
-      // Only opposing components cancel. A correction on another axis keeps its own rate.
-      const auto remaining = [](Eigen::Vector3d glide, const Eigen::Vector3d& ordinary) {
-        for (int i = 0; i < 3; ++i)
-          glide[i] = std::clamp(glide[i] + ordinary[i], std::min(0., glide[i]), std::max(0., glide[i]));
+      // Cancel only the opposing projection along the glide, in metres or rotation vectors.
+      const auto remaining = [](Eigen::Vector3d glide, const Eigen::Vector3d& ordinary,
+                                double shown, double resolution) {
+        const double length = glide.norm();
+        const double along = glide.dot(ordinary) / length;
+        if (std::abs(along) <= resolution) return glide;
+        // A late jump can leave more pending than shown. For an oblique turn, limit
+        // the fast lateral share to the same shown/pending ratio to avoid overshoot.
+        const Eigen::Vector3d lateral = ordinary - (along / length) * glide;
+        glide *= std::clamp(1. + along / length, 0., 1.);
+        glide += std::max(0., 1. - shown / length) * lateral;
         return glide;
       };
       if (!switching && correctP && handoverP_.squaredNorm() > 0) {
         const Eigen::Vector3d total = handoverP_ + offsetP_;
-        handoverP_ = remaining(handoverP_, offsetP_);
+        handoverP_ = remaining(handoverP_, offsetP_, glidedP_, kMicroJumpP);
         offsetP_ = total - handoverP_;
       }
       if (!switching && correctQ && handoverQ_.vec().squaredNorm() > 0) {
@@ -1350,7 +1360,7 @@ void DeviceTracker::UpdateOutput() {
         handoverQ_.vec() = jumpQ * handoverQ_.vec();
         const Eigen::Quaterniond total = (offsetQ_ * handoverQ_).normalized();
         const Eigen::AngleAxisd glide(handoverQ_), ordinary(offsetQ_);
-        const auto left = remaining(glide.angle() * glide.axis(), ordinary.angle() * ordinary.axis());
+        const auto left = remaining(glide.angle() * glide.axis(), ordinary.angle() * ordinary.axis(), glidedQ_, kMicroJumpQ);
         const double angle = left.norm();
         if (angle > 0) handoverQ_ = Eigen::AngleAxisd(angle, left / angle);
         else handoverQ_.setIdentity();
@@ -1369,11 +1379,16 @@ void DeviceTracker::UpdateOutput() {
       const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
       offsetP_ *= keepP;
       offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
-      handoverP_ *= std::exp(-step / std::max(kHandoverGlide, positionTau(handoverP_)));
-      handoverQ_ = Eigen::Quaterniond::Identity().slerp(std::exp(-step / std::max(kHandoverGlide, tauQ)), handoverQ_);
+      const double glideP = std::exp(-step / std::max(kHandoverGlide, positionTau(handoverP_)));
+      const double glideQ = std::exp(-step / std::max(kHandoverGlide, tauQ));
+      glidedP_ += (1. - glideP) * handoverP_.norm();
+      if (handoverQ_.vec().squaredNorm() > 0) glidedQ_ += (1. - glideQ) * Eigen::AngleAxisd(handoverQ_).angle();
+      handoverP_ *= glideP;
+      handoverQ_ = Eigen::Quaterniond::Identity().slerp(glideQ, handoverQ_);
     } else if (dt >= 0.25 || dt < -0.25) {
       offsetP_.setZero();
       offsetQ_.setIdentity();
+      glidedP_ = glidedQ_ = 0;
       handoverP_.setZero();
       handoverQ_.setIdentity();
     }
@@ -1389,6 +1404,7 @@ void DeviceTracker::UpdateOutput() {
   const auto holdPosition = [&](const Eigen::Vector3d& shown) {
     handoverHold_ = switching;
     if (switching) {
+      glidedP_ = 0;
       handoverP_ = shown - p;
       offsetP_.setZero();
     } else {
@@ -1403,6 +1419,7 @@ void DeviceTracker::UpdateOutput() {
     holdPosition(heldPose_->translation());
     const auto rotation = (Eigen::Quaterniond(heldPose_->rotation()) * q.conjugate()).normalized();
     if (switching) {
+      glidedQ_ = 0;
       handoverQ_ = rotation;
       offsetQ_.setIdentity();
     } else {
