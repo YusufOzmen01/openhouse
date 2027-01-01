@@ -216,6 +216,7 @@ class LighthouseDirect {
   bool swing_ = false;
   bool impactStops_ = false;
   bool imuDisabled_ = false;
+  double refusedSince_ = -1e300;  // the first light refused since the last taken (before lastOpticalTime_: none)
   double accelClippedAt_ = -1e300;
   // ImuUpdate: the accelerometer clipping now, and whether the device was falling when it started
   double landedAt_ = -1e300;  // the last landing the filter took in

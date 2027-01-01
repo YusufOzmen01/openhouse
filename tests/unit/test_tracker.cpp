@@ -360,6 +360,33 @@ TEST(TrackerCore, RecordedTiltSeedsStateAndUncertainty) {
   EXPECT_DOUBLE_EQ(tracker.Filter().P(17, 17), 1e-5);
 }
 
+// The gate widens with the time it was dark, not with the time light came and was refused: that's a pose to reacquire
+// (upstream issue 354).
+TEST(TrackerCore, RefusedLightDoesNotWidenTheFrameGate) {
+  const auto model = Object();
+  const auto taken = [&](std::vector<double> at) {   // light 28 cm off the pose at these times: whether the last is taken
+    lh::LighthouseDirect tracker(model);
+    lh::BaseConfig base;
+    base.valid = true; base.serial = 123; base.cal.resize(14);
+    tracker.OnBaseConfig(base, {});
+    tracker.SetImprovements(true, 0.01, true);
+    lh::LighthouseDirect::Seed seed;
+    seed.base = 123; seed.time = 1.0; seed.calibrated = true;
+    seed.baseFromImu.translation() = Eigen::Vector3d(0.28, 0, -2);
+    EXPECT_TRUE(tracker.SeedPose(seed));
+    bool last = false;
+    for (const double t : at) {
+      auto frame = Frame(model, 0);
+      for (auto& sample : frame.samples) sample.time = seed.time + t - sample.width / 2;
+      last = tracker.OnFrame(frame);
+    }
+    return last;
+  };
+  EXPECT_TRUE(taken({0.60})) << "dark all along: as before";
+  EXPECT_FALSE(taken({0.30, 0.60})) << "back after 0.3 s and refused";
+  EXPECT_FALSE(taken({0.30, 0.40, 0.60}));
+}
+
 TEST(TrackerSession, ConfigLifecycleAndDatabaseValidation) {
   lh::Tracker tracker;
   tracker.OnDeviceAttached("A", "{}");

@@ -683,13 +683,20 @@ bool LighthouseDirect::ApplyOpticalResiduals(const OpticalFrame& frame, const Ba
   // that is past half a second (against v1.0.5, report replays: resets 21 -> 16; the fast-motion set unchanged.
   // From 0.1 s it did better on the reports, 13, but fast swings' short gaps got through too: fastmotion3 resets
   // 8 -> 13, fastmotion4 coasting 4.8 -> 6.9 %. 0.4 s: 13 but fastmotion3 10; 0.3 s at 0.5 m/s: 16, more coasting).
+  // Only the dark counts: with light coming back before that half second and refused, it's the pose that's off, and
+  // the reacquire due then finds the right one. A frame that got through the wider gate first called it off, and the
+  // wrong pose stayed (upstream issue 354; the pose thrown off in 3024 short dark stretches of the bundled captures:
+  // wrong or lost 1863 -> 1758 s).
   const double sinceLight = time - lastOpticalTime_;
-  if (sinceLight > kGapGateAfter) filter_.frameRejectMove = std::max(filter_.frameRejectMove, DirectFilter::kFrameRejectMove + kGapGateGrowth * sinceLight);
+  const double dark = refusedSince_ > lastOpticalTime_ ? refusedSince_ - lastOpticalTime_ : sinceLight;
+  if (dark > kGapGateAfter) filter_.frameRejectMove = std::max(filter_.frameRejectMove, DirectFilter::kFrameRejectMove + kGapGateGrowth * sinceLight);
   const uint64_t gatedBefore = filter_.gatedRows;
   const bool ok = filter_.Update(residuals, R, Eigen::Map<Vec>(z.data(), m), true);
   filter_.frameGateOff = false;
   if (!ok) {
-    if (recovery) recovery->rejectedRows = hits - int(filter_.gatedRows - gatedBefore);
+    const int refused = hits - int(filter_.gatedRows - gatedBefore);
+    if (refused >= 4 && refusedSince_ <= lastOpticalTime_) refusedSince_ = time;
+    if (recovery) recovery->rejectedRows = refused;
     return false;
   }
   if (recovery) recovery->acceptedRows = hits - int(filter_.gatedRows - gatedBefore);
