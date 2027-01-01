@@ -36,6 +36,9 @@
 #include "model_scale.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
+#ifdef LH_RUNTIME_TESTS
+#include "session_test.hpp"
+#endif
 #include "rotor_reference.hpp"
 #include "sob_channels.hpp"
 #include "tracking/disambiguator_sob.hpp"
@@ -457,8 +460,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   // the less learned of the two, is relearned.
   void TakeContradictions(const DeviceId& id, Device& d);
   std::map<std::pair<uint32_t, uint32_t>, std::deque<std::pair<double, DeviceId>>> contradictions_;
-  bool SolveDue() const;
+  bool SolveDue();
   RoomSolveInput SolveInput();
+  friend struct SessionRoomTestAccess;
   void ApplySolve(const RoomSolveOutput& out);
   void SolverMain();
   void LoadSettings();
@@ -665,8 +669,6 @@ class SessionImpl final : public Session, public InputSinkBase {
   // Room solver.
   KeyframeStore keyframes_;
   std::map<std::string, std::shared_ptr<const TrackedObjectModel>> models_;
-  bool newKeyframes_ = false;
-  int addedKeyframes_ = 0;      // since the last SolveInput: the newest entries of the store
   bool syncSolve_ = false;
   double lastSolve_ = -1e300;   // session time of the last solve
   double solveInterval_ = 1.0;  // grows while solves stop moving the bases (see ApplySolve)
@@ -1987,28 +1989,39 @@ void SessionImpl::TakeContradictions(const DeviceId& id, Device& d) {
   }
 }
 
+static void DropRelearned(RoomMap& room, KeyframeStore& store) {
+  for (uint32_t base : room.TakeRelearned()) store.DropBase(base);
+}
+
+static void RetryRoomSolve(RoomMap& room, KeyframeStore& store) {
+  DropRelearned(room, store);
+  store.RetrySubmitted();
+}
+
 void SessionImpl::TakeKeyframes(Device& d) {
-  for (uint32_t base : room_.TakeRelearned()) keyframes_.DropBase(base);
-  for (auto& k : d.tracker->TakeKeyframes()) {
+  auto views = d.tracker->TakeKeyframes();
+  if (!views.empty()) DropRelearned(room_, keyframes_);
+  for (auto& k : views) {
     if (room_.Conflicted(k->primary) ||
         std::any_of(k->samples.begin(), k->samples.end(), [&](const auto& entry) { return room_.Conflicted(entry.first); }))
       continue;
     std::optional<Eigen::Isometry3d> pose;
     if (const RoomBase* primary = room_.Base(k->primary)) pose = primary->worldFromBase * k->primaryFromDevice;
-    if (keyframes_.Add(std::move(k), pose)) { newKeyframes_ = true; ++addedKeyframes_; }
+    keyframes_.Add(std::move(k), pose);
   }
-  if (!newKeyframes_ || !SolveDue()) return;
+  if (!SolveDue()) return;
   if (syncSolve_) {
     lastSolve_ = now_;
-    newKeyframes_ = false;
     ApplySolve(SolveRoom(SolveInput()));
   } else {
     solverWake_.notify_one();
   }
 }
 
-bool SessionImpl::SolveDue() const {
-  if (!room_.Active() || !room_.Origin()) return false;
+bool SessionImpl::SolveDue() {
+  // A station can move after the device wakes the solver and before it takes the lock.
+  DropRelearned(room_, keyframes_);
+  if (!keyframes_.HasFresh() || !room_.Active() || !room_.Origin()) return false;
   // Locating a seen base quickly matters most; refinement can be slower.
   bool missing = false;
   for (const auto& [serial, b] : bases_) missing |= b.seen && !room_.Conflicted(serial) && !room_.Base(serial);
@@ -2016,9 +2029,7 @@ bool SessionImpl::SolveDue() const {
 }
 
 RoomSolveInput SessionImpl::SolveInput() {
-  RoomSolveInput in;
-  in.keyframes = keyframes_.All();
-  in.fresh = std::min(addedKeyframes_, int(in.keyframes.size()));
+  RoomSolveInput in = keyframes_.TakeInput();
   for (const auto& b : room_.Bases()) in.known[b.serial] = b.worldFromBase;
   // A knocked origin is relearned against another placed base, held fixed meanwhile.
   in.origin = room_.OriginRelearning() && room_.OriginGauge() ? room_.OriginGauge() : room_.Origin();
@@ -2046,9 +2057,17 @@ RoomSolveInput SessionImpl::SolveInput() {
     }
   in.models = models_;
   in.refineBases = !std::getenv("LH_EVALUATE_ROOM");  // diagnostics: score a fixed room
-  addedKeyframes_ = 0;
   return in;
 }
+
+#ifdef LH_RUNTIME_TESTS
+RoomMap& SessionRoomTestAccess::Map(Session& session) { return static_cast<SessionImpl&>(session).room_; }
+KeyframeStore& SessionRoomTestAccess::Store(Session& session) { return static_cast<SessionImpl&>(session).keyframes_; }
+bool SessionRoomTestAccess::Due(Session& session) { return static_cast<SessionImpl&>(session).SolveDue(); }
+void SessionRoomTestAccess::Apply(Session& session, const RoomSolveOutput& out) {
+  static_cast<SessionImpl&>(session).ApplySolve(out);
+}
+#endif
 
 void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
   Emit(SessionEventType::Log, "", "room solve: " + out.summary, LogLevel::Debug);
@@ -2079,6 +2098,7 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
     Emit(SessionEventType::Log, "", text, LogLevel::Debug);
   }
   if (LightMovedLockedBase(out)) {
+    RetryRoomSolve(room_, keyframes_);
     CollectLogs(nullptr);
     return;
   }
@@ -2101,6 +2121,7 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
     }
     if (others >= 2 && farOff == others) {
       room_.Bump(origin, "every other base appears moved by it");
+      RetryRoomSolve(room_, keyframes_);
       CollectLogs(nullptr);
       return;
     }
@@ -2233,7 +2254,18 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
     lightCooldown_[serial] = now_ + kCooldown;
     bumped = true;
   }
+  // The retry reuses the peers' fresh views. Only rejection-based strikes are independent of them.
+  if (bumped) {
+    for (auto& [serial, strikes] : lightStrikes_)
+      if (!moved.at(serial).rejected) --strikes;
+  }
   return bumped;
+}
+
+bool AcceptRoomSolve(RoomMap& room, KeyframeStore& store, uint64_t bumps) {
+  if (bumps == room.Bumps()) return true;
+  RetryRoomSolve(room, store);
+  return false;
 }
 
 void SessionImpl::SolverMain() {
@@ -2242,18 +2274,15 @@ void SessionImpl::SolverMain() {
     solverWake_.wait_for(lock, std::chrono::milliseconds(100));
     if (stop_) break;
     Tick();
-    if (!newKeyframes_ || !SolveDue()) continue;
-    newKeyframes_ = false;
+    if (!SolveDue()) continue;
     lastSolve_ = now_;
     const RoomSolveInput input = SolveInput();
     const uint64_t resets = roomResets_, bumps = room_.Bumps();
     lock.unlock();
     const RoomSolveOutput out = SolveRoom(input);
     lock.lock();
-    // A reset meanwhile: solved against the old room. A base bumped meanwhile: solved from
-    // keyframes before the knock, it would re-place the base where it was and end the
-    // relearn. The next solve, from the fresh keyframes, is soon.
-    if (resets == roomResets_ && bumps == room_.Bumps()) ApplySolve(out);
+    if (resets != roomResets_) continue;
+    if (AcceptRoomSolve(room_, keyframes_, bumps)) ApplySolve(out);
   }
 }
 
@@ -2922,7 +2951,6 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
   keyframes_.Clear();
   lastSolved_.clear();
   solveInterval_ = 1.0;
-  newKeyframes_ = false;
   ++roomResets_;
   for (auto& [id, d] : devices_) {
     if (!d.tracker) continue;
