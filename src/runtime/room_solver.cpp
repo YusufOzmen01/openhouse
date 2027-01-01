@@ -650,6 +650,10 @@ bool KeyframeStore::Add(std::shared_ptr<const Keyframe> keyframe, const std::opt
   return true;
 }
 
+void KeyframeStore::DropDevice(const std::string& device) {
+  std::erase_if(entries_, [&](const Entry& e) { return e.keyframe->device == device; });
+}
+
 void KeyframeStore::DropBase(uint32_t base) {
   entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
                                 [&](const Entry& e) { return e.keyframe->primary == base || e.keyframe->samples.contains(base); }),

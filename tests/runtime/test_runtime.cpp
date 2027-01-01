@@ -417,6 +417,110 @@ TEST(MappedInput, ReadsTheBitsOfARecord) {
   EXPECT_DOUBLE_EQ(named.fingerMiddle, 1.0);
 }
 
+TEST(ModelScale, ReplacingCalibrationDropsOnlyThatDevicesViews) {
+  KeyframeStore store;
+  for (const auto* id : {"a", "b", "a", "b"}) {
+    auto view = std::make_shared<Keyframe>();
+    view->device = id;
+    ASSERT_TRUE(store.Add(view, std::nullopt));
+  }
+  auto input = store.TakeInput();
+  input.models["a"] = std::make_shared<TrackedObjectModel>();
+  input.models["b"] = std::make_shared<TrackedObjectModel>();
+  auto current = input.models;
+  current["c"] = std::make_shared<TrackedObjectModel>();
+  EXPECT_TRUE(input.ModelsCurrent(current));
+  current["a"] = std::make_shared<TrackedObjectModel>();
+  EXPECT_FALSE(input.ModelsCurrent(current));
+  store.DropDevice("a");
+  ASSERT_EQ(store.Size(), 2u);
+  for (const auto& view : store.TakeInput().keyframes) EXPECT_EQ(view->device, "b");
+  store.DropDevice("b");
+  EXPECT_FALSE(store.HasFresh());
+  EXPECT_EQ(store.Size(), 0u);
+}
+
+TEST(ModelScale, LaterResourcesOnlyApplyOnReattachment) {
+  namespace fs = std::filesystem;
+  const auto root = fs::path(::testing::TempDir()) / ("lh_scale_driver_" + std::to_string(platform::ProcessId()));
+  ASSERT_TRUE(fs::create_directory(root));
+  ASSERT_TRUE(fs::create_directory(root / "resources"));
+  const auto file = root / "resources" / "lighthouse_scale.json";
+  ASSERT_TRUE(std::ofstream(file) << R"({"late":{"scale":1.02,"modelPoints":[[0.1,0,0]]}})");
+  auto session = Session::Create();
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(input, nullptr);
+  const std::string config = R"({"device_class":"generic_tracker","imu":{"position":[0.01,0,0]},
+    "lighthouse_config":{"modelPoints":[[0.1,0,0]],"modelNormals":[[0,0,1]]}})";
+  input->OnDeviceAttached("a", config);
+  auto other = nlohmann::json::parse(kTestTrackerConfig);
+  other["resource_root"] = platform::PathUtf8(fs::absolute(root));
+  input->OnDeviceAttached("b", other.dump());
+  fs::remove_all(root);
+  const auto check = [&](double expected) {
+    for (const auto& device : session->Snapshot().devices) {
+      if (device.info.serial != "a") continue;
+      ASSERT_EQ(device.info.sensors.size(), 1u);
+      EXPECT_DOUBLE_EQ(device.info.sensors[0][0], expected);
+      return;
+    }
+    FAIL() << "missing device";
+  };
+  session->PollEvents();
+  session->SetDeviceEnabled("a", false);
+  session->SetDeviceEnabled("a", true);
+  session->ResetRoom();
+  for (const auto& event : session->PollEvents()) EXPECT_EQ(event.text.find("applying scale"), std::string::npos);
+  check(.09);
+  input->OnDeviceDetached("a");
+  input->OnDeviceAttached("a", config);
+  check(.092);
+}
+
+TEST(ModelScale, LearnedImuOnlyFillsMissingFactoryFields) {
+  SessionOptions options;
+  const auto root = std::filesystem::path(::testing::TempDir()) / ("lh_imu_" + std::to_string(platform::ProcessId()));
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  options.steamDatabasePath = platform::PathUtf8(root / "database.json");
+  options.replayPath = platform::PathUtf8(root / "missing.lhraw");
+  ASSERT_TRUE(std::ofstream(root / "database.json") << R"({"known_objects":[
+    {"serialNumber":"legacy","imu":{"acc_bias":[0,0,0],"gyro_bias":[1,2,3]}},
+    {"serialNumber":"nested","imu":{"acc_bias":[0,0,0],"gyro_bias":[1,2,3]}}]})");
+  auto session = Session::Create(options);
+  // Load the synthetic database without starting a replay or live devices.
+  std::string error;
+  ASSERT_FALSE(session->Start(&error));
+  std::filesystem::remove_all(root);
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(input, nullptr);
+  for (const std::string id : {"legacy", "nested"}) {
+    auto config = nlohmann::json::parse(kTestTrackerConfig);
+    auto& imu = id == "legacy" ? config : config["imu"];
+    imu["acc_bias"] = {1, 2, 3};
+    input->OnDeviceAttached(id, config.dump());
+    const auto events = session->PollEvents();
+    EXPECT_TRUE(std::any_of(events.begin(), events.end(), [](const auto& e) {
+      return e.text.ends_with("learned gyro_bias");
+    })) << id;
+  }
+}
+
+TEST(ModelScale, RebuildRetainsAttachmentCalibration) {
+  TrackedObjectModel model;
+  model.points = {{.1, 0, 0}};
+  model.normals = {{1, 0, 0}};
+  model.imuPosition = {.01, 0, 0};
+  std::vector<ScaleReference> refs = {{"initial", 1.02, model.points}};
+  ASSERT_TRUE(ApplyScaleReference(refs, &model.points).reference);
+  RoomMap room;
+  DeviceTracker attached("synthetic", model, &room);
+  auto tracker = attached.FreshTracker();
+  tracker = tracker->FreshTracker();
+  EXPECT_EQ(tracker->ImuModel()->points, attached.ImuModel()->points);
+  EXPECT_DOUBLE_EQ(tracker->ImuModel()->points.front()[0], .092);
+  EXPECT_EQ(tracker->ImuModel()->normals, model.normals);
+}
+
 // lighthouse_scale.json, as the stock driver applies it: a FlipVR right controller's own
 // points are Shiftall's reference to 0.4 mm, so its geometry takes the reference's scale.
 TEST(ModelScale, AppliesTheMatchingReference) {

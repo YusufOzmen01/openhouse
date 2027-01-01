@@ -448,6 +448,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void UpdateMixedLight(const DeviceId& id, Device& d);
   void UpdateMixedRoom();
   void StartMixedLight(Device& d);
+  void ConfigureTracker(const DeviceId& id, Device& d);
   void UpdateScout();
   bool ScoutCovers(const Device& d) const;
   void PushIdentities();
@@ -467,7 +468,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   void SolverMain();
   void LoadSettings();
   void LoadLearnedImu(const std::string& path);
-  void ApplyLearnedImu(const DeviceId& id, const std::string& config, TrackedObjectModel* model);
+  void ApplyLearnedImu(const DeviceId& id, const json& imu, TrackedObjectModel* model);
   // SteamVR's learned per-unit IMU calibration (lighthousedb.json "known_objects"), by serial:
   // used only for a device whose own config has none.
   struct LearnedImu { std::array<double, 3> accBias{}, accScale{1, 1, 1}, gyroBias{}; bool acc = false, scale = false, gyro = false; };
@@ -972,8 +973,9 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     std::string err;
     if (!TrackedObjectModel::FromJson(config, &model, &err)) throw std::runtime_error(err);
     ApplyModelScale(id, j.value("resource_root", ""), &model);
-    ApplyLearnedImu(id, config, &model);
+    ApplyLearnedImu(id, j.contains("imu") ? j.at("imu") : j, &model);
     // A radio reconnect is a new timestamp/protocol epoch, not a duplicate attach.
+    if (d.tracker) keyframes_.DropDevice(id);
     d.haveClock = false;
     d.clockOffset = 0;
     d.info.batteryPercent.reset();
@@ -1008,7 +1010,6 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
         d.info.controllerRole = id == leftController_ ? "left_hand" : "right_hand";
       }
     }
-    d.info.sensors = model.InImuFrame().points;
     // imuFromHead = (objectFromImu)^-1 * objectFromHead.
     Eigen::Isometry3d objectFromImu = Eigen::Isometry3d::Identity();
     const auto& r = model.objectFromImuRotation;
@@ -1040,21 +1041,9 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     d.imuFromHead = objectFromImu.inverse() * objectFromHead;
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
-    d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
-    d.tracker->SetReportAcceleration(reportAcceleration_);
-    d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
-    d.tracker->SetImpactStops(d.info.role == DeviceRole::Tracker);
-    ApplyHold(d);
-    if (disableImuDevices_.count(id)) {
-      d.tracker->SetImuDisabled(true);
-      Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
-    }
-    StartMixedLight(d);
+    ConfigureTracker(id, d);
     models_[id] = d.tracker->ImuModel();
-    for (const auto& [serial, b] : bases_)
-      if (!room_.Conflicted(serial)) d.tracker->OnBaseConfig(b.config, b.dynamic);
-    d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
-    d.multiLayout = roomMulti_;
+    d.info.sensors = models_[id]->points;
     PushIdentities();
     // HTC and Tundra tracker inputs (their expansion pins and power button) use the wand's button bits.
     const bool htc = d.info.manufacturer.empty() || Lower(d.info.manufacturer) == "htc";
@@ -2281,8 +2270,9 @@ void SessionImpl::SolverMain() {
     lock.unlock();
     const RoomSolveOutput out = SolveRoom(input);
     lock.lock();
-    if (resets != roomResets_) continue;
-    if (AcceptRoomSolve(room_, keyframes_, bumps)) ApplySolve(out);
+    if (resets != roomResets_ || !AcceptRoomSolve(room_, keyframes_, bumps)) continue;
+    if (input.ModelsCurrent(models_)) ApplySolve(out);
+    else keyframes_.RetrySubmitted();
   }
 }
 
@@ -2637,16 +2627,9 @@ void SessionImpl::ApplyModelScale(const DeviceId& id, const std::string& resourc
   }
 }
 
-void SessionImpl::ApplyLearnedImu(const DeviceId& id, const std::string& config, TrackedObjectModel* model) {
+void SessionImpl::ApplyLearnedImu(const DeviceId& id, const json& imu, TrackedObjectModel* model) {
   const auto found = learnedImu_.find(id);
   if (found == learnedImu_.end()) return;
-  json imu;
-  try {
-    const json j = json::parse(config);
-    if (j.contains("imu") && j.at("imu").is_object()) imu = j.at("imu");
-  } catch (const std::exception&) {
-    return;
-  }
   const auto has = [&](const char* key) { return imu.is_object() && imu.contains(key); };
   const auto& l = found->second;
   std::string used;
@@ -2902,6 +2885,23 @@ void SessionImpl::SetDeviceHoldCovered(const std::string& serial, bool hold) {
   SaveSettings();
 }
 
+void SessionImpl::ConfigureTracker(const DeviceId& id, Device& d) {
+  d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
+  d.tracker->SetReportAcceleration(reportAcceleration_);
+  d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
+  d.tracker->SetImpactStops(d.info.role == DeviceRole::Tracker);
+  ApplyHold(d);
+  if (disableImuDevices_.count(id)) {
+    d.tracker->SetImuDisabled(true);
+    Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
+  }
+  StartMixedLight(d);
+  for (const auto& [base, b] : bases_)
+    if (!room_.Conflicted(base)) d.tracker->OnBaseConfig(b.config, b.dynamic);
+  d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
+  d.multiLayout = roomMulti_;
+}
+
 void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
   std::lock_guard lock(mutex_);
   if (Enabled(serial) == enabled) return;
@@ -2911,28 +2911,9 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
   if (found != devices_.end() && found->second.tracker) {
     // Start clean when re-enabled; stale filter state is worse than a fresh bootstrap.
     auto& d = found->second;
-    TrackedObjectModel model;
-    if (TrackedObjectModel::FromJson(d.info.configJson, &model)) {
-      ApplyModelScale(serial, d.info.resourceRoot, &model);
-      ApplyLearnedImu(serial, d.info.configJson, &model);
-      model.serial = serial;
-      d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_);
-      d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
-      d.tracker->SetReportAcceleration(reportAcceleration_);
-      d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
-      d.tracker->SetImpactStops(d.info.role == DeviceRole::Tracker);
-      ApplyHold(d);
-      if (disableImuDevices_.count(serial)) {
-        d.tracker->SetImuDisabled(true);
-        Emit(SessionEventType::Log, serial, serial + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
-      }
-      StartMixedLight(d);
-      for (const auto& [base, b] : bases_)
-        if (!room_.Conflicted(base)) d.tracker->OnBaseConfig(b.config, b.dynamic);
-      d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
-      d.multiLayout = roomMulti_;
-      PushIdentities();
-    }
+    d.tracker = d.tracker->FreshTracker();
+    ConfigureTracker(serial, d);
+    PushIdentities();
     d.lastState = TrackingState::Disconnected;
   }
   Emit(SessionEventType::DeviceEnabledChanged, serial, serial + (enabled ? " enabled" : " disabled"));
@@ -2954,26 +2935,8 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
   ++roomResets_;
   for (auto& [id, d] : devices_) {
     if (!d.tracker) continue;
-    TrackedObjectModel model;
-    if (!TrackedObjectModel::FromJson(d.info.configJson, &model)) continue;
-    ApplyModelScale(id, d.info.resourceRoot, &model);
-    ApplyLearnedImu(id, d.info.configJson, &model);
-    model.serial = id;
-    d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
-    d.tracker->SetSmoothing(smoothPosition_, smoothRotation_);
-    d.tracker->SetReportAcceleration(reportAcceleration_);
-    d.tracker->SetHoldStill(d.info.role != DeviceRole::Hmd);  // a still head must not freeze the view
-    d.tracker->SetImpactStops(d.info.role == DeviceRole::Tracker);
-    ApplyHold(d);
-    if (disableImuDevices_.count(id)) {
-      d.tracker->SetImuDisabled(true);
-      Emit(SessionEventType::Log, id, id + ": IMU disabled (optical-only mode via disableImuDevices)", LogLevel::Info);
-    }
-    StartMixedLight(d);
-    for (const auto& [base, b] : bases_)
-      if (!room_.Conflicted(base)) d.tracker->OnBaseConfig(b.config, b.dynamic);
-    d.tracker->Source().SetMultiLayout(roomMulti_);   // the room's layout, from the devices before it
-    d.multiLayout = roomMulti_;
+    d.tracker = d.tracker->FreshTracker();
+    ConfigureTracker(id, d);
     d.lastState = TrackingState::Disconnected;
   }
   PushIdentities();

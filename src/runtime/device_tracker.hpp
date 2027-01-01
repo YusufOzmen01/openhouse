@@ -154,6 +154,8 @@ class DeviceTracker {
     out.swap(contradictions_);
     return out;
   }
+  // Reuse the calibration selected on attach, even if another driver has since loaded more references.
+  std::unique_ptr<DeviceTracker> FreshTracker() const { return std::make_unique<DeviceTracker>(id_, model_, room_); }
   std::shared_ptr<const TrackedObjectModel> ImuModel() const { return imuModel_; }
   TrackingSource& Source() { return source_; }
 

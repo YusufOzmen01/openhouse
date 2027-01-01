@@ -72,6 +72,13 @@ struct RoomSolveInput {
   std::map<uint32_t, std::array<double, 14>> calibration;
   std::map<uint32_t, int> baseModels;  // BaseConfig::model; absent = 1 (LH1)
   std::map<std::string, std::shared_ptr<const TrackedObjectModel>> models;  // IMU frame
+  bool ModelsCurrent(const decltype(models)& current) const {
+    for (const auto& frame : keyframes) {
+      const auto then = models.find(frame->device), now = current.find(frame->device);
+      if (then == models.end() || now == current.end() || then->second != now->second) return false;
+    }
+    return true;
+  }
   uint32_t origin = 0;
   int fresh = -1;           // the last `fresh` keyframes are new since the last solve (< 0: all)
   bool refineBases = true;  // false: evaluate a room (only keyframe poses are solved)
@@ -104,6 +111,7 @@ class KeyframeStore {
   // skip near-duplicates of keyframes the same device already contributed.
   bool Add(std::shared_ptr<const Keyframe> keyframe, const std::optional<Eigen::Isometry3d>& worldFromDevice);
   void DropBase(uint32_t base);
+  void DropDevice(const std::string& device);
   void Clear() { entries_.clear(); }
   // Insertion order keeps the unsubmitted views at the back, even after removals.
   bool HasFresh() const { return !entries_.empty() && entries_.back().state == State::Fresh; }
