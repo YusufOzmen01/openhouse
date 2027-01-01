@@ -119,7 +119,8 @@ inline std::string SteamRoot() {
   return (dir.empty() ? "C:/Program Files (x86)" : dir) + "/Steam";
 #else
   const auto modern = Home() + "/.local/share/Steam";
-  if (std::filesystem::exists(FsPath(modern))) return modern;
+  std::error_code ec;
+  if (std::filesystem::exists(FsPath(modern), ec)) return modern;
   return Home() + "/.steam/steam";
 #endif
 }
@@ -241,7 +242,8 @@ inline std::string SteamVRDirectory(const std::atomic<bool>* cancel = nullptr) {
     if (n && n < std::size(buffer)) {
       auto dir = std::filesystem::path(buffer).parent_path();
       for (int i = 0; i < 4; ++i) dir = dir.parent_path();
-      if (std::filesystem::exists(dir / "drivers/indexcontroller/resources")) return PathUtf8(dir);
+      std::error_code ec;
+      if (std::filesystem::exists(dir / "drivers/indexcontroller/resources", ec)) return PathUtf8(dir);
     }
   }
 #endif

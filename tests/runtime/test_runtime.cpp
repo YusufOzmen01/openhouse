@@ -2800,16 +2800,21 @@ TEST(DeviceSettings, WaitsForBaselineBeforeExposingReplayedDevices) {
     return e.text.find(options.settingsPath) != std::string::npos;
   }), 1);
   EXPECT_TRUE(session->Snapshot().devices.empty());
-  { std::ofstream(path) << R"({"controllers":{"left":"LHR-69965007"},"disabledDevices":["LHR-002169E6"]})"; }
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(input, nullptr);
+  EXPECT_EQ(input->CoveredHoldSeconds(), 0);
+  { std::ofstream(path) << R"({"controllers":{"left":"LHR-69965007"},"disabledDevices":["LHR-002169E6"],
+                                "holdCoveredTrackers":true,"holdCoveredExcept":["LHR-002169E6"]})"; }
   bool left = false, tracker = false;
   for (int i = 0; i < 100 && !(left && tracker); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     for (const auto& d : session->Snapshot().devices) {
       if (d.info.serial == "LHR-69965007") left = !d.info.enabled && d.info.controllerRole == "left_hand";
-      if (d.info.serial == "LHR-002169E6") tracker = !d.info.enabled;
+      if (d.info.serial == "LHR-002169E6") tracker = !d.info.enabled && !d.info.holdCovered;
     }
   }
   EXPECT_TRUE(left && tracker);
+  EXPECT_EQ(input->CoveredHoldSeconds(), 1e9);
   session->Stop();
   std::filesystem::remove(path);
 }
@@ -2950,7 +2955,7 @@ TEST(CoveredHold, ListedDeviceIsNeverHeld) {
   if (!std::filesystem::exists(capture)) GTEST_SKIP();
   const auto path = (std::filesystem::temp_directory_path() /
                      ("lh-test-hold-listed-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
-  { std::ofstream(path) << R"({"holdCoveredExcept": ["LHR-002169E6"]})"; }
+  { std::ofstream(path) << R"({"holdCoveredTrackers":false,"holdCoveredExcept": ["LHR-002169E6"]})"; }
   SessionOptions options;
   options.replayPath = capture;
   options.replayRealtime = false;
