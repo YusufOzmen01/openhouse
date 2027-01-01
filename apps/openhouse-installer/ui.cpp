@@ -2989,13 +2989,15 @@ bool FlashSlimeVrReceiver(Job& j, const lh::dfu::SlimeVrPort& receiver, const lh
       if (st == lh::slimevr_flash::PickStatus::Matched) {
         const auto& drive = drivesNowRaw[chosen];
         const lh::doorman_boards::Board* exactBoard = nullptr;
-        if (!lh::slimevr_flash::ValidateUf2Layout(boardId, drive.softDevice, &exactBoard, &error)) {
+        if (!lh::slimevr_flash::ChooseUf2Build(boardId, drive.softDevice, drive.model, drive.board, &exactBoard, &error)) {
           j.Fail(error);
           return false;
         }
         const fs::path package = lh::dongle_firmware::Zip(DongleFolder(), *exactBoard);
         j.Log("Firmware: " + lh::doorman_boards::ZipName(*exactBoard));
-        if (!CopyUf2(drive, package, &error, [&](float f) { j.Status(0.1f + f * 0.7f, TR("Flashing")); })) { j.Fail(error); return false; }
+        if (!exactBoard->softdevice && lh::slimevr_flash::ReportsSoftDevice(drive.softDevice))
+          j.Log("Replacing the SoftDevice left on it (" + drive.softDevice + ")");
+        if (!CopyUf2(drive, *exactBoard, package, &error, [&](float f) { j.Status(0.1f + f * 0.7f, TR("Flashing")); })) { j.Fail(error); return false; }
         return VerifyFlashedDongle(j, expectedSerial, *exactBoard, donglesBefore);
       }
     }
@@ -3269,7 +3271,7 @@ void Ui::DonglePage() {
       static const auto flashUf2 = [](Job& j, const Uf2Drive& drive, int board, const std::string& expectedSerial) {
         const lh::doorman_boards::Board* exactBoard = nullptr;
         std::string error;
-        if (!lh::slimevr_flash::ValidateUf2Layout(board, drive.softDevice, &exactBoard, &error)) {
+        if (!lh::slimevr_flash::ChooseUf2Build(board, drive.softDevice, drive.model, drive.board, &exactBoard, &error)) {
           j.Fail(error);
           return false;
         }
@@ -3284,8 +3286,10 @@ void Ui::DonglePage() {
         }
         const fs::path package = lh::dongle_firmware::Zip(DongleFolder(), *exactBoard);
         j.Log("Firmware: " + lh::doorman_boards::ZipName(*exactBoard));
+        if (!exactBoard->softdevice && lh::slimevr_flash::ReportsSoftDevice(drive.softDevice))
+          j.Log("Replacing the SoftDevice left on it (" + drive.softDevice + ")");
         const auto before = ConnectedDongleSerials();
-        if (!CopyUf2(drive, package, &error, [&](float f) { j.Status(f * 0.8f, TR("Flashing")); })) { j.Fail(error); return false; }
+        if (!CopyUf2(drive, *exactBoard, package, &error, [&](float f) { j.Status(f * 0.8f, TR("Flashing")); })) { j.Fail(error); return false; }
         return VerifyFlashedDongle(j, expectedSerial, *exactBoard, before);
       };
       static const auto flashDfu = [](Job& j, const lh::dfu::BootloaderPort& port, int board, const std::string& expectedSerial) {

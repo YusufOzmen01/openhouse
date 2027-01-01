@@ -324,7 +324,24 @@ std::vector<Uf2Drive> FindUf2Drives() {
   return out;
 }
 
-bool CopyUf2(const Uf2Drive& d, const fs::path& boardZip, std::string* error, const std::function<void(float)>& progress) {
+// What was written to `file` so far is on its device once this returns.
+static bool FlushToDevice(const fs::path& file) {
+#ifdef _WIN32
+  const HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  const bool ok = FlushFileBuffers(h);
+  CloseHandle(h);
+#else
+  const int fd = open(file.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  const bool ok = fsync(fd) == 0;
+  close(fd);
+#endif
+  return ok;
+}
+
+bool CopyUf2(const Uf2Drive& d, const lh::doorman_boards::Board& board, const fs::path& boardZip, std::string* error,
+             const std::function<void(float)>& progress) {
   std::vector<uint8_t> data;
   const std::string package = Utf8(boardZip);
   if (!lh::dfu::ReadZipEntry(package, "install.uf2", &data)) {
@@ -335,30 +352,32 @@ bool CopyUf2(const Uf2Drive& d, const fs::path& boardZip, std::string* error, co
     *error = lh::i18n::Fmt(TR("invalid UF2 image in %s"), package.c_str());
     return false;
   }
-  // With a SoftDevice: the jump from its end to the stub (any SoftDevice version; its end read from the flash).
-  const std::string sd = lh::slimevr_flash::Upper(lh::slimevr_flash::Trim(d.softDevice));
-  if (!sd.empty() && sd != "NOT FOUND" && sd != "NONE") {
+  // With a SoftDevice: the jump from its end to the stub (any SoftDevice version; its end read from the flash), or
+  // the build that has no place for one put over it.
+  size_t first = 0;   // blocks that have to be on the dongle before the rest
+  if (lh::slimevr_flash::ReportsSoftDevice(d.softDevice)) {
     std::vector<uint8_t> current(64 * 512);
     std::ifstream in(d.mount / "CURRENT.UF2", std::ios::binary);
     in.read(reinterpret_cast<char*>(current.data()), std::streamsize(current.size()));
     current.resize(in ? current.size() : size_t(std::max<std::streamsize>(0, in.gcount())) / 512 * 512);
-    uint32_t sdEnd = 0;
-    if (!lh::slimevr_flash::SoftDeviceEnd(current, &sdEnd)) {
-      *error = TR("couldn't read where the SoftDevice ends (CURRENT.UF2); refusing to flash");
+    if (!lh::slimevr_flash::FitToSoftDevice(&data, current, board, &first, error)) {
+      if (error->empty()) *error = TR("couldn't read where the SoftDevice ends (CURRENT.UF2); refusing to flash");
       return false;
     }
-    if (!lh::slimevr_flash::AddSoftDeviceJump(&data, sdEnd, error)) return false;
   }
   const fs::path target = d.mount / "FIRMWARE.UF2";
   std::ofstream out(target, std::ios::binary | std::ios::trunc);
   if (!out) { *error = TR("couldn't write to the dongle's drive"); return false; }
   // In 512-byte blocks, as UF2 is: the bootloader writes each block as it arrives and resets
   // once the last one is in, so the end of the copy may report an error that isn't one.
-  for (size_t off = 0; off < data.size(); off += 512 * 16) {
-    const size_t n = std::min<size_t>(512 * 16, data.size() - off);
+  for (size_t off = 0, n = 0; off < data.size(); off += n) {
+    n = std::min<size_t>(512 * 16, (off < first * 512 ? first * 512 : data.size()) - off);
     out.write(reinterpret_cast<const char*>(data.data() + off), std::streamsize(n));
     out.flush();
-    if (!out && off + n < data.size()) { *error = TR("the UF2 drive stopped accepting firmware blocks"); return false; }
+    if ((!out && off + n < data.size()) || (off + n == first * 512 && !FlushToDevice(target))) {
+      *error = TR("the UF2 drive stopped accepting firmware blocks");
+      return false;
+    }
     if (progress) progress(float(off + n) / float(data.size()));
   }
   out.close();

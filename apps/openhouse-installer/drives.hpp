@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "common/doorman_boards.hpp"
 #include "system.hpp"
 
 namespace openhouse::installer {
@@ -36,7 +37,9 @@ struct Uf2Drive : Drive {
   bool is52840 = false;       // INFO_UF2.TXT indicates nRF52840
 };
 std::vector<Uf2Drive> FindUf2Drives();
-bool CopyUf2(const Uf2Drive& d, const fs::path& boardZip, std::string* error, const std::function<void(float)>& progress);
+// `board`: the build in `boardZip`, picked for this drive (ChooseUf2Build).
+bool CopyUf2(const Uf2Drive& d, const lh::doorman_boards::Board& board, const fs::path& boardZip, std::string* error,
+             const std::function<void(float)>& progress);
 
 void Eject(const Drive& d);  // Linux: unmount; Windows: nothing (the device resets itself)
 

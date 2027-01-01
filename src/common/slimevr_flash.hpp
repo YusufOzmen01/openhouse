@@ -167,6 +167,99 @@ inline bool AddSoftDeviceJump(std::vector<uint8_t>* uf2, uint32_t sdEnd, std::st
   return true;
 }
 
+// INFO_UF2.TXT's SoftDevice line names one ("" and "not found": none known).
+inline bool ReportsSoftDevice(const std::string& description) {
+  const std::string sd = Upper(Trim(description));
+  return !sd.empty() && sd != "NOT FOUND" && sd != "NONE";
+}
+
+// ---- a leftover SoftDevice (UF2 boards whose only build has none) ----
+// SlimeVR receivers run their app right behind the MBR, and their boards' builds do too (stub at 0x1000). One can
+// still hold a SoftDevice: from a Watchman radio image, or from its bootloader's own release file before any app.
+// Its bootloader (Adafruit's from 0.4.0 on, the first with a SoftDevice line in INFO_UF2.TXT) takes UF2 blocks from
+// 0x1000 up, a SoftDevice's place included, and goes by the magic at 0x3004 alone: there, it starts the SoftDevice (by
+// the address at 0x1004), then the app at the SoftDevice's end; not there, the app at 0x1000. Our stub ends at 0x1900,
+// so copied as it is the magic stays, and the stub would be started in the SoftDevice's place, from inside the
+// bootloader's call: most likely nothing shows up on USB until a double reset (from the sources, never seen).
+
+// The build for a board's UF2 drive. As ValidateUf2Layout, and on a SlimeVR bootloader (by the drive's model or
+// board id) also the build without a SoftDevice over one that is there, when the board has no other.
+inline bool ChooseUf2Build(int boardId, const std::string& softDevice, const std::string& driveModel, const std::string& driveBoard,
+                           const lh::doorman_boards::Board** outBoard, std::string* error) {
+  if (ValidateUf2Layout(boardId, softDevice, outBoard, error)) return true;
+  if (!ReportsSoftDevice(softDevice)) return false;
+  const auto* board = lh::doorman_boards::FindExact(boardId, false);
+  const std::string drive = Upper(driveModel + "\n" + driveBoard);
+  if (!board || std::strcmp(board->bootloader, "uf2") != 0 || !board->slimevrBoard[0] ||
+      (drive.find("SLIMEVR") == std::string::npos && drive.find("SLIMENRF") == std::string::npos)) return false;
+  if (outBoard) *outBoard = board;
+  if (error) error->clear();
+  return true;
+}
+
+// Makes an install image for 0x1000 take a SoftDevice's place: the image's bytes at 0x3000 (where it has none, a
+// block of 0xFF) wipe the magic. Order, for a dongle unplugged halfway: the payload first, with the SoftDevice whole
+// and in use (so what was installed still starts, but for generic833_sd, whose own payload it overwrites), then 0x3000,
+// and the SoftDevice's vectors at 0x1000 last. Cut from there on, it takes a double reset and another install.
+// sdEnd: the SoftDevice's end; appEnd: where the bootloader stops writing. No payload inside the one or past the other.
+// *first: the blocks that must be on the dongle before any of the rest is sent.
+inline bool ReplaceSoftDevice(std::vector<uint8_t>* uf2, uint32_t sdEnd, uint64_t appEnd, size_t* first, std::string* error) {
+  const auto bad = [&] { if (error) *error = TR("invalid UF2 image"); return false; };
+  if (uf2->empty() || uf2->size() % 512) return bad();
+  std::vector<uint8_t> payload, info, vectors;
+  uint32_t lowest = 0xFFFFFFFFu;
+  bool own = false;   // the image has a block at 0x3000
+  for (size_t off = 0; off < uf2->size(); off += 512) {
+    const uint8_t* b = uf2->data() + off;
+    const uint32_t addr = Rd32(b + 12);
+    // What the bootloader passes over without an error (ghostfat.c: is_uf2_block with its family and "no flash" flags,
+    // the family, its app space) can't be in there.
+    if (!IsUf2Block(b) || (Rd32(b + 8) & 0x2001) != 0x2000 || Rd32(b + 16) != 256 || addr % 256 ||
+        Rd32(b + 28) != Rd32(uf2->data() + 28) || addr >= appEnd) return bad();
+    if (addr >= 0x4000 && addr < sdEnd) return bad();
+    lowest = std::min(lowest, addr);
+    auto& part = addr >= 0x4000 ? payload : addr >= 0x3000 ? info : vectors;
+    part.insert(part.end(), b, b + 512);
+    if (addr == 0x3000) {
+      own = true;
+      if (Rd32(b + 32 + 4) == 0x51B1E5DBu) return bad();
+    }
+  }
+  if (lowest != 0x1000) return bad();
+  if (!own) {
+    std::vector<uint8_t> blank(uf2->begin(), uf2->begin() + 512);
+    Wr32(blank.data() + 12, 0x3000);
+    std::fill(blank.begin() + 32, blank.begin() + 32 + 256, uint8_t(0xFF));
+    info.insert(info.begin(), blank.begin(), blank.end());
+  }
+  std::vector<uint8_t> out = std::move(payload);
+  out.insert(out.end(), info.begin(), info.end());
+  *first = out.size() / 512;
+  out.insert(out.end(), vectors.begin(), vectors.end());
+  for (size_t i = 0; i < out.size() / 512; ++i) {   // renumbered: the bootloader resets once it has every block
+    Wr32(out.data() + i * 512 + 20, uint32_t(i));
+    Wr32(out.data() + i * 512 + 24, uint32_t(out.size() / 512));
+  }
+  *uf2 = std::move(out);
+  return true;
+}
+
+// An install image for a dongle whose bootloader reports a SoftDevice: `board` is the build picked for it
+// (ChooseUf2Build), `currentUf2` the start of its CURRENT.UF2. *first: as ReplaceSoftDevice, 0 when any order will do.
+// False with an empty *error: the flash couldn't be read, or doesn't bear the report out.
+inline bool FitToSoftDevice(std::vector<uint8_t>* uf2, const std::vector<uint8_t>& currentUf2,
+                            const lh::doorman_boards::Board& board, size_t* first, std::string* error) {
+  *first = 0;
+  uint32_t end = 0;
+  if (error) error->clear();
+  // (CURRENT.UF2 starts where the bootloader's app space does: before 0.4.0 that was 0x26000.)
+  if (!SoftDeviceEnd(currentUf2, &end) || (!board.softdevice && Rd32(currentUf2.data() + 12) != 0x1000)) return false;
+  if (board.softdevice) return AddSoftDeviceJump(uf2, end, error);
+  // CURRENT.UF2 is the bootloader's whole app space, 256 bytes a block.
+  const uint64_t appEnd = 0x1000 + uint64_t(Rd32(currentUf2.data() + 24)) * 256;
+  return ReplaceSoftDevice(uf2, end, appEnd, first, error);
+}
+
 enum class PickStatus { Wait, Matched, Error };
 
 struct Uf2Candidate {

@@ -30,6 +30,13 @@ the Linux and Windows jobs package that (OPENHOUSE_FIRMWARES); `scripts/build-al
 | `doorman_dongle_sd.uf2` | dongles whose UF2 bootloader sits on Nordic's MBR/SoftDevice (the usual Adafruit-style bootloader) | 0x27000 (`ld/stub_sd.ld`); the installer adds a jump at the SoftDevice's own end (any version) | from 0x20003400 (SoftDevice RAM untouched) |
 | `doorman_dongle_nosd.uf2` | UF2 bootloader without SoftDevice | 0x1000 (`ld/app_nosd.ld`) | from 0x20000000 |
 
+A SlimeVR receiver board has only the build without one. Where its dongle still holds a SoftDevice (a Watchman radio
+image, or the bootloader's own release file), the installer puts that build over it (`ReplaceSoftDevice` in
+`src/common/slimevr_flash.hpp`). The stub alone isn't enough: the bootloader goes by the magic at 0x3004, past the
+stub's end, so the install wipes 0x3000 too, before the first block at 0x1000. With the magic still there, the
+bootloader would start our stub in the SoftDevice's place, and the dongle most likely wouldn't show up until a double
+reset (from the sources, never seen). Other bootloaders are refused: there the SoftDevice may be the board's own.
+
 Info (cmd 0x01) reports which variant is running, whether the SoftDevice magic is still in flash and
 the board (byte 57: 0 UF2, 1 Holyiot 21017, 2 Nordic nRF52840 Dongle PCA10059);
 doorman-dongle-manager picks the file name from that. Flash end 0xED000; the **paired table** is page 0xEC000
