@@ -8,11 +8,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <map>
 #include "platform/platform.hpp"
+#include "platform/settings_file.hpp"
+#include "runtime/driver_session.hpp"
 #include <random>
 #include <tuple>
 #include <sstream>
@@ -2768,6 +2771,34 @@ TEST(CoveredHold, ExceptListIsReadAndSaved) {
   EXPECT_FALSE(j.contains("holdCoveredExcept"));
   j = run(R"({"disabledDevices": []})", [](Session& s) { s.SetDeviceHoldCovered("LHR-B", false); });
   EXPECT_EQ(j.value("holdCoveredExcept", nlohmann::json(nullptr)), nlohmann::json({"LHR-B"}));
+  std::filesystem::remove(path);
+}
+
+TEST(CoveredHold, DeviceEditsPreserveOtherKeysAndRespectHostPersistence) {
+  const auto path = std::filesystem::temp_directory_path() / ("lh-device-" + std::to_string(lh::platform::ProcessId()) + ".json");
+  SessionOptions options;
+  options.replayPath = "no-such-capture.lhraw";
+  options.settingsPath = path.string();
+  for (bool standalone : {false, true}) {
+    { std::ofstream(path) << "{}"; }
+    auto session = standalone ? Session::Create(options) : lh::runtime::DriverSession::Create(
+        options, [](const auto& file) { return lh::platform::ReadSettingsFile(file); });
+    std::string error;
+    session->Start(&error);
+    // A second editor added B after startup.
+    std::ofstream(path) << R"({"vrchatCalibration":false,"disabledDevices":["B"],"disableImuDevices":["B"],"holdCoveredExcept":["B"]})";
+    session->SetDeviceEnabled("A", false);
+    session->SetDeviceImuDisabled("A", true);
+    session->SetDeviceHoldCovered("A", false);
+    const auto settings = nlohmann::json::parse(std::ifstream(path));
+    EXPECT_EQ(settings.at("vrchatCalibration"), false);
+    for (const auto* key : {"disabledDevices", "disableImuDevices", "holdCoveredExcept"})
+      EXPECT_EQ(settings.at(key), standalone ? nlohmann::json({"A", "B"}) : nlohmann::json({"B"}));
+    { std::ofstream(path) << "{"; }
+    session->SetDeviceEnabled("B", true);
+    EXPECT_EQ(std::filesystem::file_size(path), 1u);
+    session->Stop();
+  }
   std::filesystem::remove(path);
 }
 
