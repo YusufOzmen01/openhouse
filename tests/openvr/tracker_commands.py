@@ -128,6 +128,7 @@ def exercise(home, connection, log, settings, steam=None, capture=False, edits=N
                     assert b"missing: " + bytes(roles) in archive.read("info.txt")
                 batch(*([change] * 6))  # keep an edit in flight until the five-second replay ends
                 assert signal.sigtimedwait({signal.SIGIO}, 2)
+                edits.stdin.close()
                 assert edits.wait(timeout=10) == 0
         assert temp.read_bytes() == b"unrelated"
         temp.unlink()
@@ -630,9 +631,9 @@ for _ in range(250):
                     host.wait()
     profile.unlink()
 
-    def replay(executable, seconds, steam=None, capture=False, edits=False):
+    def replay(executable, steam=None, capture=False, edits=False):
         driver, source = (sys.argv[4], "live") if capture else sys.argv[2:4]
-        with subprocess.Popen([executable, driver, source, str(seconds), "--telemetry"], env=env) as host:
+        with subprocess.Popen([executable, driver, source, "0", "--telemetry"], env=env, stdin=subprocess.PIPE) as host:
             while host.poll() is None:
                 try:
                     connection = socket.create_connection(address, timeout=3)
@@ -642,6 +643,7 @@ for _ in range(250):
                 with connection:
                     exercise(home, connection, log, settings, steam, capture, host if edits else None)
                 if steam or capture or edits:
+                    host.stdin.close()
                     assert host.wait(timeout=18) == 0
                 else:
                     # Keep the log leased through Cleanup. A blocking open would wait for the 45 s lease timeout.
@@ -651,6 +653,7 @@ for _ in range(250):
                         output.flush()
                         log.with_name("output_log_newer.txt").write_text("newer log\n")
                         assert signal.sigtimedwait({signal.SIGIO}, 2), "no shutdown poll"
+                        host.stdin.close()
                         assert host.wait(timeout=11) == 0
                 return
             raise AssertionError("no driver telemetry")
@@ -659,15 +662,15 @@ for _ in range(250):
     initial_roles = roles.read_text()
     env.update(LH_TEST_SIDECAR=str(home / "sidecar"), LH_TEST_DELAY_STORAGE=str(home / "delay-storage"), LH_TEST_FAIL_THREAD=str(home / "fail-thread"), LH_TEST_FAIL_CAPTURE=str(home / "fail-capture"))
     env["LH_REPLAY"] = ""  # empty and unset both use the live clock
-    replay(sys.argv[1], 29, capture=True)
+    replay(sys.argv[1], capture=True)
     del env["LH_REPLAY"]
     roles.write_text(initial_roles)  # the helper test clears the waist override
     helper.unlink()
     (app / "recordings/earlier.lhraw").write_bytes(b"LHRAW001")
     settings.write_text('{"vrchatCalibration":false,"other":42}')
-    replay(sys.argv[1], 5, edits=True)
+    replay(sys.argv[1], edits=True)
     settings.write_text("{")  # a half-written preference file must not enable VRChat
-    replay(sys.argv[1], 16)
+    replay(sys.argv[1])
     vrserver = home / "vrserver"
     vrserver.symlink_to(Path(sys.argv[1]).resolve())
     steam = home / "steam-role"
@@ -679,7 +682,7 @@ for _ in range(250):
     migration.parent.mkdir(exist_ok=True)
     os.mkfifo(migration)
     env.pop("STEAMVR_PATH")
-    replay(vrserver, 12, steam)
+    replay(vrserver, steam)
     # A late external search must not block shutdown on a leased manifest.
     paths = config.parent / "openvr/openvrpaths.vrpath"
     paths.unlink()

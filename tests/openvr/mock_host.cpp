@@ -11,6 +11,7 @@
 #include "fake_mailbox.hpp"
 #include <cerrno>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -294,7 +295,16 @@ int main(int argc, char** argv) {
   double nextCount = 0;
   const bool reuse = argc > 4 && std::string(argv[4]) == "--reuse";
   bool restarted = false, standbyTested = false;
-  while (elapsed() < seconds) {
+  while (seconds == 0 || elapsed() < seconds) {
+#ifdef __linux__
+    // Tracker command tests close stdin when the final operation is in flight.
+    if (seconds == 0) {
+      pollfd input{STDIN_FILENO, POLLIN, 0};
+      if (poll(&input, 1, 0) != 0) break;
+    }
+#else
+    if (seconds == 0) break;
+#endif
     if (reuse && !restarted && elapsed() >= seconds / 2) {
       provider->Cleanup();
       if (live && std::getenv("LH_TEST_REUSE")) {
