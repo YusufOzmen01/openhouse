@@ -51,6 +51,7 @@ struct Keyframe {
 struct SolvedBase {
   Eigen::Isometry3d worldFromBase = Eigen::Isometry3d::Identity();
   double positionVariance = 0, rotationVariance = 0;  // traces
+  bool covarianceValid = false;
   int keyframes = 0;
   int fresh = 0;   // of them, new since the last solve
   double rms = 0;  // radians
@@ -105,16 +106,25 @@ class KeyframeStore {
   bool Add(std::shared_ptr<const Keyframe> keyframe, const std::optional<Eigen::Isometry3d>& worldFromDevice);
   void DropBase(uint32_t base);
   void Clear() { entries_.clear(); }
-  std::vector<std::shared_ptr<const Keyframe>> All() const;
+  // Insertion order keeps the unsubmitted views at the back, even after removals.
+  bool HasFresh() const { return !entries_.empty() && entries_.back().state == State::Fresh; }
+  RoomSolveInput TakeInput();
+  void RetrySubmitted();
   size_t Size() const { return entries_.size(); }
 
  private:
+  enum class State { Fresh, Submitted, Old };
   struct Entry {
     std::shared_ptr<const Keyframe> keyframe;
     std::optional<Eigen::Isometry3d> pose;
+    State state = State::Fresh;
   };
   size_t capacity_;
   std::vector<Entry> entries_;
 };
+
+class RoomMap;
+// Session decision after a background solve returns to the same room.
+bool AcceptRoomSolve(RoomMap& room, KeyframeStore& store, uint64_t bumps);
 
 }  // namespace lh::runtime

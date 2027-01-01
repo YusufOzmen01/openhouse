@@ -34,6 +34,7 @@
 #include "runtime/model_scale.hpp"
 #include "runtime/room_map.hpp"
 #include "runtime/room_solver.hpp"
+#include "runtime/session_test.hpp"
 #include "runtime/sob_channels.hpp"
 #include "tracking/lighthouse_model.hpp"
 #ifdef LH_TEST_USB
@@ -648,6 +649,64 @@ TEST(RoomMap, KeepsA2StationsChannelAcrossARestart) {
   ASSERT_TRUE(restarted.Load(path));
   ASSERT_TRUE(restarted.KnownConfigs().count(7));
   EXPECT_EQ(restarted.KnownConfigs().at(7).second.sobChannel, 4);
+}
+
+TEST(RoomMap, FixedPosesCannotConfirmAPlacement) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  const auto peer = Pose(0, 0, -3, 0);
+  room.ApplySolved(2, peer, 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_EQ(room.OriginGauge(), 2u);
+  const auto observations = room.Base(2)->observations;
+  room.ApplySolved(2, peer, 0, 0, 150, 1e-4);
+  EXPECT_EQ(room.Base(2)->observations, observations);
+
+  room.Bump(1, "synthetic movement");
+  ASSERT_TRUE(room.OriginRelearning());
+  const auto epoch = room.OriginEpoch();
+  for (double variance : {0., -1., double(NAN)}) {
+    room.ApplyOriginSolved(room.Base(1)->worldFromBase, variance, 80);
+    EXPECT_TRUE(room.OriginRelearning());
+    EXPECT_EQ(room.OriginEpoch(), epoch);
+  }
+  room.ApplyOriginSolved(Pose(.08, 0, 0, 2), 1e-6, 80);
+  EXPECT_FALSE(room.OriginRelearning());
+  EXPECT_EQ(room.OriginEpoch(), epoch + 1);
+}
+
+TEST(SessionRoom, OriginReplacementRequiresMeasuredCovariance) {
+  auto session = Session::Create();
+  auto& room = SessionRoomTestAccess::Map(*session);
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  room.ApplySolved(2, Pose(0, 0, -3, 0), 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_EQ(room.OriginGauge(), 2u);
+  room.Bump(1, "synthetic movement");
+  ASSERT_TRUE(room.OriginRelearning());
+  const auto epoch = room.OriginEpoch();
+  const auto before = room.Base(1)->worldFromBase;
+
+  RoomSolveOutput out;
+  out.ok = true;
+  auto& origin = out.bases[1];
+  origin.keyframes = origin.fresh = 80;
+  origin.worldFromBase = Pose(.08, 0, 0, 2);
+  // The positive fallback can pass the variance threshold even when covariance failed.
+  origin.positionVariance = origin.rotationVariance = .0008;
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_TRUE(room.OriginRelearning());
+  EXPECT_EQ(room.OriginEpoch(), epoch);
+  EXPECT_TRUE(room.Base(1)->worldFromBase.isApprox(before));
+
+  origin.covarianceValid = true;
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_FALSE(room.OriginRelearning());
+  EXPECT_TRUE(room.Base(1)->worldFromBase.isApprox(origin.worldFromBase));
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_EQ(room.OriginEpoch(), epoch + 1);
 }
 
 TEST(RoomMap, LearnsRefinesAndRelearnsBases) {
@@ -2423,6 +2482,227 @@ namespace {
 using namespace lh;
 using namespace lh::runtime;
 
+class RoomSubmission : public testing::Test {
+ protected:
+  std::unique_ptr<Session> session = Session::Create();
+  RoomMap& room = SessionRoomTestAccess::Map(*session);
+  KeyframeStore& store = SessionRoomTestAccess::Store(*session);
+
+  void SetUp() override {
+    room.OnBaseSeen(Config(1), {});
+    ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+    for (uint32_t base : {2u, 3u}) {
+      room.OnBaseSeen(Config(base), {});
+      room.ApplySolved(base, Pose(base, 0, -3, 0), 1e-6, 1e-7, 99, 1e-4);
+    }
+  }
+
+  void Add(uint32_t primary, uint32_t other) {
+    auto view = std::make_shared<Keyframe>();
+    view->primary = primary;
+    view->samples[other] = {};
+    ASSERT_TRUE(store.Add(view, std::nullopt));
+  }
+};
+
+TEST_F(RoomSubmission, BumpBeforeSubmissionDropsStaleViewsBeforeCheckingForWork) {
+  Add(1, 2);
+  Add(1, 3);
+  ASSERT_EQ(store.TakeInput().fresh, 2);
+  Add(3, 1);
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  room.Bump(3, "after waking solver");
+  EXPECT_FALSE(SessionRoomTestAccess::Due(*session));
+  EXPECT_EQ(store.Size(), 1u);
+
+  Add(1, 3);
+  Add(1, 2);
+  room.Bump(3, "moved again while relearning");
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  const auto input = store.TakeInput();
+  ASSERT_EQ(input.keyframes.size(), 2u);
+  EXPECT_EQ(input.fresh, 1);
+  for (const auto& view : input.keyframes) EXPECT_TRUE(view->samples.contains(2));
+}
+
+TEST_F(RoomSubmission, DiscardingViewsDuringAFitInvalidatesItsSnapshot) {
+  Add(1, 2);
+  const auto before = room.Bumps();
+  ASSERT_EQ(store.TakeInput().fresh, 1);
+  for (int i = 0; i < 10; ++i) room.Observe("dev", 1, 2, Pose(4, 0, -3, 0).inverse(), 1e-5, 1e-6, i);
+  EXPECT_FALSE(SessionRoomTestAccess::Due(*session));
+  EXPECT_EQ(store.Size(), 0u);
+  EXPECT_NE(room.Bumps(), before);
+}
+
+TEST_F(RoomSubmission, MovementDuringApplicationRetriesOnlyUnusedPeerCredit) {
+  room.ApplySolved(3, room.Base(3)->worldFromBase, 1e-6, 1e-7, 99, 1e-4, 1);
+  ASSERT_TRUE(RoomMap::Locked(*room.Base(3)));
+  RoomSolveOutput out;
+  out.ok = true;
+  auto& moved = out.bases[3];
+  moved.worldFromBase = Pose(3, 0, -3, 5);
+  moved.devices = moved.supportingDevices = 2;
+  moved.keyframes = 40;
+  moved.fresh = 1;
+  auto& peer = out.bases[2];
+  peer.worldFromBase = room.Base(2)->worldFromBase;
+  peer.keyframes = 40;
+  peer.positionVariance = peer.rotationVariance = 1e-6;
+  Add(1, 2);
+  store.TakeInput();
+  for (int vote = 1; vote <= 3; ++vote) {
+    Add(1, 3);
+    if (vote == 3) {
+      Add(1, 2);
+      peer.fresh = 1;
+    }
+    store.TakeInput();
+    SessionRoomTestAccess::Apply(*session, out);
+  }
+  ASSERT_TRUE(room.Base(3)->relearn);
+  EXPECT_EQ(room.Base(2)->observations, 99);
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  const auto retry = store.TakeInput();
+  ASSERT_EQ(retry.keyframes.size(), 2u);
+  EXPECT_EQ(retry.fresh, 1);
+  out.bases.erase(3);
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_EQ(room.Base(2)->observations, 100);
+  EXPECT_FALSE(store.HasFresh());
+}
+
+TEST_F(RoomSubmission, RetriedViewVotesForMovementOnlyOnce) {
+  RoomSolveOutput out;
+  out.ok = true;
+  for (uint32_t base : {2u, 3u, 4u}) {
+    room.OnBaseSeen(Config(base), {});
+    room.ApplySolved(base, Pose(base, 0, -3, 0), 1e-6, 1e-7, 150, 1e-4, 1);
+    ASSERT_TRUE(RoomMap::Locked(*room.Base(base)));
+    auto& b = out.bases[base];
+    b.worldFromBase = Pose(base, 0, -3, base == 4 ? 0 : 5);  // One steady witness rules out a moved origin.
+    b.keyframes = 40;
+    b.devices = b.supportingDevices = 2;
+  }
+  out.bases[3].fresh = 1;
+  for (int vote = 1; vote <= 3; ++vote) {
+    Add(1, 3);
+    if (vote > 1) {
+      Add(1, 2);
+      out.bases[2].fresh = 1;
+    }
+    store.TakeInput();
+    SessionRoomTestAccess::Apply(*session, out);
+  }
+  ASSERT_TRUE(room.Base(3)->relearn);
+  out.bases.erase(3);
+  ASSERT_EQ(store.TakeInput().fresh, 1);
+  SessionRoomTestAccess::Apply(*session, out);
+  ASSERT_TRUE(RoomMap::Locked(*room.Base(2)));
+  Add(1, 2);
+  ASSERT_EQ(store.TakeInput().fresh, 1);
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_TRUE(room.Base(2)->relearn);
+}
+
+TEST_F(RoomSubmission, MovedOriginDiscardsOnlyViewsUsingTheOrigin) {
+  Add(1, 2);
+  Add(2, 3);
+  store.TakeInput();
+  RoomSolveOutput out;
+  out.ok = true;
+  for (uint32_t base : {2u, 3u}) {
+    auto& moved = out.bases[base];
+    moved.worldFromBase = Pose(base, 0, -3, 5);
+    moved.keyframes = 40;
+    moved.fresh = 1;
+  }
+  SessionRoomTestAccess::Apply(*session, out);
+  ASSERT_TRUE(room.OriginRelearning());
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  const auto retry = store.TakeInput();
+  ASSERT_EQ(retry.keyframes.size(), 1u);
+  EXPECT_EQ(retry.keyframes.front()->primary, 2u);
+  EXPECT_EQ(retry.fresh, 1);
+}
+
+TEST(SessionRoom, BumpDuringSolveRetriesOnlySurvivingSubmissions) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  for (uint32_t base : {2u, 3u}) {
+    room.OnBaseSeen(Config(base), {});
+    room.ApplySolved(base, Pose(base, 0, -3, 0), 1e-6, 1e-7, 150, 1e-4);
+  }
+  KeyframeStore store;
+  auto add = [&](uint32_t other) {
+    auto view = std::make_shared<Keyframe>();
+    view->primary = 1;
+    view->samples[other] = {};
+    EXPECT_TRUE(store.Add(view, std::nullopt));
+    return view;
+  };
+  const auto old = add(2);
+  EXPECT_EQ(store.TakeInput().fresh, 1);
+  const auto good = add(2);
+  add(3);
+  const auto bumps = room.Bumps();
+  const auto input = store.TakeInput();
+  ASSERT_EQ(input.fresh, 2);
+  room.Bump(3, "station turned during solve");
+  EXPECT_FALSE(AcceptRoomSolve(room, store, bumps));
+  ASSERT_TRUE(store.HasFresh());
+  const auto retry = store.TakeInput();
+  ASSERT_EQ(retry.keyframes.size(), 2u);
+  EXPECT_EQ(retry.keyframes.front(), old);
+  EXPECT_EQ(retry.keyframes.back(), good);
+  EXPECT_EQ(retry.fresh, 1);
+  EXPECT_TRUE(AcceptRoomSolve(room, store, room.Bumps()));
+  EXPECT_FALSE(store.HasFresh());
+
+  add(2);
+  const auto before = room.Bumps();
+  EXPECT_EQ(store.TakeInput().fresh, 1);
+  room.Bump(2, "all views affected");
+  EXPECT_FALSE(AcceptRoomSolve(room, store, before));
+  EXPECT_FALSE(store.HasFresh());
+  EXPECT_EQ(store.Size(), 0u);
+}
+
+TEST(KeyframeStore, DroppingAStationNeverMakesAnOldViewFresh) {
+  KeyframeStore store(3);
+  auto add = [&](uint32_t primary, uint32_t other) {
+    auto view = std::make_shared<Keyframe>();
+    view->primary = primary;
+    view->samples[other] = {};
+    EXPECT_TRUE(store.Add(view, std::nullopt));
+    return view;
+  };
+  const auto old = add(1, 2);
+  EXPECT_EQ(store.TakeInput().fresh, 1);
+  add(1, 3);
+  store.DropBase(3);  // relearn a station seen by the new view
+  EXPECT_FALSE(store.HasFresh());
+  EXPECT_EQ(store.TakeInput().fresh, 0);
+
+  add(3, 1);
+  const auto kept = add(2, 1);
+  store.DropBase(3);  // conflict on a primary
+  ASSERT_TRUE(store.HasFresh());
+  const auto input = store.TakeInput();
+  ASSERT_EQ(input.keyframes.size(), 2u);
+  EXPECT_EQ(input.keyframes.front(), old);
+  EXPECT_EQ(input.keyframes.back(), kept);
+  EXPECT_EQ(input.fresh, 1);
+
+  for (int i = 0; i < 4; ++i) add(1, 2);
+  EXPECT_EQ(store.TakeInput().fresh, 3);
+  add(2, 3);
+  store.Clear();
+  EXPECT_FALSE(store.HasFresh());
+  EXPECT_EQ(store.TakeInput().fresh, 0);
+}
+
 // Simulated room: exact LH1 angles for a real Knuckles model at known poses.
 TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
   const auto config = ReadFile(kCapture + "/device-configs/device-1.json");
@@ -2492,6 +2772,8 @@ TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
   EXPECT_LT(Eigen::AngleAxisd(solved.rotation().transpose() * worldFromB.rotation()).angle(), 0.0005);
   EXPECT_LT(out.rms, 1e-4);
   EXPECT_GT(out.bases.at(2).positionVariance, 0);
+  EXPECT_TRUE(out.bases.at(2).covarianceValid);
+  EXPECT_FALSE(out.bases.at(1).covarianceValid);
   // The origin never moves.
   EXPECT_TRUE(out.bases.at(1).worldFromBase.isApprox(worldFromA));
 }
