@@ -2799,7 +2799,7 @@ TEST(DeviceSettings, WaitsForBaselineBeforeExposingReplayedDevices) {
   ASSERT_NE(input, nullptr);
   EXPECT_EQ(input->CoveredHoldSeconds(), 0);
   { std::ofstream(path) << R"({"controllers":{"left":"LHR-69965007"},"disabledDevices":["LHR-002169E6"],
-                                "holdCoveredTrackers":true,"holdCoveredExcept":["LHR-002169E6"]})"; }
+                                "mixedLight":1,"holdCoveredTrackers":true,"holdCoveredExcept":["LHR-002169E6"]})"; }
   bool left = false, tracker = false;
   for (int i = 0; i < 100 && !(left && tracker); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -2809,6 +2809,7 @@ TEST(DeviceSettings, WaitsForBaselineBeforeExposingReplayedDevices) {
     }
   }
   EXPECT_TRUE(left && tracker);
+  EXPECT_FALSE(session->MixedLight().enabled);
   EXPECT_EQ(input->CoveredHoldSeconds(), 1e9);
   session->Stop();
   std::filesystem::remove(path);

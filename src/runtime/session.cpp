@@ -2774,6 +2774,10 @@ void SessionImpl::ApplySettings(const json& j) {
         roles_[serial] = r;
       }
     }
+  } catch (const std::exception& e) {
+    Emit(SessionEventType::Log, "", "settings " + settingsPath_ + ": " + e.what());
+  }
+  try {
     if (!explicitHold_)
       ConfigureHold(j.value("holdCoveredTrackers", false), j.value("holdCoveredControllers", false),
                     1e9,  // as the driver: held for as long as they're connected
