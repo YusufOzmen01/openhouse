@@ -54,7 +54,9 @@ TEST_F(CaptureFailure, WaitsForCloseAndReportsItsResult) {
   fault = HoldClose;
   auto stopped = std::async(std::launch::async, record);
   closing.wait(false);
-  EXPECT_EQ(stopped.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_FALSE(transport.FinishCapture(0));
+  // Hold past the old ten-second default. Only the explicit wait above may time out.
+  EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(10500)), std::future_status::timeout);
   fault = None;
   fault.notify_one();
   EXPECT_TRUE(stopped.get());
