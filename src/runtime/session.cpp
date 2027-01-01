@@ -623,6 +623,8 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   std::set<std::string> disableImuDevices_;
   double smoothPosition_ = DeviceTracker::kDefaultSmoothing, smoothRotation_ = DeviceTracker::kDefaultSmoothing;
   bool reportAcceleration_ = true;
+  void ConfigureHold(bool trackers, bool controllers, double seconds, bool body, bool arms);
+  bool explicitHold_ = false;
   bool holdCoveredTrackers_ = false, holdCoveredControllers_ = false;  // SetHoldCovered
   std::set<std::string> holdCoveredExcept_;  // settings.json: these aren't (SetDeviceHoldCovered)
   double holdCoveredSeconds_ = 120;
@@ -2772,6 +2774,10 @@ void SessionImpl::ApplySettings(const json& j) {
         roles_[serial] = r;
       }
     }
+    if (!explicitHold_)
+      ConfigureHold(j.value("holdCoveredTrackers", false), j.value("holdCoveredControllers", false),
+                    1e9,  // as the driver: held for as long as they're connected
+                    j.value("moveCoveredBody", j.value("moveCoveredLegs", false)), j.value("moveCoveredArms", false));
   } catch (const std::exception& e) {
     Emit(SessionEventType::Log, "", "settings " + settingsPath_ + ": " + e.what());
   }
@@ -2779,6 +2785,11 @@ void SessionImpl::ApplySettings(const json& j) {
 
 void SessionImpl::SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) {
   std::lock_guard lock(mutex_);
+  explicitHold_ = true;
+  ConfigureHold(trackers, controllers, seconds, body, arms);
+}
+
+void SessionImpl::ConfigureHold(bool trackers, bool controllers, double seconds, bool body, bool arms) {
   moveCoveredBody_ = body;
   moveCoveredArms_ = arms;
   holdCoveredTrackers_ = trackers;
