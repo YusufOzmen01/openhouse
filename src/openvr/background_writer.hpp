@@ -27,8 +27,8 @@ class BackgroundWriter {
     std::lock_guard lock(mutex_);
     if (running_) return;
     stop_ = false;
-    running_ = true;
     thread_ = std::thread([this] { Main(); });
+    running_ = true;
   }
 
   // `bytes`: a line that's dropped when the disk is that far behind (false). 0: never dropped.
