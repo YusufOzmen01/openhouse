@@ -2254,6 +2254,11 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
     lightCooldown_[serial] = now_ + kCooldown;
     bumped = true;
   }
+  // The retry reuses the peers' fresh views. Only rejection-based strikes are independent of them.
+  if (bumped) {
+    for (auto& [serial, strikes] : lightStrikes_)
+      if (!moved.at(serial).rejected) --strikes;
+  }
   return bumped;
 }
 

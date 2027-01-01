@@ -2514,6 +2514,39 @@ TEST_F(RoomSubmission, MovementDuringApplicationRetriesOnlyUnusedPeerCredit) {
   EXPECT_FALSE(store.HasFresh());
 }
 
+TEST_F(RoomSubmission, RetriedViewVotesForMovementOnlyOnce) {
+  RoomSolveOutput out;
+  out.ok = true;
+  for (uint32_t base : {2u, 3u, 4u}) {
+    room.OnBaseSeen(Config(base), {});
+    room.ApplySolved(base, Pose(base, 0, -3, 0), 1e-6, 1e-7, 150, 1e-4, 1);
+    ASSERT_TRUE(RoomMap::Locked(*room.Base(base)));
+    auto& b = out.bases[base];
+    b.worldFromBase = Pose(base, 0, -3, base == 4 ? 0 : 5);  // One steady witness rules out a moved origin.
+    b.keyframes = 40;
+    b.devices = b.supportingDevices = 2;
+  }
+  out.bases[3].fresh = 1;
+  for (int vote = 1; vote <= 3; ++vote) {
+    Add(1, 3);
+    if (vote > 1) {
+      Add(1, 2);
+      out.bases[2].fresh = 1;
+    }
+    store.TakeInput();
+    SessionRoomTestAccess::Apply(*session, out);
+  }
+  ASSERT_TRUE(room.Base(3)->relearn);
+  out.bases.erase(3);
+  ASSERT_EQ(store.TakeInput().fresh, 1);
+  SessionRoomTestAccess::Apply(*session, out);
+  ASSERT_TRUE(RoomMap::Locked(*room.Base(2)));
+  Add(1, 2);
+  ASSERT_EQ(store.TakeInput().fresh, 1);
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_TRUE(room.Base(2)->relearn);
+}
+
 TEST_F(RoomSubmission, MovedOriginDiscardsOnlyViewsUsingTheOrigin) {
   Add(1, 2);
   Add(2, 3);
