@@ -2104,7 +2104,7 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
   }
   if (room_.OriginRelearning()) {
     const auto o = out.bases.find(origin);
-    if (o != out.bases.end() && o->second.keyframes > 0)
+    if (o != out.bases.end() && o->second.keyframes > 0 && o->second.covarianceValid)
       room_.ApplyOriginSolved(o->second.worldFromBase, o->second.positionVariance, o->second.keyframes);
   } else {
     // Every other base far off at once (three or more bases): it's the origin that moved.

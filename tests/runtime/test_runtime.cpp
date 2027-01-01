@@ -651,6 +651,31 @@ TEST(RoomMap, KeepsA2StationsChannelAcrossARestart) {
   EXPECT_EQ(restarted.KnownConfigs().at(7).second.sobChannel, 4);
 }
 
+TEST(RoomMap, FixedPosesCannotConfirmAPlacement) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  const auto peer = Pose(0, 0, -3, 0);
+  room.ApplySolved(2, peer, 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_EQ(room.OriginGauge(), 2u);
+  const auto observations = room.Base(2)->observations;
+  room.ApplySolved(2, peer, 0, 0, 150, 1e-4);
+  EXPECT_EQ(room.Base(2)->observations, observations);
+
+  room.Bump(1, "synthetic movement");
+  ASSERT_TRUE(room.OriginRelearning());
+  const auto epoch = room.OriginEpoch();
+  for (double variance : {0., -1., double(NAN)}) {
+    room.ApplyOriginSolved(room.Base(1)->worldFromBase, variance, 80);
+    EXPECT_TRUE(room.OriginRelearning());
+    EXPECT_EQ(room.OriginEpoch(), epoch);
+  }
+  room.ApplyOriginSolved(Pose(.08, 0, 0, 2), 1e-6, 80);
+  EXPECT_FALSE(room.OriginRelearning());
+  EXPECT_EQ(room.OriginEpoch(), epoch + 1);
+}
+
 TEST(RoomMap, LearnsRefinesAndRelearnsBases) {
   RoomMap room;
   room.OnBaseSeen(Config(1), {});
@@ -2714,6 +2739,8 @@ TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
   EXPECT_LT(Eigen::AngleAxisd(solved.rotation().transpose() * worldFromB.rotation()).angle(), 0.0005);
   EXPECT_LT(out.rms, 1e-4);
   EXPECT_GT(out.bases.at(2).positionVariance, 0);
+  EXPECT_TRUE(out.bases.at(2).covarianceValid);
+  EXPECT_FALSE(out.bases.at(1).covarianceValid);
   // The origin never moves.
   EXPECT_TRUE(out.bases.at(1).worldFromBase.isApprox(worldFromA));
 }

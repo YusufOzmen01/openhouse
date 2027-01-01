@@ -447,6 +447,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
         const auto at = std::find(freeBases.begin(), freeBases.end(), bases.at(base).v) - freeBases.begin();
         if (haveCov) {
           const auto& c = covs[size_t(at)];  // tangent: [rotation(3), translation(3)]
+          sb.covarianceValid = c.allFinite() && c.diagonal().minCoeff() > 0;
           sb.rotationVariance = 4 * c.diagonal().head<3>().sum();  // tangent δ is a half angle
           sb.positionVariance = c.diagonal().tail<3>().sum();
         } else {

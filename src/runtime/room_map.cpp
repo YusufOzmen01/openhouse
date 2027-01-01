@@ -850,7 +850,7 @@ uint32_t RoomMap::OriginGauge() const {
 
 void RoomMap::ApplyOriginSolved(const Eigen::Isometry3d& pose, double pv, int keyframes) {
   Room* room = ActiveRoom();
-  if (!room || !originRelearn_ || !pose.matrix().allFinite() || pv >= kRelearnVariance) return;
+  if (!room || !originRelearn_ || frozen_ || !pose.matrix().allFinite() || !(pv > 0 && pv < kRelearnVariance)) return;
   for (auto& [serial, b] : room->bases) {
     if (!b.origin) continue;
     const double dp = (b.worldFromBase.translation() - pose.translation()).norm();
@@ -881,6 +881,8 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
   constexpr double kFloorVariance = 3 * 0.001 * 0.001;
   Room* room = ActiveRoom();
   if (!room || !pose.matrix().allFinite() || frozen_ || keyframes <= 0 || Conflicted(serial)) return;
+  // Fixed bases have zero variance. A constraint cannot provide new evidence for its own pose.
+  if (!(pv > 0 && rv > 0) || !std::isfinite(pv) || !std::isfinite(rv)) return;
   auto found = room->bases.find(serial);
   if (found != room->bases.end() && found->second.origin) return;
   if (fresh < 0) fresh = keyframes;

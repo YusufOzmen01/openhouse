@@ -51,6 +51,7 @@ struct Keyframe {
 struct SolvedBase {
   Eigen::Isometry3d worldFromBase = Eigen::Isometry3d::Identity();
   double positionVariance = 0, rotationVariance = 0;  // traces
+  bool covarianceValid = false;
   int keyframes = 0;
   int fresh = 0;   // of them, new since the last solve
   double rms = 0;  // radians
