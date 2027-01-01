@@ -52,15 +52,25 @@ def exercise(client, gate, home, sidecar):
     report = command(3, "record", 2, False)["report"]
     assert not report["path"] and report["error"], report
     assert not failed.exists()
-    raw = Path(command(4, "record", 2, True)["recordingPath"])
+    count = 2
+    if sidecar:
+        (home / "sidecar").write_text("fail")
+        broken = Path(command(4, "record", 2, True)["recordingPath"])
+        report = command(5, "record", 3, False)["report"]
+        assert not report["path"] and "couldn't finish driver log" in report["error"], report
+        assert not broken.exists()
+        assert gzip.decompress(broken.with_suffix(".lhraw.part").read_bytes()).endswith(bytes([1, 2, 3]))
+        (home / "sidecar").unlink()
+        count += 1
+    raw = Path(command(6, "record", count, True)["recordingPath"])
     assert not raw.exists()
-    command(5, "saveRecent", 3, True, b"l")
+    command(7, "saveRecent", count + 1, True, b"l")
     (home / "fail-thread").touch()
-    client.sendall(b'{"type":"command","id":6,"cmd":"record","on":false}\n')
+    client.sendall(b'{"type":"command","id":8,"cmd":"record","on":false}\n')
     reply = next(m for m in messages if m["type"] == "reply")
-    assert reply["id"] == 6 and not reply["ok"], reply
+    assert reply["id"] == 8 and not reply["ok"], reply
     assert next(m for m in messages if m["type"] == "state")["settings"]["recordingPath"] == str(raw)
-    report = command(7, "record", 4, False, b"l")["report"]
+    report = command(9, "record", count + 2, False, b"l")["report"]
     assert not report["error"], report
     with zipfile.ZipFile(report["path"]) as archive:
         data = archive.read("recording/" + raw.name)
@@ -79,7 +89,7 @@ def run(home, sidecar):
     env = {k: v for k, v in os.environ.items() if not k.startswith("LH_")}
     env.update(HOME=home, XDG_CONFIG_HOME=home, XDG_DATA_HOME=home, STEAMVR_PATH=home,
                TMPDIR=home, LH_NO_STOCK_HMD="1", LH_TELEMETRY_PORT=str(address[1]),
-               LH_LOG_LEVEL="debug", LH_TEST_POSE_COUNTS=home / "pose-counts",
+               LH_LOG_LEVEL="debug", LH_TEST_POSE_COUNTS=home / "pose-counts", LH_TEST_SIDECAR=home / "sidecar",
                LH_TEST_DELAY_STORAGE=home / "delay-storage", LH_TEST_FAIL_THREAD=home / "fail-thread")
     if not sidecar:
         env["LH_CAPTURE"] = home / "existing"

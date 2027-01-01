@@ -646,6 +646,7 @@ if(LH_BUILD_TESTS)
       add_library(lh_capture_fixture MODULE tests/openvr/capture_session.cpp)
       target_include_directories(lh_capture_fixture PRIVATE src)
       target_link_libraries(lh_capture_fixture PRIVATE lh_driver_objs lh lh_usb nlohmann_json::nlohmann_json)
+      target_link_options(lh_capture_fixture PRIVATE -Wl,--wrap=gzopen)
       set_target_properties(lh_capture_fixture PROPERTIES CXX_VISIBILITY_PRESET hidden)
       add_dependencies(lh_openvr_host_test lh_capture_fixture)
       add_test(NAME openvr_recording COMMAND ${Python3_EXECUTABLE}

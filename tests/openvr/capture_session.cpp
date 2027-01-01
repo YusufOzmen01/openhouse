@@ -3,6 +3,20 @@
 #include "transport/usb/raw_capture.hpp"
 
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <string_view>
+#include <zlib.h>
+
+extern "C" gzFile __real_gzopen(const char*, const char*);
+extern "C" gzFile __wrap_gzopen(const char* path, const char* mode) {
+  if (const auto marker = std::getenv("LH_TEST_SIDECAR"); marker && std::string_view(path).ends_with(".driver.jsonl.part.gz")) {
+    std::string action;
+    std::ifstream(marker) >> action;
+    if (action == "fail") return nullptr;
+  }
+  return __real_gzopen(path, mode);
+}
 
 namespace lh::runtime {
 namespace {
