@@ -595,7 +595,7 @@ if(LH_BUILD_TESTS)
       # Several Doorman Dongles at once. The test defines hidapi's entry points itself (fake
       # dongles); they replace the static transport's device calls, so no real device is opened.
       add_executable(lh_doorman_dongle_tests tests/unit/test_doorman_dongles.cpp)
-      target_link_libraries(lh_doorman_dongle_tests PRIVATE lh_usb GTest::gtest_main)
+      target_link_libraries(lh_doorman_dongle_tests PRIVATE lh_runtime lh_usb GTest::gtest_main)
       add_test(NAME doorman_dongles COMMAND lh_doorman_dongle_tests)
       set_tests_properties(doorman_dongles PROPERTIES TIMEOUT 60)
       if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

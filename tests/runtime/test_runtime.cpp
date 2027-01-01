@@ -2807,6 +2807,104 @@ TEST(CoveredHold, ExceptListIsReadAndSaved) {
   std::filesystem::remove(path);
 }
 
+TEST(DeviceSettings, WaitsForBaselineBeforeExposingReplayedDevices) {
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  const auto path = std::filesystem::temp_directory_path() / ("lh-baseline-" + std::to_string(lh::platform::ProcessId()));
+  options.settingsPath = path.string();
+  options.disabledDevices = {"LHR-69965007"};
+  { std::ofstream(path) << "{"; }
+  std::string error;
+  options.replayRealtime = false;
+  EXPECT_FALSE(Session::Create(options)->Start(&error));
+  EXPECT_NE(error.find(options.settingsPath), std::string::npos);
+  options.replayRealtime = true;
+  auto session = Session::Create(options);
+  ASSERT_TRUE(session->Start(&error)) << error;
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const auto events = session->PollEvents();
+  EXPECT_EQ(std::count_if(events.begin(), events.end(), [&](const auto& e) {
+    return e.text.find(options.settingsPath) != std::string::npos;
+  }), 1);
+  EXPECT_TRUE(session->Snapshot().devices.empty());
+  { std::ofstream(path) << R"({"controllers":{"left":"LHR-69965007"},"disabledDevices":["LHR-002169E6"]})"; }
+  bool left = false, tracker = false;
+  for (int i = 0; i < 100 && !(left && tracker); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    for (const auto& d : session->Snapshot().devices) {
+      if (d.info.serial == "LHR-69965007") left = !d.info.enabled && d.info.controllerRole == "left_hand";
+      if (d.info.serial == "LHR-002169E6") tracker = !d.info.enabled;
+    }
+  }
+  EXPECT_TRUE(left && tracker);
+  session->Stop();
+  std::filesystem::remove(path);
+}
+
+TEST(DeviceSettings, AttachmentsMergeWithPreinitRegardlessOfBaselineTiming) {
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  const auto root = std::filesystem::temp_directory_path() / ("lh-preinit-" + std::to_string(lh::platform::ProcessId()));
+  std::filesystem::create_directories(root / "preinit");
+  options.settingsPath = (root / "settings.json").string();
+  options.preinitDirectory = (root / "preinit").string();
+  options.replayRealtime = true;
+  const auto saved = nlohmann::json::parse(kTestTrackerConfig);
+  auto live = saved;
+  live["model_number"] = "live";
+  for (const auto* id : {"LHR-EMPTY", "LHR-LIVE", "LHR-LATE", "LHR-SAVED", "LHR-BAD"})
+    std::ofstream(root / "preinit" / (std::string(id) + ".json")) << saved;
+  { std::ofstream(options.settingsPath) << "{"; }
+  auto session = Session::Create(options);
+  auto* sink = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(sink, nullptr);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  sink->OnDeviceAttached("LHR-EMPTY", "");
+  sink->OnDeviceAttached("LHR-LIVE", live.dump());
+  sink->OnDeviceAttached("LHR-BAD", "{");
+  { std::ofstream(options.settingsPath) << "{}"; }
+  std::map<std::string, DeviceInfo> devices;
+  for (int i = 0; i < 100 && !devices.count("LHR-SAVED"); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    for (const auto& d : session->Snapshot().devices) devices[d.info.serial] = d.info;
+  }
+  EXPECT_TRUE(devices["LHR-SAVED"].connected);
+  for (const auto* id : {"LHR-EMPTY", "LHR-BAD", "LHR-LATE"}) EXPECT_EQ(devices[id].configJson, saved.dump());
+  EXPECT_EQ(devices["LHR-LIVE"].model, "live");
+  // Wait for a real pose before delaying storage. Timestamps during bootstrap only track clock offsets.
+  const auto poseTime = [&] {
+    for (const auto& u : session->Updates())
+      if (u.serial == "LHR-002169E6" && u.pose.valid) return u.pose.hostTime;
+    return 0.0;
+  };
+  double first = 0;
+  for (int i = 0; !first && i < 500; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    first = poseTime();
+  }
+  ASSERT_GT(first, 0);
+  lh::platform::SettingsLock storage;
+  ASSERT_TRUE(storage.Acquire(std::chrono::milliseconds(0), nullptr, root / "preinit"));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+  sink->OnDeviceAttached("LHR-LATE", live.dump());
+  double latest = 0;
+  while (latest < first + 0.05 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    latest = poseTime();
+  }
+  EXPECT_GE(latest, first + 0.05);
+  sink->OnDeviceAttached("LHR-EMPTY", live.dump());  // queued while the previous refresh is blocked
+  EXPECT_LT(std::chrono::steady_clock::now(), deadline);
+  storage.Release();
+  session->Stop();
+  for (const auto* file : {"LHR-LIVE.json", "LHR-LATE.json", "LHR-EMPTY.json"})
+    EXPECT_EQ(nlohmann::json::parse(std::ifstream(root / "preinit" / file)), live);
+  std::filesystem::remove_all(root);
+}
+
 TEST(CoveredHold, DeviceEditsPreserveOtherKeysAndRespectHostPersistence) {
   const auto path = std::filesystem::temp_directory_path() / ("lh-device-" + std::to_string(lh::platform::ProcessId()) + ".json");
   SessionOptions options;
