@@ -611,6 +611,10 @@ int main(int argc, char** argv) {
     RunFor(argc >= 4 ? atof(argv[3]) : 0);
     t.Stop();
     stats.Print();
+    if (!t.CaptureHealthy()) {
+      fprintf(stderr, "failed to write capture %s\n", argv[2]);
+      return 1;
+    }
     return 0;
   }
   if (cmd == "inputs" && argc >= 3) {
