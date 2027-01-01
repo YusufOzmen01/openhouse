@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -140,9 +140,14 @@ inline std::filesystem::path DriverSettingsPath() {
   return platform::FsPath(platform::ConfigDirectory() + "/settings.json");
 }
 
-inline DoormanChannelPolicy LoadPolicyFromSettings() {
+inline std::optional<DoormanChannelPolicy> LoadPolicyFromSettings() {
   auto settings = platform::ReadSettingsFile(platform::PathUtf8(DriverSettingsPath()));
-  return settings ? ParsePolicy(*settings) : DoormanChannelPolicy{};
+  if (!settings) return std::nullopt;
+  try {
+    return ParsePolicy(*settings);
+  } catch (const nlohmann::json::exception&) {
+    return std::nullopt;
+  }
 }
 
 // Atomically updates "doormanChannels" inside settings.json without touching unrelated settings.
