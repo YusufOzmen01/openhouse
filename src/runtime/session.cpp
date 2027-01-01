@@ -665,8 +665,6 @@ class SessionImpl final : public Session, public InputSinkBase {
   // Room solver.
   KeyframeStore keyframes_;
   std::map<std::string, std::shared_ptr<const TrackedObjectModel>> models_;
-  bool newKeyframes_ = false;
-  int addedKeyframes_ = 0;      // since the last SolveInput: the newest entries of the store
   bool syncSolve_ = false;
   double lastSolve_ = -1e300;   // session time of the last solve
   double solveInterval_ = 1.0;  // grows while solves stop moving the bases (see ApplySolve)
@@ -1995,12 +1993,11 @@ void SessionImpl::TakeKeyframes(Device& d) {
       continue;
     std::optional<Eigen::Isometry3d> pose;
     if (const RoomBase* primary = room_.Base(k->primary)) pose = primary->worldFromBase * k->primaryFromDevice;
-    if (keyframes_.Add(std::move(k), pose)) { newKeyframes_ = true; ++addedKeyframes_; }
+    keyframes_.Add(std::move(k), pose);
   }
-  if (!newKeyframes_ || !SolveDue()) return;
+  if (!SolveDue()) return;
   if (syncSolve_) {
     lastSolve_ = now_;
-    newKeyframes_ = false;
     ApplySolve(SolveRoom(SolveInput()));
   } else {
     solverWake_.notify_one();
@@ -2008,7 +2005,7 @@ void SessionImpl::TakeKeyframes(Device& d) {
 }
 
 bool SessionImpl::SolveDue() const {
-  if (!room_.Active() || !room_.Origin()) return false;
+  if (!keyframes_.HasFresh() || !room_.Active() || !room_.Origin()) return false;
   // Locating a seen base quickly matters most; refinement can be slower.
   bool missing = false;
   for (const auto& [serial, b] : bases_) missing |= b.seen && !room_.Conflicted(serial) && !room_.Base(serial);
@@ -2016,9 +2013,7 @@ bool SessionImpl::SolveDue() const {
 }
 
 RoomSolveInput SessionImpl::SolveInput() {
-  RoomSolveInput in;
-  in.keyframes = keyframes_.All();
-  in.fresh = std::min(addedKeyframes_, int(in.keyframes.size()));
+  RoomSolveInput in = keyframes_.TakeInput();
   for (const auto& b : room_.Bases()) in.known[b.serial] = b.worldFromBase;
   // A knocked origin is relearned against another placed base, held fixed meanwhile.
   in.origin = room_.OriginRelearning() && room_.OriginGauge() ? room_.OriginGauge() : room_.Origin();
@@ -2046,7 +2041,6 @@ RoomSolveInput SessionImpl::SolveInput() {
     }
   in.models = models_;
   in.refineBases = !std::getenv("LH_EVALUATE_ROOM");  // diagnostics: score a fixed room
-  addedKeyframes_ = 0;
   return in;
 }
 
@@ -2242,8 +2236,7 @@ void SessionImpl::SolverMain() {
     solverWake_.wait_for(lock, std::chrono::milliseconds(100));
     if (stop_) break;
     Tick();
-    if (!newKeyframes_ || !SolveDue()) continue;
-    newKeyframes_ = false;
+    if (!SolveDue()) continue;
     lastSolve_ = now_;
     const RoomSolveInput input = SolveInput();
     const uint64_t resets = roomResets_, bumps = room_.Bumps();
@@ -2922,7 +2915,6 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
   keyframes_.Clear();
   lastSolved_.clear();
   solveInterval_ = 1.0;
-  newKeyframes_ = false;
   ++roomResets_;
   for (auto& [id, d] : devices_) {
     if (!d.tracker) continue;

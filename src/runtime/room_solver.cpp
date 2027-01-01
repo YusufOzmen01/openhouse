@@ -656,11 +656,16 @@ void KeyframeStore::DropBase(uint32_t base) {
                  entries_.end());
 }
 
-std::vector<std::shared_ptr<const Keyframe>> KeyframeStore::All() const {
-  std::vector<std::shared_ptr<const Keyframe>> out;
-  out.reserve(entries_.size());
-  for (const auto& e : entries_) out.push_back(e.keyframe);
-  return out;
+RoomSolveInput KeyframeStore::TakeInput() {
+  RoomSolveInput in;
+  in.keyframes.reserve(entries_.size());
+  in.fresh = 0;
+  for (auto& entry : entries_) {
+    in.keyframes.push_back(entry.keyframe);
+    if (entry.fresh) ++in.fresh;
+    entry.fresh = false;
+  }
+  return in;
 }
 
 }  // namespace lh::runtime

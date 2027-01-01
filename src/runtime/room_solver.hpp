@@ -105,13 +105,16 @@ class KeyframeStore {
   bool Add(std::shared_ptr<const Keyframe> keyframe, const std::optional<Eigen::Isometry3d>& worldFromDevice);
   void DropBase(uint32_t base);
   void Clear() { entries_.clear(); }
-  std::vector<std::shared_ptr<const Keyframe>> All() const;
+  // Insertion order keeps the unsubmitted views at the back, even after removals.
+  bool HasFresh() const { return !entries_.empty() && entries_.back().fresh; }
+  RoomSolveInput TakeInput();
   size_t Size() const { return entries_.size(); }
 
  private:
   struct Entry {
     std::shared_ptr<const Keyframe> keyframe;
     std::optional<Eigen::Isometry3d> pose;
+    bool fresh = true;
   };
   size_t capacity_;
   std::vector<Entry> entries_;

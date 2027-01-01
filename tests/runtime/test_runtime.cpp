@@ -2423,6 +2423,40 @@ namespace {
 using namespace lh;
 using namespace lh::runtime;
 
+TEST(KeyframeStore, DroppingAStationNeverMakesAnOldViewFresh) {
+  KeyframeStore store(3);
+  auto add = [&](uint32_t primary, uint32_t other) {
+    auto view = std::make_shared<Keyframe>();
+    view->primary = primary;
+    view->samples[other] = {};
+    EXPECT_TRUE(store.Add(view, std::nullopt));
+    return view;
+  };
+  const auto old = add(1, 2);
+  EXPECT_EQ(store.TakeInput().fresh, 1);
+  add(1, 3);
+  store.DropBase(3);  // relearn a station seen by the new view
+  EXPECT_FALSE(store.HasFresh());
+  EXPECT_EQ(store.TakeInput().fresh, 0);
+
+  add(3, 1);
+  const auto kept = add(2, 1);
+  store.DropBase(3);  // conflict on a primary
+  ASSERT_TRUE(store.HasFresh());
+  const auto input = store.TakeInput();
+  ASSERT_EQ(input.keyframes.size(), 2u);
+  EXPECT_EQ(input.keyframes.front(), old);
+  EXPECT_EQ(input.keyframes.back(), kept);
+  EXPECT_EQ(input.fresh, 1);
+
+  for (int i = 0; i < 4; ++i) add(1, 2);
+  EXPECT_EQ(store.TakeInput().fresh, 3);
+  add(2, 3);
+  store.Clear();
+  EXPECT_FALSE(store.HasFresh());
+  EXPECT_EQ(store.TakeInput().fresh, 0);
+}
+
 // Simulated room: exact LH1 angles for a real Knuckles model at known poses.
 TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
   const auto config = ReadFile(kCapture + "/device-configs/device-1.json");
