@@ -4,7 +4,9 @@
 // clients and writes to them, so a slow or stuck viewer never stalls tracking (a
 // client more than kMaxQueued behind is dropped).
 #pragma once
+#include <nlohmann/json.hpp>
 #include <atomic>
+#include <set>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -15,9 +17,51 @@
 
 #include "common/net.hpp"
 #include "lh/log_level.hpp"
-#include "lh/session.hpp"
+#include "runtime/driver_session.hpp"
+#include "lh/telemetry.hpp"
 
 namespace lh::openvr {
+
+// The OpenXR helper sends only the headset and devices registered with its parent driver.
+struct HeadposePeer {
+  bool hello = false, modern = false;
+  std::set<std::string> keys;
+
+  bool Accept(const nlohmann::json& message, int parent) {
+    if (!message.is_object() || !message.contains("type")) return false;
+    const auto& type = message.at("type");
+    if (!hello) {
+      hello = type == "hello" && message.contains("name") && message.at("name") == "openhouse" &&
+              message.contains("protocol") && message.at("protocol") == telemetry::kProtocolVersion &&
+              message.contains("pid") && message.at("pid") == parent;
+      return hello;
+    }
+    if (type == "state") {
+      keys.clear();
+      const auto settings = message.find("settings");
+      if (settings == message.end() || !settings->is_object()) return true;
+      const auto ids = settings->find("headposeSerials");
+      modern |= ids != settings->end() || settings->contains("roleDetection") || settings->contains("trackerRoleSources");
+      if (ids != settings->end() && ids->is_array()) {
+        for (const auto& id : *ids)
+          if (id.is_string() && id != "") keys.insert(id.dump() + ":");
+      } else if (!modern && settings->contains("live") && settings->at("live") == true) {
+        // Older protocol-1 parents advertise only their radio serials.
+        const auto devices = message.find("devices");
+        if (devices == message.end() || !devices->is_array()) return true;
+        for (const auto& d : *devices) {
+          if (!d.contains("connected") || d.at("connected") != true || !d.contains("enabled") || d.at("enabled") != true ||
+              !d.contains("state") || !d.at("state").is_string() || d.at("state") == "disconnected" ||
+              !d.contains("serial") || !d.at("serial").is_string()) continue;
+          const auto& serial = d.at("serial").get_ref<const std::string&>();
+          if (serial.size() == 12 && serial.starts_with("LHR-") && serial.find_first_not_of("0123456789ABCDEF", 4) == std::string::npos)
+            keys.insert(d.at("serial").dump() + ":");
+        }
+      }
+    }
+    return type != "hello";
+  }
+};
 
 struct RoomStatus {
   bool settled = false;
@@ -36,13 +80,15 @@ class TelemetryServer {
   // false (and *error) when the port can't be opened; the driver runs on without it.
   bool Start(int port, std::string host, std::string* error = nullptr);
   void Stop();
+  bool Listening() const { return listener_ != net::kInvalid; }
 
   void Log(double time, LogLevel level, const std::string& serial, const std::string& text);
   void PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                     const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                    const std::vector<DoormanRepeaterStatus>& doormanDongles = {});
+                    const std::vector<DoormanRepeaterStatus>& doormanDongles,
+                    const runtime::DriverSession& session);
   // The driver's settings as the overlay shows them: a JSON object, sent in every state.
-  void SetSettings(std::string json);
+  void SetSettings(const nlohmann::json& settings);
 
   // Commands from clients (openhouse-overlay): one JSON object per line,
   // {"type":"command","id":N,"cmd":"...", ...}. The driver takes them on its own thread

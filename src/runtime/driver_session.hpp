@@ -10,6 +10,8 @@ namespace lh::runtime {
 class DriverSession : public Session {
  public:
   using SettingsReader = std::function<std::optional<nlohmann::json>(const std::string&)>;
+  struct Preferences { bool imuDisabled, holdCovered; };
+  virtual Preferences DevicePreferences(const std::string& serial) const = 0;
   virtual bool FinishRecording() = 0;
   static std::unique_ptr<DriverSession> Create(const SessionOptions&, SettingsReader);
 };

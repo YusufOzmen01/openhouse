@@ -1103,6 +1103,12 @@ msgstr "По кабелю"
 msgid "Plug the device in with a USB cable"
 msgstr "Подключите устройство USB-кабелем"
 
+#: apps/openhouse-installer/ui.cpp:2461
+#: apps/openhouse-installer/ui.cpp:2483
+#: apps/openhouse-installer/ui.cpp:3108
+msgid "Recommended"
+msgstr "Рекомендуется"
+
 #: apps/openhouse-installer/ui.cpp:2463
 msgid "Next, flash your trackers and controllers"
 msgstr "Теперь прошейте трекеры и контроллеры"

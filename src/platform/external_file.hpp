@@ -45,8 +45,9 @@ inline auto OpenExternalFile(const std::filesystem::path& path, const std::atomi
 // Missing optional metadata is empty. An incomplete read cannot establish a log baseline.
 inline std::optional<std::string> ReadDiscoveryFile(const std::filesystem::path& path,
                                                     const std::atomic<bool>* cancel = nullptr,
-                                                    size_t limit = 4u << 20) {
-  auto in = OpenExternalFile(path, cancel);
+                                                    size_t limit = 4u << 20, bool waitForLease = true) {
+  if (cancel && *cancel) return std::nullopt;
+  auto in = OpenExternalFile(path, waitForLease ? cancel : nullptr);
   if (!in) {
     std::error_code ec;
     const auto type = std::filesystem::status(path, ec).type();

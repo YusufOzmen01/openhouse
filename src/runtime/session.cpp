@@ -282,6 +282,13 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
 #endif
   }
   void FinishCapture() override { FinishRecording(); }
+  Preferences PreferencesLocked(const DeviceId& id) const {
+    return {disableImuDevices_.count(id) != 0, !holdCoveredExcept_.count(id)};
+  }
+  Preferences DevicePreferences(const DeviceId& id) const override {
+    std::lock_guard lock(mutex_);
+    return PreferencesLocked(id);
+  }
   bool FinishRecording() override {
 #ifdef LH_RUNTIME_USB
     return usb_ && usb_->FinishCapture();
@@ -489,6 +496,37 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   double CoveredHoldSeconds() const override { return coveredHoldSeconds_; }
   void SetBodyRoles(const std::map<std::string, BodyRole>& roles) override {
     std::lock_guard lock(mutex_);
+    if (bodyRoles_ == roles) return;
+    // A disconnected tracker vanishes from roles. Remember its mount until we see a replacement.
+    bool changed = false;
+    for (const auto& [role, serial] : legOwners_) {
+      const auto it = roles.find(serial);
+      if (it == roles.end()) standingStillSince_ = -1;
+      else if (it->second != role) changed = true;
+    }
+    for (const auto& [serial, role] : roles) {
+      if (role != BodyRole::Waist && role != BodyRole::LeftFoot && role != BodyRole::RightFoot) continue;
+      auto& owner = legOwners_[role];
+      if (owner.empty()) {
+        // A calibration can be loaded before its trackers first connect.
+        if (role == BodyRole::Waist) changed |= !legs_.empty() && serial != legsWaist_;
+        else changed |= legs_.size() == 2 && !legs_.count(serial);
+      } else if (owner != serial) {
+        changed = true;
+        if (role == BodyRole::Waist)
+          for (auto& [id, d] : devices_) d.poseMemory.Clear();
+      }
+      owner = serial;
+    }
+    if (changed) {
+      standingStillSince_ = -1;
+      legsAutoAt_ = -1e9;
+      if (!legs_.empty()) {
+        legs_.clear();
+        pelvisInWaist_.setZero();
+        ++legsVersion_;
+      }
+    }
     bodyRoles_ = roles;
   }
   void SetHostHead(const std::optional<Pose>& worldFromHead) override {
@@ -504,6 +542,10 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
     std::lock_guard lock(mutex_);
     calibrateAsked_ = reason;
     calibrateAskedAt_ = now_;
+  }
+  void CancelBodyCalibration(const std::string& reason) override {
+    std::lock_guard lock(mutex_);
+    if (calibrateAsked_ == reason) calibrateAsked_.clear();
   }
   std::string BodyCalibration() const override {
     std::lock_guard lock(mutex_);
@@ -552,11 +594,11 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
     for (const auto& [id, o] : devices_) {
       if (!o.tracker || !o.attached || now_ - o.lastData > 1.0) continue;
       const auto& out = o.tracker->Output();
-      if (!out.valid || out.state != TrackingState::Tracking) continue;
+      if (!out.valid || out.state != TrackingState::Tracking || o.tracker->CoveredHold() || !Enabled(id)) continue;
       if (o.info.role == DeviceRole::Hmd) head = out.worldFromImu * o.imuFromHead;
       else if (o.info.role == DeviceRole::Tracker) trackers.emplace_back(o.info.serial, out.worldFromImu.translation());
     }
-    return GuessRoles(head, trackers);
+    return GuessRoles(head, std::move(trackers), bodyScale_ * 1.75, bodyRoles_);
   }
   void SetMixedLight(const MixedLightOptions& options) override;
   MixedLightOptions MixedLight() const override {
@@ -639,6 +681,7 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   }
   bool moveCoveredBody_ = false, moveCoveredArms_ = false;  // SetHoldCovered
   std::map<std::string, BodyRole> bodyRoles_;  // SetBodyRoles
+  std::map<BodyRole, std::string> legOwners_;
   double bodyScale_ = 1;  // SetBodyHeight, against 1.75 m
   std::optional<Eigen::Isometry3d> hostHead_;  // SetHostHead: a headset that isn't ours
   // CalibrateBody: the legs measured standing (foot serial -> leg) against legsWaist_'s tracker
@@ -1567,50 +1610,54 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
 // starts (or late, when it becomes usable) and carried by its reference device from then on. No pivot: the plain hold.
 void SessionImpl::UpdateBodyCalibration() {
   // The waist and both feet by role, lit and not held.
-  const Device* waist = nullptr;
-  const Device* feet[2] = {nullptr, nullptr};
-  for (auto& [id, o] : devices_) {
+  struct Sample {
+    const DeviceId* serial = nullptr;
+    const TrackerOutput* out = nullptr;
+  } waist, feet[2];
+  for (const auto& [id, o] : devices_) {
     const auto it = bodyRoles_.find(o.info.serial);
     if (it == bodyRoles_.end() || !o.tracker || !o.attached || now_ - o.lastData > 1.0) continue;
-    const auto& out = o.tracker->Output();
-    if (!out.valid || out.state != TrackingState::Tracking || o.tracker->CoveredHold()) continue;
-    if (it->second == BodyRole::Waist) waist = &o;
-    if (it->second == BodyRole::LeftFoot) feet[0] = &o;
-    if (it->second == BodyRole::RightFoot) feet[1] = &o;
+    Sample* sample;
+    switch (it->second) {
+      case BodyRole::Waist: sample = &waist; break;
+      case BodyRole::LeftFoot: sample = &feet[0]; break;
+      case BodyRole::RightFoot: sample = &feet[1]; break;
+      default: continue;
+    }
+    const auto& out = o.tracker->StoredOutput();
+    if (out.valid && out.state == TrackingState::Tracking && !o.tracker->CoveredHold())
+      *sample = {&id, &out};
   }
-  const bool asked = !calibrateAsked_.empty();
-  if (asked && now_ - calibrateAskedAt_ > 5) {
+  if (!calibrateAsked_.empty() && now_ - calibrateAskedAt_ > 5) {
     Emit(SessionEventType::Log, "", "body calibration (" + calibrateAsked_ + ") skipped: the waist and both feet weren't standing still and lit");
     calibrateAsked_.clear();
   }
-  if (!waist || !feet[0] || !feet[1]) { standingStillSince_ = -1; return; }
-  const auto slow = [](const Device* o, double speed) {
-    return o->tracker->Output().velocity.norm() < speed && o->tracker->Output().angularVelocity.norm() < 3 * speed;
+  if (!waist.serial || !feet[0].serial || !feet[1].serial) { standingStillSince_ = -1; return; }
+  const auto slow = [](const Sample& sample, double speed) {
+    return sample.out->velocity.norm() < speed && sample.out->angularVelocity.norm() < 3 * speed;
   };
   // VRChat's confirmed calibration is a moment they stand calibrated, slow is enough; the rest wait to be still
-  const bool gameNow = asked && calibrateAsked_ == "VRChat";
   const bool still = slow(waist, 0.05) && slow(feet[0], 0.05) && slow(feet[1], 0.05);
   if (!still) standingStillSince_ = -1;
   else if (standingStillSince_ < 0) standingStillSince_ = now_;
-  const bool settled = standingStillSince_ >= 0 && now_ - standingStillSince_ >= (asked ? 0.5 : 2.0);
-  const bool ready = gameNow ? slow(waist, 0.2) && slow(feet[0], 0.2) && slow(feet[1], 0.2) : settled;
-  // by itself: once a minute at most
-  if (!ready || (!asked && now_ - legsAutoAt_ < 60)) return;
-  const Eigen::Isometry3d w = waist->tracker->Output().worldFromImu;
+  if (!CalibrationReady(calibrateAsked_, now_, standingStillSince_, legsAutoAt_,
+                        calibrateAsked_ == "VRChat" && slow(waist, 0.2) && slow(feet[0], 0.2) && slow(feet[1], 0.2))) return;
+  const bool asked = !calibrateAsked_.empty();
+  const auto& w = waist.out->worldFromImu;
   std::map<std::string, CalibratedLeg> legs;
-  for (const Device* f : feet) {
-    const auto leg = MeasureLeg(w, f->tracker->Output().worldFromImu, bodyScale_);
+  for (const auto& f : feet) {
+    const auto leg = MeasureLeg(w, f.out->worldFromImu, bodyScale_);
     if (!leg) {
       if (asked) Emit(SessionEventType::Log, "", "body calibration (" + calibrateAsked_ + ") skipped: not standing straight");
       calibrateAsked_.clear();
       legsAutoAt_ = now_;
       return;
     }
-    legs[f->info.serial] = *leg;
+    legs[*f.serial] = *leg;
   }
   // the two legs of one body: within 8 cm of each other
-  const auto& a = legs[feet[0]->info.serial];
-  const auto& b = legs[feet[1]->info.serial];
+  const auto& a = legs[*feet[0].serial];
+  const auto& b = legs[*feet[1].serial];
   if (std::abs(a.thigh + a.shin - b.thigh - b.shin) > 0.08) {
     if (asked) Emit(SessionEventType::Log, "", "body calibration (" + calibrateAsked_ + ") skipped: legs measured unequal");
     calibrateAsked_.clear();
@@ -1618,7 +1665,7 @@ void SessionImpl::UpdateBodyCalibration() {
     return;
   }
   // A repeat that barely differs stays quiet (and keeps the version, so nothing is saved).
-  bool changed = legs_.size() != 2 || legsWaist_ != waist->info.serial;
+  bool changed = legs_.size() != 2 || legsWaist_ != *waist.serial;
   for (const auto& [serial, leg] : legs) {
     const auto old = legs_.find(serial);
     changed |= old == legs_.end() || (old->second.hipInWaist - leg.hipInWaist).norm() > 0.02 ||
@@ -1629,12 +1676,12 @@ void SessionImpl::UpdateBodyCalibration() {
   legsAutoAt_ = now_;
   if (!changed && !asked) return;
   legs_ = legs;
-  legsWaist_ = waist->info.serial;
+  legsWaist_ = *waist.serial;
   // The pelvis center, standing straight: between the feet, at 53% of the height (a standard body's, as a game's
   // calibration scales its avatar by). A covered waist turns around it: the tracker sits on the body's surface, and
   // rolling onto a side carries it 15-20 cm around, which turning in place missed (bed: 6.9 -> 4.9 cm).
   {
-    const Eigen::Vector3d fa = feet[0]->tracker->Output().worldFromImu.translation(), fb = feet[1]->tracker->Output().worldFromImu.translation();
+    const Eigen::Vector3d fa = feet[0].out->worldFromImu.translation(), fb = feet[1].out->worldFromImu.translation();
     const Eigen::Vector3d mid = (fa + fb) / 2;
     const double floor = std::min(fa.y(), fb.y()) - 0.03;
     const Eigen::Vector3d center(mid.x(), floor + 0.53 * 1.75 * bodyScale_, mid.z());
@@ -1642,8 +1689,8 @@ void SessionImpl::UpdateBodyCalibration() {
   }
   legsReason_ = reason;
   ++legsVersion_;
-  const auto& l = legs_[feet[0]->info.serial];
-  const auto& r = legs_[feet[1]->info.serial];
+  const auto& l = legs_[*feet[0].serial];
+  const auto& r = legs_[*feet[1].serial];
   char text[200];
   std::snprintf(text, sizeof text, "body calibrated (%s): legs %.2f / %.2f m, hips %.2f m apart", reason.c_str(), l.thigh + l.shin,
                 r.thigh + r.shin, (w * l.hipInWaist - w * r.hipInWaist).norm());
@@ -2509,8 +2556,9 @@ SessionSnapshot SessionImpl::Snapshot() const {
     s.info = d.info;
     s.info.connected = d.preinitConnected || (d.attached && now_ - d.lastData < 1.0);
     s.info.enabled = Enabled(id);
-    s.info.imuDisabled = disableImuDevices_.count(id) > 0;
-    s.info.holdCovered = !holdCoveredExcept_.count(id);
+    const auto preferences = PreferencesLocked(id);
+    s.info.imuDisabled = preferences.imuDisabled;
+    s.info.holdCovered = preferences.holdCovered;
     s.pose = MakePose(d);
     if (!s.info.connected || !s.info.enabled || d.preinitConnected) {
       s.pose.state = TrackingState::Disconnected;

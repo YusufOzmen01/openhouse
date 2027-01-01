@@ -1102,6 +1102,12 @@ msgstr "Kablolu"
 msgid "Plug the device in with a USB cable"
 msgstr "Cihazı USB kablosuyla takın"
 
+#: apps/openhouse-installer/ui.cpp:2461
+#: apps/openhouse-installer/ui.cpp:2483
+#: apps/openhouse-installer/ui.cpp:3108
+msgid "Recommended"
+msgstr "Önerilen"
+
 #: apps/openhouse-installer/ui.cpp:2463
 msgid "Next, flash your trackers and controllers"
 msgstr "Şimdi tracker ve kontrolcülerinize yükleyin"

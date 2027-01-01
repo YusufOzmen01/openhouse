@@ -1,6 +1,8 @@
 #include "telemetry_client.hpp"
 
 #include "common/tracker_names.hpp"
+#include "lh/telemetry.hpp"
+#include "report/tracker_assignments.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -15,6 +17,17 @@ std::array<double, N> Array(const json& j, std::array<double, N> fallback) {
   return fallback;
 }
 }  // namespace
+
+std::string State::TrackerAssignments(double now) const {
+  const bool live = !settings.contains("live") || settings["live"] != false;
+  if (!lh::telemetry::FreshState(now, receivedAt, time, live))
+    return "\nTracker assignments\n  Unavailable (stale driver state)\n";
+  std::set<std::string> trackers;
+  for (const auto& d : devices)
+    if (d.role == "tracker" && d.connected && d.enabled && !d.state.empty() && d.state != "disconnected")
+      trackers.insert(d.serial);
+  return lh::report::TrackerAssignments(trackers, settings, lh::report::DetectionStatus(settings));
+}
 
 void TelemetryClient::Disconnect() {
   net::Close(socket_);
@@ -47,7 +60,7 @@ void TelemetryClient::Poll(double now) {
 }
 
 void TelemetryClient::Handle(const std::string& line) {
-  const json j = json::parse(line, nullptr, false);
+  json j = json::parse(line, nullptr, false);
   if (j.is_discarded() || !j.is_object()) return;
   const std::string type = j.value("type", "");
   if (type == "hello") {
@@ -67,6 +80,7 @@ void TelemetryClient::Handle(const std::string& line) {
   } else if (type == "state") {
     State s;
     s.time = j.value("t", 0.0);
+    s.receivedAt = lh::telemetry::HostClockSeconds();
     if (const auto r = j.find("room"); r != j.end() && r->is_object()) {
       s.room.id = r->value("id", "");
       s.room.settled = r->value("settled", false);
@@ -113,6 +127,7 @@ void TelemetryClient::Handle(const std::string& line) {
       s.devices.push_back(std::move(x));
     }
     for (const auto& r : j.value("receivers", json::array())) s.receivers.push_back({r.value("serial", ""), r.value("connected", "")});
+    if (auto it = j.find("settings"); it != j.end()) s.settings = std::move(*it);
     state_ = std::move(s);
     haveState_ = true;
   }

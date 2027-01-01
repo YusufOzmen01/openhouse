@@ -71,20 +71,24 @@ ScaleMatch ApplyScaleReference(const std::vector<ScaleReference>& references, st
   return match;
 }
 
-std::string DriverResourceDirectory(const std::string& driverName) {
+std::string DriverResourceDirectory(const std::string& driverName, const std::atomic<bool>* cancel) {
   namespace fs = std::filesystem;
-  if (driverName.empty()) return {};
+  if (driverName.empty() || (cancel && *cancel)) return {};
   std::error_code ec;
-  const std::string steamvr = platform::SteamVRDirectory();
+  const std::string steamvr = platform::SteamVRDirectory(cancel);
   if (!steamvr.empty()) {
     const fs::path dir = platform::FsPath(steamvr) / "drivers" / platform::FsPath(driverName) / "resources";
     if (fs::is_directory(dir, ec)) return platform::PathUtf8(dir);
   }
-  const std::string paths = platform::ReadDiscoveryFile(platform::FsPath(platform::OpenVRPathsFile())).value_or("");
+  const auto read = [cancel](const fs::path& path) {
+    return platform::ReadDiscoveryFile(path, cancel, 4u << 20, false).value_or("");
+  };
+  const std::string paths = read(platform::FsPath(platform::OpenVRPathsFile()));
   for (const auto& external : platform::JsonStringList(paths, "external_drivers")) {
+    if (cancel && *cancel) return {};
     const fs::path root = platform::FsPath(external);
     try {
-      const json manifest = json::parse(platform::ReadDiscoveryFile(root / "driver.vrdrivermanifest").value_or(""), nullptr, true, true);
+      const json manifest = json::parse(read(root / "driver.vrdrivermanifest"), nullptr, true, true);
       if (manifest.is_object() && manifest.value("name", "") == driverName) return platform::PathUtf8(root / "resources");
     } catch (const std::exception&) {
     }

@@ -3,12 +3,52 @@
 #include <cstdlib>
 
 #include "base_channels.hpp"
+#include "ui_roles.hpp"
+#include <set>
 #include "platform/platform.hpp"
 
 extern "C" void lh_fake_ble_scenario(int value);
 extern "C" int lh_fake_ble_writes();
 
 namespace openhouse::overlay {
+
+TEST(TrackerEstimation, RoleSelectionCommands) {
+  struct Case { RoleMenu menu; const char* selected; bool locked; };
+  for (const auto& [menu, selected, locked] : {
+      Case{{true, false, false, false, ""}, "", false},
+      Case{{true, true, false, false, "waist"}, "", false},
+      Case{{true, true, true, false, ""}, "none", false},
+      Case{{true, false, true, true, "waist"}, "waist", false},
+      Case{{false, false, false, false, ""}, "", false},
+      Case{{false, false, false, false, "waist"}, "waist", false},
+      Case{{false, true, false, false, "waist"}, "waist", true}}) {
+    EXPECT_EQ(menu.Locked(), locked);
+    EXPECT_STREQ(menu.NoRole().wire, menu.modern ? "none" : "");
+    EXPECT_STREQ(menu.Automatic().wire, "");
+    EXPECT_EQ((menu.modern && menu.Automatic().selected) + menu.NoRole().selected + menu.Named("waist").selected, 1);
+    const auto item = menu.modern && menu.Automatic().selected ? menu.Automatic()
+                    : menu.NoRole().selected ? menu.NoRole() : menu.Named("waist");
+    EXPECT_TRUE(item.selected);
+    EXPECT_STREQ(item.wire, selected);
+  }
+}
+
+TEST(TrackerEstimation, ReadinessUsesTrackerHoldAndSameSidePivots) {
+  EXPECT_FALSE(TrackerHold({{"holdCoveredControllers", true}}));
+  EXPECT_TRUE(TrackerHold({{"holdCoveredTrackers", true}}));
+  viewer::Device optedOut, enabled;
+  optedOut.holdCovered = false;
+  const std::vector<const viewer::Device*> allOff{&optedOut}, mixed{&optedOut, &enabled};
+  EXPECT_FALSE(TrackerHoldReady({{"holdCoveredTrackers", true}}, allOff));
+  EXPECT_FALSE(TrackerHoldReady({{"holdCoveredControllers", true}}, mixed));
+  EXPECT_TRUE(TrackerHoldReady({{"holdCoveredTrackers", true}}, mixed));
+  using Roles = std::set<std::string>;
+  EXPECT_TRUE(MissingFootPivot(Roles{"left foot", "right knee"}));
+  EXPECT_TRUE(MissingFootPivot(Roles{"right foot", "left knee"}));
+  EXPECT_FALSE(MissingFootPivot(Roles{"left foot", "left knee"}));
+  EXPECT_FALSE(MissingFootPivot(Roles{"left foot", "right foot", "waist"}));
+}
+
 namespace {
 viewer::Base Station(const char* serial, const char* channel, double observed = 98.0) {
   viewer::Base base;

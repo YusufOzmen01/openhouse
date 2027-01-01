@@ -34,7 +34,9 @@
 //                       "hideLostDevices","mixedLight","mixedLight...","host","steamvr",
 //                       "recording","recordingPath","reportBusy","report":{"count","path","error"},"steamRooms",
 //                       "trackerNames":{"LHR-...":"..."},
-//                       "trackerRoles":{"LHR-...":"left foot"} (tracker_roles.json, as set with setBodyRole),
+//                       "trackerRoles":{"LHR-...":"left foot"} (effective assignments),
+//                       "trackerRoleSources":{"LHR-...":"SteamVR"} (Manual, VRChat, SteamVR, Standable, Detected),
+//                       "roleDetection":{"status":"sampling","elapsed":1.2} (idle, sampling, complete, uncertain; seconds),
 //                       "bodyRoles":{"LHR-...":{"role":"left foot","unusedBy":"LHR-..."}} (only trackers whose
 //                         role another connected tracker has)}}
 //
@@ -47,7 +49,9 @@
 //   {"type":"command","id":N,"cmd":"enable","serial":"LHR-...","enabled":B}
 //   {"type":"command","id":N,"cmd":"imu","serial":"LHR-...","enabled":B}   (false: optical-only tracking)
 //   {"type":"command","id":N,"cmd":"holdCovered","serial":"LHR-...","enabled":B}   (false: lost when covered)
-//   {"type":"command","id":N,"cmd":"setBodyRole","serial":"LHR-...","role":"left foot"}   (tracker_roles.json; "" clears)
+//   {"type":"command","id":N,"cmd":"setBodyRole","serial":"LHR-...","role":"left foot"}   ("none" opts out, "" clears)
+//   {"type":"command","id":N,"cmd":"detectRoles"}         replace pose guesses this session only
+//   {"type":"command","id":N,"cmd":"calibrateBody"}       resolve missing roles, then measure legs
 //   {"type":"command","id":N,"cmd":"renameTracker","serial":"LHR-...","name":"..."}
 //       Names are trimmed of spaces and limited to 63 UTF-8 bytes without ASCII control characters.
 //       An empty name clears the alias for a known tracker.
@@ -55,8 +59,9 @@
 //   {"type":"command","id":N,"cmd":"updateRadio","receiver":"<dongle serial>/<slot>"}   over the air, once it's on
 //   {"type":"command","id":N,"cmd":"holdDongle","receiver":"<dongle serial>","seconds":S}   the driver lets go of
 //       that dongle for S s (0: takes it back), so openhouse-updater has it to itself while writing its firmware
-// and get {"type":"reply","id":N,"ok":B,"error":"..."} back. Under SteamVR "set" writes the
-// settings page's value (kept); elsewhere it lasts for the session.
+// and get {"type":"reply","id":N,"ok":B,"error":"..."} back. On all hosts "set" saves to
+// settings.json except bodyHeightMeasuredCm, which lasts until driver shutdown. With VRChat
+// calibration enabled its valid height comes first, then bodyHeightCm, the measurement and 175 cm.
 //
 // Positions are metres in the driver's room frame; sigma metres (1-sigma, total). A base's
 // "status" is "not seen", "not placed", "learning" or "learned" ("learned": good enough
@@ -64,9 +69,19 @@
 // when the room is reset (SteamVR settings, or its file deleted while running).
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 
 namespace lh::telemetry {
+
+// Live drivers share the host monotonic clock. Replays use capture time.
+inline double HostClockSeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline bool FreshState(double now, double received, double produced, bool live) {
+  return received <= now && now - received <= 2 && (!live || (produced <= now && now - produced <= 2));
+}
 
 constexpr int kProtocolVersion = 1;
 constexpr int kDefaultPort = 36840;

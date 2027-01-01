@@ -1570,20 +1570,25 @@ TEST(CoveredLegs, Roles) {
 TEST(CoveredLegs, ResolveBodyRoles) {
   const auto L = BodyRole::LeftFoot;
   std::map<BodyRole, std::string> owners;
-  auto r = ResolveBodyRoles({{"LHR-B", L}}, owners);  // B connected first
+  const auto resolve = [&](const BodyRoles& manual) {
+    return ResolveBodyRoles({"LHR-A", "LHR-B", "LHR-C", "LHR-D"}, owners, manual, {}, {}, {}, {});
+  };
+  auto r = resolve({{"LHR-B", L}});  // B connected first
   EXPECT_EQ(r.roles, (std::map<std::string, BodyRole>{{"LHR-B", L}}));
-  r = ResolveBodyRoles({{"LHR-A", L}, {"LHR-B", L}}, owners);  // A joins: B keeps it
+  r = resolve({{"LHR-A", L}, {"LHR-B", L}});  // A joins: B keeps it
   EXPECT_EQ(r.roles, (std::map<std::string, BodyRole>{{"LHR-B", L}}));
   EXPECT_EQ(r.unusedBy, (std::map<std::string, std::string>{{"LHR-A", "LHR-B"}}));
-  r = ResolveBodyRoles({{"LHR-A", L}}, owners);  // B gone: A takes it
+  r = resolve({{"LHR-A", L}});  // B gone: A takes it
   EXPECT_EQ(r.roles, (std::map<std::string, BodyRole>{{"LHR-A", L}}));
   EXPECT_TRUE(r.unusedBy.empty());
-  r = ResolveBodyRoles({{"LHR-A", L}, {"LHR-B", L}}, owners);  // B back: A keeps it
+  r = resolve({{"LHR-A", L}, {"LHR-B", L}});  // B back: A keeps it
   EXPECT_EQ(r.roles, (std::map<std::string, BodyRole>{{"LHR-A", L}}));
   owners.clear();
-  r = ResolveBodyRoles({{"LHR-B", L}, {"LHR-A", L}, {"LHR-C", BodyRole::Chest}, {"LHR-D", BodyRole::None}}, owners);
+  r = resolve({{"LHR-B", L}, {"LHR-A", L}, {"LHR-C", BodyRole::Chest}, {"LHR-D", BodyRole::None}});
   EXPECT_EQ(r.roles, (std::map<std::string, BodyRole>{{"LHR-A", L}, {"LHR-C", BodyRole::Chest}}));  // at once: the lower serial
   EXPECT_EQ(r.unusedBy, (std::map<std::string, std::string>{{"LHR-B", "LHR-A"}}));
+  EXPECT_EQ(r.sources.at("LHR-B"), RoleSource::Manual);  // conflict loser
+  EXPECT_EQ(r.sources.at("LHR-D"), RoleSource::Manual);  // explicit opt-out
 }
 
 // A pivot on the headset follows only what a body can do: a walk is carried, a glitch in the headset's pose isn't,
@@ -2744,39 +2749,6 @@ TEST(MixedLight, TheCommandLineWins) {
   EXPECT_TRUE(MixedFromSettings(R"({"mixedLight": false})", true).enabled);
 }
 
-#ifdef LH_TEST_USB
-TEST(RawCapture, LaterRecordingReplaysOnlyCurrentEndpoints) {
-  const auto root = std::filesystem::temp_directory_path() / ("lh-members-" + std::to_string(lh::platform::ProcessId()));
-  std::filesystem::create_directories(root);
-  usb::RawCaptureWriter writer;
-  usb::EndpointInfo e;
-  e.serial = "LHR-A";
-  e.configJson = kTestTrackerConfig;
-  writer.WriteEndpoint(e);
-  writer.Request((root / "first.lhraw").string());
-  writer.RemoveEndpoints({e.ep});
-  writer.Request("");
-  ++e.ep;
-  e.serial = "LHR-B";
-  writer.WriteEndpoint(e);
-  writer.Request((root / "second.lhraw").string());
-  writer.Close();
-  for (const auto& [file, id] : std::map<std::string, std::string>{{"first.lhraw", "LHR-A"}, {"second.lhraw", "LHR-B"}}) {
-    SessionOptions options;
-    options.replayPath = (root / file).string();
-    options.replayRealtime = false;
-    auto session = Session::Create(options);
-    ASSERT_TRUE(session->Start());
-    for (int i = 0; i < 100 && !session->Finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    const auto snapshot = session->Snapshot();
-    session->Stop();
-    ASSERT_EQ(snapshot.devices.size(), 1u);
-    EXPECT_EQ(snapshot.devices.front().info.serial, id);
-  }
-  std::filesystem::remove_all(root);
-}
-#endif
-
 // Per-device opt-out of the covered hold: settings.json "holdCoveredExcept", read, and saved only
 // when non-empty or already there.
 TEST(CoveredHold, ExceptListIsReadAndSaved) {
@@ -2841,6 +2813,39 @@ TEST(DeviceSettings, WaitsForBaselineBeforeExposingReplayedDevices) {
   session->Stop();
   std::filesystem::remove(path);
 }
+
+#ifdef LH_TEST_USB
+TEST(RawCapture, LaterRecordingReplaysOnlyCurrentEndpoints) {
+  const auto root = std::filesystem::temp_directory_path() / ("lh-members-" + std::to_string(lh::platform::ProcessId()));
+  std::filesystem::create_directories(root);
+  usb::RawCaptureWriter writer;
+  usb::EndpointInfo e;
+  e.serial = "LHR-A";
+  e.configJson = kTestTrackerConfig;
+  writer.WriteEndpoint(e);
+  writer.Request((root / "first.lhraw").string());
+  writer.RemoveEndpoints({e.ep});
+  writer.Request("");
+  ++e.ep;
+  e.serial = "LHR-B";
+  writer.WriteEndpoint(e);
+  writer.Request((root / "second.lhraw").string());
+  writer.Close();
+  for (const auto& [file, id] : std::map<std::string, std::string>{{"first.lhraw", "LHR-A"}, {"second.lhraw", "LHR-B"}}) {
+    SessionOptions options;
+    options.replayPath = (root / file).string();
+    options.replayRealtime = false;
+    auto session = Session::Create(options);
+    ASSERT_TRUE(session->Start());
+    for (int i = 0; i < 100 && !session->Finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto snapshot = session->Snapshot();
+    session->Stop();
+    ASSERT_EQ(snapshot.devices.size(), 1u);
+    EXPECT_EQ(snapshot.devices.front().info.serial, id);
+  }
+  std::filesystem::remove_all(root);
+}
+#endif
 
 TEST(DeviceSettings, AttachmentsMergeWithPreinitRegardlessOfBaselineTiming) {
   SessionOptions options;
@@ -3015,6 +3020,72 @@ TEST(CoveredHold, HostHeadCarriesTheChest) {
   EXPECT_EQ(without.find("moving with the body"), std::string::npos) << without;
 }
 
+TEST(BodyCalibration, OptOutCancelsOnlyPendingVrchatMeasurement) {
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  options.replayRealtime = false;
+  options.replayTo = 6;
+  for (const std::string reason : {"VRChat", "button"}) {
+    auto session = Session::Create(options);
+    session->CalibrateBody(reason);
+    session->CancelBodyCalibration("VRChat");
+    std::string error;
+    ASSERT_TRUE(session->Start(&error)) << error;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!session->Finished() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_TRUE(session->Finished());
+    int skipped = 0;
+    for (const auto& e : session->PollEvents())
+      if (e.text.find("body calibration (" + reason + ") skipped") != std::string::npos) ++skipped;
+    session->Stop();
+    EXPECT_EQ(skipped, reason == "button" ? 1 : 0);
+  }
+}
+
+TEST(CoveredHold, WaistChangeAcrossGapClearsLearnedKneePosesWithoutLegCalibration) {
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  const std::string knee = "LHR-69965007", waist = "LHR-002169E6";
+  options.replayOnly = {knee, waist};
+  options.replayRealtime = true;  // allow the test to change roles while the knee is covered
+  options.replayHideLight = {{knee, 8, 20}};
+  options.replayTo = 14;
+  auto session = Session::Create(options);
+  session->SetHoldCovered(true, false, 60, true, false);
+  const BodyRoles roles{{knee, BodyRole::LeftKnee}, {waist, BodyRole::Waist}};
+  session->SetBodyRoles(roles);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  std::optional<double> changedAt;
+  bool fallback = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  const auto poll = [&] {
+    for (const auto& e : session->PollEvents()) {
+      if (e.serial != knee) continue;
+      if (!changedAt && e.text.find("placed from a pose seen lit") != std::string::npos) {
+        // Switch back while covered so the old pose would match if it survived.
+        session->SetBodyRoles({{knee, BodyRole::LeftKnee}});
+        session->SetBodyRoles({{knee, BodyRole::LeftKnee}, {"other", BodyRole::Waist}});
+        changedAt = session->HostNow();
+        session->SetBodyRoles(roles);
+      } else if (changedAt && e.hostTime > *changedAt && e.text.find("moving with the body around " + waist) != std::string::npos) {
+        fallback = true;
+      }
+    }
+  };
+  while (!session->Finished() && std::chrono::steady_clock::now() < deadline && !fallback) {
+    poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  session->Stop();
+  poll();
+  EXPECT_TRUE(changedAt);
+  EXPECT_TRUE(fallback);
+}
+
 // A room learned before device model scales were applied (no "modelScale") keeps its
 // bases, unlocked and less certain, once: the solver refines them in the same room.
 TEST(RoomMap, RoomLearnedWithoutModelScalesIsRefinedOnce) {
@@ -3078,6 +3149,53 @@ TEST(BodyCalibration, MeasuresAndBendsALeg) {
   EXPECT_GT((moved - foot.translation()).norm(), 0.1);
 }
 
+TEST(BodyCalibration, OnlyChangesToWaistOrFeetInvalidateMeasuredLegs) {
+  using R = BodyRole;
+  const BodyRoles roles{{"W", R::Waist}, {"L", R::LeftFoot}, {"R", R::RightFoot}};
+  const char* saved = R"({"waist":"W","legs":{
+    "L":{"shinAxis":[0,1,0],"thigh":0.45,"shin":0.45},
+    "R":{"shinAxis":[0,1,0],"thigh":0.45,"shin":0.45}}})";
+  for (const auto& [serial, role] : roles) {
+    auto session = Session::Create();
+    session->LoadBodyCalibration(saved);
+    const auto before = session->BodyCalibration();
+    ASSERT_FALSE(before.empty());
+    const int version = session->BodyCalibrationVersion();
+    session->SetBodyRoles(roles);
+    auto changed = roles;
+    changed["C"] = R::Chest;
+    session->SetBodyRoles(changed);
+    EXPECT_EQ(session->BodyCalibration(), before);
+    EXPECT_EQ(session->BodyCalibrationVersion(), version);
+    changed.erase(serial);
+    session->SetBodyRoles(changed);
+    session->SetBodyRoles(roles);
+    EXPECT_EQ(session->BodyCalibration(), before);
+    EXPECT_EQ(session->BodyCalibrationVersion(), version);
+    session->SetBodyRoles(changed);
+    changed["new"] = role;
+    session->SetBodyRoles(changed);
+    EXPECT_TRUE(session->BodyCalibration().empty());
+    EXPECT_EQ(session->BodyCalibrationVersion(), version + 1);
+    session->SetBodyRoles(roles);
+    EXPECT_EQ(session->BodyCalibrationVersion(), version + 1);
+  }
+  auto session = Session::Create();
+  session->SetBodyRoles(roles);
+  session->LoadBodyCalibration(saved);
+  session->SetBodyRoles({});
+  ASSERT_FALSE(session->BodyCalibration().empty());
+  session->SetBodyRoles({{"W", R::Waist}, {"R", R::LeftFoot}, {"L", R::RightFoot}});
+  EXPECT_TRUE(session->BodyCalibration().empty());
+  EXPECT_EQ(session->BodyCalibrationVersion(), 1);
+  session = Session::Create();
+  session->LoadBodyCalibration(saved);
+  session->SetBodyRoles({{"W", R::Waist}});
+  EXPECT_FALSE(session->BodyCalibration().empty());
+  session->SetBodyRoles({{"W", R::Waist}, {"new", R::LeftFoot}});
+  EXPECT_TRUE(session->BodyCalibration().empty());
+}
+
 // Roles from where trackers sit, standing, facing -z (the headset's +x is the right).
 TEST(BodyCalibration, GuessesRoles) {
   Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
@@ -3091,6 +3209,479 @@ TEST(BodyCalibration, GuessesRoles) {
   EXPECT_EQ(roles.at("W"), BodyRole::Waist);
   EXPECT_EQ(roles.at("C"), BodyRole::Chest);
   EXPECT_TRUE(GuessRoles(std::nullopt, trackers).empty());
+}
+
+TEST(BodyCalibration, HigherPriorityDisplacesOwnerAndPartialSourcesCompose) {
+  using R = BodyRole;
+  using S = RoleSource;
+  std::map<R, std::string> owners{{R::Waist, "B"}};
+  const auto roles = ResolveBodyRoles({"A", "B", "C", "D", "E", "F", "G"}, owners,
+      {{"A", R::Waist}, {"G", R::None}, {"offline", R::Chest}},
+      {{"A", R::Chest}, {"B", R::Waist}, {"C", R::LeftFoot}, {"G", R::RightHand}},
+      {{"C", R::Chest}, {"D", R::RightFoot}}, {{"D", R::LeftElbow}, {"E", R::Chest}},
+      {{"E", R::RightElbow}, {"F", R::LeftKnee}, {"G", R::LeftHand}});
+  EXPECT_EQ(roles.roles, (BodyRoles{{"A", R::Waist}, {"C", R::LeftFoot}, {"D", R::RightFoot}, {"E", R::Chest}, {"F", R::LeftKnee}}));
+  EXPECT_EQ(roles.unusedBy.at("B"), "A");
+  EXPECT_EQ(roles.sources.at("G"), S::Manual);
+  EXPECT_EQ(roles.sources.at("C"), S::VRChat);
+  EXPECT_EQ(roles.sources.at("D"), S::SteamVR);
+  EXPECT_EQ(roles.sources.at("E"), S::Standable);
+  EXPECT_EQ(roles.sources.at("F"), S::Detected);
+  EXPECT_EQ(ResolveBodyRoles({"A", "B"}, owners, {}, {{"B", R::Waist}}, {{"A", R::Waist}}, {}, {}).roles.at("B"), R::Waist);
+}
+
+TEST(BodyCalibration, ExpiredRequestUsesAutomaticStillnessAndRateLimits) {
+  EXPECT_TRUE(CalibrationReady("button", 5.001, 4.501, 0, true));
+  EXPECT_FALSE(CalibrationReady("", 5.001, 4.501, -100, true));
+  EXPECT_FALSE(CalibrationReady("", 6.501, 4.501, 0, true));
+  EXPECT_TRUE(CalibrationReady("", 6.501, 4.501, -100, true));
+  EXPECT_TRUE(CalibrationReady("VRChat", 5, -1, 0, true));
+}
+
+TEST(BodyCalibration, RotatedStandingSetsAndMissingFeet) {
+  Eigen::Isometry3d room = Eigen::Isometry3d::Identity();
+  room.translate(Eigen::Vector3d(2, -3, 1)).rotate(Eigen::AngleAxisd(1.8, Eigen::Vector3d::UnitY()));
+  const auto head = room * Eigen::Translation3d(0, 1.65, 0);
+  TrackerPositions trackers;
+  BodyRoles expected;
+  const auto add = [&](BodyRole role, double side, double y) {
+    const std::string serial = BodyRoleName(role);
+    trackers.emplace_back(serial, room * Eigen::Vector3d(side, y, 0.04));
+    expected[serial] = role;
+  };
+  add(BodyRole::Waist, 0, 1.02);
+  add(BodyRole::LeftFoot, -0.15, 0.10);
+  add(BodyRole::RightFoot, 0.14, 0.09);
+  EXPECT_EQ(GuessRoles(head, trackers), expected);
+  add(BodyRole::LeftKnee, -0.12, 0.49);
+  add(BodyRole::RightKnee, 0.14, 0.52);
+  EXPECT_EQ(GuessRoles(head, trackers), expected);
+  add(BodyRole::Chest, 0, 1.29);
+  add(BodyRole::LeftElbow, -0.32, 1.14);
+  add(BodyRole::RightElbow, 0.30, 1.13);
+  EXPECT_EQ(GuessRoles(head, trackers), expected);
+  trackers.erase(trackers.begin() + 1, trackers.begin() + 3);
+  expected.erase("left foot");
+  expected.erase("right foot");
+  EXPECT_EQ(GuessRoles(head, trackers), expected);
+  trackers.emplace_back("ambiguous", trackers[0].second);
+  trackers.emplace_back("center", room * Eigen::Vector3d(0, 0.10, 0));
+  expected.erase("waist");
+  EXPECT_EQ(GuessRoles(head, trackers), expected);
+  expected.erase("chest");
+  EXPECT_EQ(GuessRoles(head, trackers, 1.75, {{"other", BodyRole::Chest}}), expected);
+}
+
+TEST(BodyCalibration, OnlyPlausiblePositionsCountForSymmetry) {
+  TrackerPositions trackers{{"right", {0.09, -0.595, 0}}};
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
+  trackers.emplace_back("left", Eigen::Vector3d(-0.01, -0.50, 0));
+  EXPECT_FALSE(GuessStandingRoles(trackers, 1.75, {}).count("right"));
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {{"left", BodyRole::Chest}}).empty());
+  trackers.back().second = Eigen::Vector3d(-0.06, -0.65, 0);  // Cannot qualify as an elbow even with a partner.
+  EXPECT_FALSE(GuessStandingRoles(trackers, 1.75, {}).count("right"));
+  trackers.back().second = Eigen::Vector3d(-0.09, -0.595, 2);
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
+  trackers.back().second.z() = NAN;
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {}).empty());
+  trackers.back().second.z() = 0;
+  EXPECT_FALSE(GuessStandingRoles(trackers, 1.75, {{"other", BodyRole::LeftElbow}}).count("right"));
+  EXPECT_TRUE(GuessStandingRoles(trackers, 1.75, {{"left", BodyRole::LeftKnee}}).empty());
+  EXPECT_EQ(GuessStandingRoles(trackers, 1.75, {{"left", BodyRole::LeftElbow}}), (BodyRoles{{"right", BodyRole::RightElbow}}));
+  EXPECT_EQ(GuessStandingRoles(trackers, 1.75, {}), (BodyRoles{{"left", BodyRole::LeftElbow}, {"right", BodyRole::RightElbow}}));
+}
+
+namespace {
+DeviceUpdate LitTracker(const std::string& serial) {
+  DeviceUpdate d;
+  d.serial = serial;
+  d.connected = d.pose.valid = true;
+  d.pose.state = TrackingState::Tracking;
+  d.pose.result = TrackingResult::RunningOk;
+  d.pose.worldFromImu.position = {0, 1, 0};
+  return d;
+}
+}  // namespace
+
+TEST(BodyCalibration, StableWindowRejectsOccludedMovingStaleAndDisconnected) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  std::vector devices{LitTracker("0"), LitTracker("1"), LitTracker("2"), LitTracker("3"), LitTracker("4")};
+  devices[1].pose.holdLeft = 3;
+  devices[2].pose.velocity[0] = 0.5;
+  devices[3].connected = false;
+  RoleDetection window;
+  for (int tick = 0; tick <= 10; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    devices[4].pose.hostTime = 0;
+    EXPECT_EQ(window.Update(now, devices, head, {}), tick == 10);
+  }
+  auto result = window.Match(1.75, {});
+  EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}}));
+  std::map<BodyRole, std::string> owners;
+  const auto claims = ResolveBodyRoles(window.present, owners, {}, {}, {}, {}, result);
+  window = {};
+  devices.resize(2);
+  devices[1].pose.holdLeft = 0;
+  devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  for (int tick = 0; tick <= 16; ++tick) {
+    const double now = tick * 0.1;
+    devices[0].pose.hostTime = devices[1].pose.hostTime = now;
+    devices[1].pose.valid = tick != 5;
+    EXPECT_EQ(window.Update(now, devices, head, claims.sources), tick == 16);
+  }
+  result.merge(window.Match(1.75, claims));
+  EXPECT_EQ(result, (BodyRoles{{"0", BodyRole::Waist}, {"1", BodyRole::LeftFoot}}));
+  window = {};
+  EXPECT_FALSE(window.Update(4.9, devices, head, {}));
+  EXPECT_TRUE(window.Update(5, devices, std::nullopt, {}));
+  EXPECT_TRUE(window.Match(1.75, {}).empty());
+}
+
+TEST(BodyCalibration, RecoveringTrackerJoinsEarlierSamplesBeforeMatching) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  const std::vector devices{LitTracker("first"), LitTracker("late")};
+  enum Scenario { Foot, Ambiguous, Offline, Disconnected, Disabled, Gone };
+  for (auto scenario : {Foot, Ambiguous, Offline, Disconnected, Disabled, Gone}) {
+    SCOPED_TRACE(scenario);
+    auto trackers = devices;
+    if (scenario == Foot) trackers[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+    RoleDetection window;
+    for (int tick = 0; tick <= 16; ++tick) {
+      const double now = tick * 0.1;
+      if (tick == 11) {
+        if (scenario == Offline) trackers[0].connected = false;
+        if (scenario == Disconnected) trackers[0].pose.state = TrackingState::Disconnected;
+        if (scenario == Disabled) trackers[0].enabled = false;
+        if (scenario == Gone) trackers.erase(trackers.begin());
+      }
+      for (auto& d : trackers) {
+        d.pose.hostTime = now;
+        d.pose.valid = d.serial == "late" ? tick != 5 : tick <= 10;
+      }
+      EXPECT_EQ(window.Update(now, trackers, head, {}), tick == 16);
+    }
+    const auto result = window.Match(1.75, {});
+    if (scenario == Ambiguous) EXPECT_TRUE(result.empty());
+    else if (scenario == Foot) EXPECT_EQ(result, (BodyRoles{{"first", BodyRole::Waist}, {"late", BodyRole::LeftFoot}}));
+    else EXPECT_EQ(result, (BodyRoles{{"late", BodyRole::Waist}}));
+  }
+}
+
+TEST(BodyCalibration, OnlyLiveOwnersReserveKnownRolesAtMatching) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  const BodyRoles known{{"owner", BodyRole::Waist}, {"excluded", BodyRole::None}};
+  std::map<BodyRole, std::string> owners;
+  const auto cached = ResolveBodyRoles({"owner", "excluded"}, owners, known, {}, {}, {}, {});
+  std::vector devices{LitTracker("owner"), LitTracker("replacement"), LitTracker("excluded")};
+  devices[0].pose.valid = false;  // Occlusion alone must not free the waist.
+  devices[2].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  for (bool disconnect : {false, true}) {
+    RoleDetection window;
+    for (int tick = 0; tick <= 10; ++tick) {
+      const double now = tick * 0.1;
+      for (auto& d : devices) d.pose.hostTime = now;
+      devices[0].connected = !disconnect || tick < 10;
+      EXPECT_EQ(window.Update(now, devices, head, cached.sources), tick == 10);
+    }
+    const auto result = window.Match(1.75, ResolveBodyRoles(window.present, owners, known, {}, {}, {}, {}));
+    if (disconnect) EXPECT_EQ(result, (BodyRoles{{"replacement", BodyRole::Waist}}));
+    else EXPECT_TRUE(result.empty());
+  }
+}
+
+TEST(BodyCalibration, FinalRefreshReleasesTheWaistBeforeMatching) {
+  using R = BodyRole;
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  std::vector devices{LitTracker("A"), LitTracker("B"), LitTracker("excluded")};
+  const RoleSources cached{{"A", RoleSource::SteamVR}};
+  RoleDetection window;
+  for (int tick = 0; tick <= 10; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    EXPECT_EQ(window.Update(now, devices, head, cached), tick == 10);
+  }
+  std::map<R, std::string> owners{{R::Waist, "A"}};
+  const auto claims = ResolveBodyRoles(window.present, owners, {{"excluded", R::None}}, {}, {{"A", R::Chest}}, {}, {});
+  EXPECT_TRUE(window.Match(1.2, claims).empty());
+  EXPECT_EQ(window.Match(1.75, claims), (BodyRoles{{"B", R::Waist}}));
+}
+
+TEST(BodyCalibration, InterruptionAsOtherTrackersSettle) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  std::vector devices{LitTracker("waist"), LitTracker("left"), LitTracker("right")};
+  devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  enum Scenario { Dropout, Motion, Lost, Intermittent, HeadDropout, HeadLost };
+  const std::pair<Scenario, int> cases[] = {{Dropout, 21}, {Motion, 21}, {Lost, 11}, {Intermittent, 50},
+                                           {HeadDropout, 22}, {HeadLost, 12}};
+  for (const auto& [scenario, finish] : cases) {
+    SCOPED_TRACE(scenario);
+    RoleDetection window;
+    for (int tick = 0; tick <= finish; ++tick) {
+      const double now = tick * 0.1;
+      for (auto& d : devices) d.pose.hostTime = now;
+      auto& right = devices[2].pose;
+      right.valid = tick != 5 && !(scenario == Dropout && tick == 10) && !(scenario == Lost && tick >= 10) &&
+                    !(scenario == Intermittent && tick % 5 == 0);
+      right.worldFromImu.position = {0.15, 0.1, scenario == Motion && tick == 10 ? 0.1 : 0.0};
+      const bool noHead = (scenario == HeadDropout && tick == 11) || (scenario == HeadLost && tick >= 11);
+      EXPECT_EQ(window.Update(now, devices, noHead ? std::nullopt : std::optional(head), {}), tick == finish);
+    }
+    BodyRoles expected{{"waist", BodyRole::Waist}, {"left", BodyRole::LeftFoot}};
+    if (scenario == Dropout || scenario == Motion || scenario == HeadDropout) expected["right"] = BodyRole::RightFoot;
+    EXPECT_EQ(window.Match(1.75, {}), expected);
+  }
+}
+
+TEST(BodyCalibration, StandingNeedsUprightHeadAndPlausibleHeightAboveKnownFloor) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.2;
+  EXPECT_FALSE(StandingFrame(head * Eigen::AngleAxisd(1.57, Eigen::Vector3d::UnitX())));
+  std::vector devices{LitTracker("L"), LitTracker("R")};
+  devices[0].pose.worldFromImu.position = {-0.12, 0.08, 0};
+  devices[1].pose.worldFromImu.position = {0.12, 0.08, 0};
+  RoleDetection seated, standing;
+  for (int tick = 0; tick <= 10; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    EXPECT_FALSE(seated.Update(now, devices, head, {}, 0.0));
+    EXPECT_EQ(standing.Update(now, devices, head, {}, -0.44), tick == 10);
+  }
+  EXPECT_TRUE(seated.stable.empty());
+  EXPECT_EQ(standing.stable.size(), 2u);
+}
+
+TEST(BodyCalibration, KnownFootRejectsSeatedKneeGuessWithoutAWorldFloor) {
+  using R = BodyRole;
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  std::vector devices{LitTracker("L"), LitTracker("R"), LitTracker("excluded")};
+  devices[0].pose.worldFromImu.position = {-0.12, 3.10, 0};
+  devices[1].pose.worldFromImu.position = {0.12, 3.10, 0};
+  const ResolvedBodyRoles claims{{{"L", R::LeftFoot}}, {{"L", RoleSource::Manual}, {"excluded", RoleSource::Manual}}, {}};
+  for (double eyes : {1.20, 1.65}) for (bool interrupted : {false, true}) {
+    head.translation().y() = 3 + eyes;
+    RoleDetection window;
+    const int ready = interrupted ? 16 : 10;
+    for (int tick = 0; tick <= ready; ++tick) {
+      const double now = tick * 0.1;
+      for (auto& d : devices) d.pose.hostTime = now;
+      devices[0].pose.valid = !interrupted || tick != 5;
+      devices[2].pose.valid = tick != 9;  // the excluded tracker never holds up detection
+      if (window.Update(now, devices, head, claims.sources) && tick < ready) {
+        EXPECT_TRUE(window.Match(1.75, claims).empty());
+      }
+      EXPECT_EQ(window.finished, tick == ready);
+    }
+    const auto roles = window.Match(1.75, claims);
+    if (eyes == 1.20) EXPECT_TRUE(roles.empty());
+    else EXPECT_EQ(roles, (BodyRoles{{"R", R::RightFoot}}));
+  }
+}
+
+TEST(BodyCalibration, CompletedEvidenceMustShareAnEyeLevelAcrossDropouts) {
+  const ResolvedBodyRoles claims{{{"L", BodyRole::LeftFoot}}, {{"L", RoleSource::Manual}}, {}};
+  std::vector devices{LitTracker("L"), LitTracker("R")};
+  devices[0].pose.worldFromImu.position = {-0.12, 0.10, 0};
+  devices[1].pose.worldFromImu.position = {0.12, 0.10, 0};
+  for (bool seated : {true, false}) {
+    RoleDetection window;
+    Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+    for (int tick = 0; tick <= 24; ++tick) {
+      const double now = tick * 0.1;
+      head.translation().y() = tick > 10 && seated ? 1.20 : 1.65;
+      devices[0].pose.valid = tick <= 10;
+      devices[1].pose.valid = tick > 10;
+      for (auto& d : devices) d.pose.hostTime = now;
+      if (window.Update(now, devices, tick == 11 ? std::nullopt : std::optional(head), claims.sources)) {
+        const auto roles = window.Match(1.75, claims);
+        if (seated) { EXPECT_TRUE(roles.empty()); }
+        else { EXPECT_EQ(roles.at("R"), BodyRole::RightFoot); }
+      }
+    }
+    EXPECT_EQ(window.stable.count("L"), !seated);
+    EXPECT_EQ(window.finished, !seated);
+  }
+}
+
+TEST(BodyCalibration, CoveredAssignedFootCannotAuthorizeGuessesAtTimeout) {
+  using R = BodyRole;
+  const ResolvedBodyRoles claims{{{"L", R::LeftFoot}}, {{"L", RoleSource::Manual}}, {}};
+  std::vector devices{LitTracker("L"), LitTracker("R")};
+  devices[0].pose.valid = false;
+  devices[1].pose.worldFromImu.position = {0.12, 0.10, 0};
+  for (const bool floor : {false, true}) {
+    RoleDetection window;
+    Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+    head.translation().y() = floor ? 1.65 : 1.20;
+    const int end = floor ? 10 : 50;
+    for (int tick = 0; tick <= end; ++tick) {
+      const double now = tick * 0.1;
+      for (auto& device : devices) device.pose.hostTime = now;
+      // The foot was unassigned at sampling time, then claimed by the final SteamVR refresh.
+      if (window.Update(now, devices, head, {}, floor ? std::optional(0.) : std::nullopt)) {
+        const auto guesses = window.Match(1.75, claims);
+        if (!floor) { EXPECT_TRUE(guesses.empty()); }
+        if (!floor && tick == 10) {
+          auto released = window;
+          EXPECT_FALSE(released.Match(1.75, {}).empty());
+          EXPECT_TRUE(released.finished);
+        }
+      }
+      EXPECT_EQ(window.finished, tick == end);
+    }
+    EXPECT_TRUE(window.finished);
+    EXPECT_EQ(window.Match(1.75, claims), floor ? (BodyRoles{{"R", R::RightFoot}}) : BodyRoles{});
+  }
+}
+
+TEST(BodyCalibration, MembershipHeightAndFloorChangesInvalidateEarlierStandingSamples) {
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  std::vector devices{LitTracker("A"), LitTracker("B")};
+  devices[0].pose.worldFromImu.position = {-0.12, 0.10, 0};
+  RoleDetection window;
+  for (int tick = 0; tick <= 10; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    devices[1].pose.valid = tick != 5;
+    EXPECT_FALSE(window.Update(now, devices, head, {}, 0.0));
+  }
+  ASSERT_EQ(window.stable.size(), 1u);
+  EXPECT_FALSE(window.Due(1.01));
+  EXPECT_TRUE(window.Due(1.1));
+  EXPECT_TRUE(window.Match(2.2, {}).empty());
+  auto gap = window;
+  gap.RetainPresent({"B"});
+  gap.RetainPresent({"A", "B"});
+  devices[0].pose.valid = false;
+  auto taller = window, raisedFloor = window;
+  for (int tick = 11; tick <= 16; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    EXPECT_EQ(gap.Update(now, devices, head, {}, 0.0), tick == 16);
+    EXPECT_FALSE(taller.Update(now, devices, head, {}, 0.0, 2.2));
+    EXPECT_FALSE(raisedFloor.Update(now, devices, head, {}, 0.5));
+  }
+  EXPECT_EQ(gap.Match(1.75, {}), (BodyRoles{{"B", BodyRole::Waist}}));
+  EXPECT_TRUE(taller.stable.empty());
+  EXPECT_TRUE(raisedFloor.stable.empty());
+}
+
+TEST(BodyCalibration, MissingFootWaitsForTimeoutBeforeMeasuring) {
+  RoleDetection window;
+  window.calibration = "VRChat";
+  EXPECT_TRUE(window.RolesApplied(true, {}).empty());
+  EXPECT_FALSE(window.finished);
+  EXPECT_TRUE(window.Update(5, {}, {}, {}));
+  EXPECT_EQ(window.RolesApplied(true, {}), "VRChat");
+  EXPECT_TRUE(window.finished);
+  EXPECT_TRUE(window.RolesApplied(true, {}).empty());
+}
+
+TEST(BodyCalibration, FootReconnectedBeforeFirstSampleKeepsDetectionOpen) {
+  using R = BodyRole;
+  std::vector devices{LitTracker("W"), LitTracker("L"), LitTracker("R")};
+  devices[1].pose.worldFromImu.position = {-0.15, 0.1, 0};
+  devices[2].pose.worldFromImu.position = {0.15, 0.1, 0};
+  const BodyRoles manual{{"W", R::Waist}, {"L", R::LeftFoot}};
+  std::map<R, std::string> owners;
+  ResolvedBodyRoles claims;
+  const auto refresh = [&] {
+    std::set<std::string> present;
+    for (const auto& d : devices) if (BodyDevicePresent(d)) present.insert(d.serial);
+    claims = ResolveBodyRoles(present, owners, manual, {}, {}, {}, {});
+    return !present.empty() && claims.sources.size() == present.size();
+  };
+  devices[2].connected = false;
+  ASSERT_TRUE(refresh());
+  RoleDetection window;
+  window.calibration = "button";
+  EXPECT_TRUE(window.RolesApplied(refresh(), owners).empty());
+  ASSERT_FALSE(window.finished);
+  devices[2].connected = true;
+  ASSERT_FALSE(refresh());
+
+  Eigen::Isometry3d head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  for (int tick = 0; tick <= 10; ++tick) {
+    const double now = tick * 0.1;
+    for (auto& d : devices) d.pose.hostTime = now;
+    EXPECT_EQ(window.Update(now, devices, head, claims.sources), tick == 10);
+  }
+  EXPECT_EQ(window.Match(1.75, claims), (BodyRoles{{"R", R::RightFoot}}));
+  owners[R::RightFoot] = "R";
+  EXPECT_EQ(window.RolesApplied(true, owners), "button");
+  EXPECT_TRUE(window.RolesApplied(true, owners).empty());
+}
+
+TEST(BodyCalibration, RetryKeepsOnlyUncontestedGuesses) {
+  using R = BodyRole;
+  BodyRoles retained{{"L", R::LeftFoot}, {"R", R::RightFoot}, {"torso", R::Chest}, {"old", R::Waist},
+                     {"excluded", R::LeftKnee}, {"manual", R::RightKnee}, {"elbow", R::LeftElbow}};
+  std::map<R, std::string> owners;
+  const std::set<std::string> present{"L", "R", "torso", "old", "new", "excluded", "manual", "elbow", "arm"};
+  auto claims = ResolveBodyRoles(present, owners, {{"excluded", R::None}, {"manual", R::RightElbow}}, {}, {},
+                                 {{"arm", R::LeftElbow}}, {});
+  RoleDetection window;
+  window.Restart(0, {});
+  window.stable = {{"L", {0.12, -1.54, 0}}, {"R", {-0.12, -1.54, 0}}, {"new", {0, -0.70, 0}}};
+  auto fresh = window.Match(1.75, claims);
+  ASSERT_EQ(fresh, (BodyRoles{{"L", R::RightFoot}, {"R", R::LeftFoot}, {"new", R::Waist}}));
+  claims = ResolveBodyRoles(present, owners, {{"excluded", R::None}, {"manual", R::RightElbow}}, {}, {},
+                            {{"arm", R::LeftElbow}}, fresh);
+  RetainDetectedRoles(fresh, retained, present, claims, owners);
+  EXPECT_EQ(retained, (BodyRoles{{"torso", R::Chest}}));
+  EXPECT_EQ(claims.roles.at("torso"), R::Chest);
+  EXPECT_EQ(claims.roles.at("manual"), R::RightElbow);
+  EXPECT_FALSE(claims.roles.count("excluded"));
+  // Later changes invalidate both kinds of guess, even without another retry.
+  const std::set<std::string> remaining{"L", "new", "arm", "torso"};
+  claims = ResolveBodyRoles(remaining, owners, {{"L", R::Chest}, {"torso", R::None}}, {{"arm", R::Waist}}, {}, {}, fresh);
+  RetainDetectedRoles(fresh, retained, remaining, claims, owners);
+  EXPECT_TRUE(fresh.empty());
+  EXPECT_TRUE(retained.empty());
+  EXPECT_FALSE(claims.sources.count("new"));
+}
+
+TEST(BodyCalibration, GuessOnlyRetryPreservesAPendingMeasurementExactlyOnce) {
+  using R = BodyRole;
+  for (const std::string reason : {"VRChat", "button"}) {
+    RoleDetection window;
+    window.Restart(0, reason);
+    std::map<R, std::string> owners{{R::Waist, "W"}, {R::LeftFoot, "L"}};
+    EXPECT_TRUE(window.RolesApplied(true, owners).empty());
+    window.Restart(1, {});
+    EXPECT_TRUE(window.RolesApplied(true, owners).empty());
+    auto optedOut = window;
+    optedOut.CancelCalibration("VRChat");
+    owners[R::RightFoot] = "R";
+    EXPECT_EQ(optedOut.RolesApplied(true, owners), reason == "VRChat" ? "" : reason);
+    EXPECT_EQ(window.RolesApplied(true, owners), reason);
+    EXPECT_TRUE(window.RolesApplied(true, owners).empty());
+    window.Restart(2, {});
+    EXPECT_TRUE(window.RolesApplied(true, owners).empty());
+  }
+}
+
+TEST(BodyCalibration, LateFootAssignmentMeasuresOnceEvenIfOtherTrackersAreMissing) {
+  using R = BodyRole;
+  for (bool complete : {true, false}) {
+    RoleDetection window;
+    window.calibration = "button";
+    std::map<R, std::string> owners{{R::Waist, "W"}, {R::LeftFoot, "L"}};
+    EXPECT_TRUE(window.RolesApplied(false, owners).empty());
+    EXPECT_FALSE(window.finished);
+    owners[R::RightFoot] = "R";
+    EXPECT_EQ(window.RolesApplied(complete, owners), "button");
+    EXPECT_EQ(window.finished, complete);
+    EXPECT_TRUE(window.RolesApplied(true, owners).empty());
+    EXPECT_TRUE(window.finished);
+  }
 }
 
 #ifdef LH_TEST_USB

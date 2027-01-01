@@ -6,11 +6,13 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
 #include "common/net.hpp"
 #include "lh/log_level.hpp"
+#include "lh/telemetry.hpp"
 
 namespace openhouse::viewer {
 
@@ -98,13 +100,13 @@ struct Room {
 };
 
 struct State {
-  double time = 0;
+  double time = 0, receivedAt = 0;
   Room room;
   std::vector<Device> devices;
   std::vector<Base> bases;
   std::vector<Receiver> receivers;
   std::map<std::string, Dongle> dongles;   // by dongle serial
-  std::string settingsJson = "{}";  // the driver's settings (lh/telemetry.hpp), as sent
+  nlohmann::json settings = nlohmann::json::object();
 };
 
 // The answer to a command (SendCommand).
@@ -124,8 +126,8 @@ class TelemetryClient {
   const std::string& Version() const { return version_; }  // the driver's; empty before 1.0
   int Pid() const { return pid_; }
   uint64_t ConnectionGeneration() const { return connectionGeneration_; }
-  bool FreshState(double hostTime) const {
-    return Connected() && haveState_ && state_.time <= hostTime && hostTime - state_.time <= 2.0;
+  bool FreshState(double hostTime, bool live = true) const {
+    return Connected() && haveState_ && lh::telemetry::FreshState(hostTime, state_.receivedAt, state_.time, live);
   }
   const State& Current() const { return state_; }
   bool HaveState() const { return haveState_; }

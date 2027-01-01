@@ -12,6 +12,8 @@
 #include "openvr/settings_cache.hpp"
 #include "openvr/steam_rooms.hpp"
 #include "openvr/vrchat_calibration.hpp"
+#include "openvr/tracker_roles.hpp"
+#include "report/tracker_assignments.hpp"
 #include "runtime/room_map.hpp"
 #include <fstream>
 #include <set>
@@ -621,6 +623,22 @@ TEST(RoomPublisher, NotSettledUntilTheLevelIs) {
   publisher.Close();
 }
 
+TEST(HostFrame, RawHeadNeedsMotionAfterEachFirstValidPose) {
+  lh::openvr::RawHeadMotion motion;
+  auto head = Eigen::Isometry3d::Identity();
+  head.translation().y() = 1.65;
+  for (int i = 0; i <= 20; ++i) EXPECT_FALSE(motion.Update(head, i * 0.05));
+  head.translation().x() += 0.001;
+  EXPECT_TRUE(motion.Update(head, 1.1));
+  EXPECT_TRUE(motion.Update(head, 1.2));
+  EXPECT_FALSE(motion.Update(std::nullopt, 1.3));
+  head.translation().x() += 0.001;
+  EXPECT_FALSE(motion.Update(head, 1.4));
+  head.translation().x() += 0.001;
+  EXPECT_TRUE(motion.Update(head, 1.5));
+  EXPECT_FALSE(motion.Update(head, 2.5));
+}
+
 TEST(HostFrame, PinsTheOriginAcrossRelevelsAndSessions) {
   const std::string path = (std::filesystem::temp_directory_path() / "lh_hostframe_test.json").string();
   std::filesystem::remove(path);
@@ -714,6 +732,68 @@ TEST(Skeleton, ThumbReleasesAndGlidesBetweenButtons) {
   EXPECT_LT((last - tip(hand.Evaluate(stick, false))).norm(), 2e-3f) << "settles on the stick";
 }
 
+TEST(Telemetry, HeadposeRequiresParentHelloAndCurrentRegistration) {
+  lh::openvr::HeadposePeer peer;
+  const nlohmann::json hello{{"type", "hello"}, {"protocol", 1}, {"pid", 42}, {"name", "openhouse"}};
+  const nlohmann::json state{{"type", "state"}, {"settings", {{"headposeSerials", {"LHR-A", "Maker", ""}}}}};
+  EXPECT_FALSE(peer.Accept(state, 42));
+  EXPECT_FALSE(peer.Accept(hello, 43));
+  for (const auto key : {"name", "protocol", "pid"}) {
+    auto bad = hello;
+    bad.erase(key);
+    EXPECT_FALSE(peer.Accept(bad, 42));
+  }
+  EXPECT_FALSE(peer.hello);
+  EXPECT_TRUE(peer.keys.empty());
+  ASSERT_TRUE(peer.Accept(hello, 42));
+  ASSERT_TRUE(peer.Accept(state, 42));
+  EXPECT_EQ(peer.keys, (std::set<std::string>{"\"LHR-A\":", "\"Maker\":"}));
+  EXPECT_TRUE(peer.Accept({{"type", "state"}}, 42));
+  EXPECT_TRUE(peer.keys.empty());
+}
+
+TEST(Telemetry, LegacyParentCanOnlyAlignItsLiveRadioDevices) {
+  lh::openvr::HeadposePeer peer;
+  const nlohmann::json hello{{"type", "hello"}, {"protocol", 1}, {"pid", 42}, {"name", "openhouse"}};
+  const nlohmann::json device{{"serial", "LHR-0123ABCD"}, {"enabled", true}, {"connected", true}, {"state", "tracking"}};
+  nlohmann::json state{{"type", "state"}, {"settings", {{"live", true}}}, {"devices", {device}}};
+  auto& devices = state["devices"];
+  const nlohmann::json invalid{{"connected", false}, {"enabled", false}, {"state", "disconnected"}};
+  for (const auto& [field, value] : invalid.items()) {
+    auto other = device;
+    other["serial"] = "LHR-11111111";
+    other[field] = value;
+    devices.push_back(other);
+  }
+  for (const auto serial : {"unrelated", "LHR-ZZZZZZZZ", "LHR-12345678other"}) {
+    auto other = device;
+    other["serial"] = serial;
+    devices.push_back(other);
+  }
+  EXPECT_FALSE(peer.Accept(state, 42));
+  EXPECT_TRUE(peer.keys.empty());
+  ASSERT_TRUE(peer.Accept(hello, 42));
+  ASSERT_TRUE(peer.Accept(state, 42));
+  EXPECT_EQ(peer.keys, (std::set<std::string>{"\"LHR-0123ABCD\":"}));
+  state["settings"]["live"] = false;
+  ASSERT_TRUE(peer.Accept(state, 42));
+  EXPECT_TRUE(peer.keys.empty());
+  state["settings"]["live"] = true;
+  for (const auto& ids : {nlohmann::json::array(), nlohmann::json("invalid"), nlohmann::json(nullptr)}) {
+    state["settings"]["headposeSerials"] = ids;
+    ASSERT_TRUE(peer.Accept(state, 42));
+    EXPECT_TRUE(peer.keys.empty());
+  }
+  state["settings"].erase("headposeSerials");
+  ASSERT_TRUE(peer.Accept(state, 42));  // a modern parent can withdraw its list
+  EXPECT_TRUE(peer.keys.empty());
+  peer = {};
+  ASSERT_TRUE(peer.Accept(hello, 42));
+  state["settings"]["roleDetection"] = {{"status", "idle"}};
+  ASSERT_TRUE(peer.Accept(state, 42));
+  EXPECT_TRUE(peer.keys.empty());
+}
+
 TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   lh::openvr::TelemetryServer server;
   const int port = 36840 + 100 + int(lh::platform::ProcessId() % 500);
@@ -764,12 +844,28 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   dongles[0].repeaters = {{0, true, 0.1, 60, 55}};
   dongles[1].serial = "OHDG-B"; dongles[1].role = 1; dongles[1].mainBase = 0x21436587; dongles[1].mainSerial = "OHDG-A";
   dongles[1].following = true; dongles[1].heardPerSec[2] = 100; dongles[1].heardRssi[2] = -62;
-  server.SetSettings(R"({"trackerRoles":{"B":"waist"}})");
-  server.PublishState(2.0, snapshot, {}, receivers, {false, 3, 0.005}, dongles);
+  snapshot.devices.emplace_back().info.serial = "A";
+  snapshot.devices.emplace_back().info.serial = "next-tick";
+  lh::DeviceUpdate disabled;
+  disabled.serial = "A";
+  disabled.enabled = false;
+  lh::DeviceUpdate arrived;
+  arrived.serial = "B";  // not registered in the slower snapshot yet
+  server.SetSettings({{"trackerRoles", {{"B", "waist"}}}});
+  server.SetSettings(nullptr);  // ignore a malformed replacement
+  auto session = lh::runtime::DriverSession::Create({}, {});
+  session->SetDeviceImuDisabled("B", true);
+  session->SetDeviceHoldCovered("B", false);
+  server.PublishState(2.0, snapshot, {disabled, arrived}, receivers, {false, 3, 0.005}, dongles, *session);
   server.Log(2.1, lh::LogLevel::Debug, "", "[multi] chatter");
   auto next = readLines(2);
   ASSERT_GE(next.size(), 2u);
   EXPECT_EQ(next[0]["type"], "state");
+  ASSERT_EQ(next[0]["devices"].size(), 2u);
+  EXPECT_EQ(next[0]["devices"][0]["enabled"], false);
+  EXPECT_EQ(next[0]["devices"][1]["serial"], "B");
+  EXPECT_EQ(next[0]["devices"][1]["imuDisabled"], true);
+  EXPECT_EQ(next[0]["devices"][1]["holdCovered"], false);
   EXPECT_EQ(next[0]["settings"]["trackerRoles"]["B"], "waist");
   EXPECT_EQ(next[0]["room"]["epoch"], 3);
   EXPECT_FALSE(next[0]["room"]["settled"].get<bool>());
@@ -813,7 +909,7 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   ASSERT_EQ(again.size(), 2u);
   EXPECT_EQ(again.front()["host"], "second-host");
   EXPECT_EQ(again.back()["text"], "current");
-  server.PublishState(3.0, {}, {}, {}, {}, {});
+  server.PublishState(3.0, {}, {}, {}, {}, {}, *session);
   const auto fresh = readLines(1);
   ASSERT_EQ(fresh.size(), 1u);
   EXPECT_EQ(fresh.front()["settings"], nlohmann::json::object());
@@ -1483,55 +1579,587 @@ TEST(VrchatCalibration, ReadsTheLog) {
   EXPECT_EQ(VrchatSlotRole(13), lh::BodyRole::Waist);
   EXPECT_EQ(VrchatSlotRole(11), lh::BodyRole::LeftFoot);
   EXPECT_EQ(VrchatSlotRole(12), lh::BodyRole::RightFoot);
-  EXPECT_FALSE(VrchatSlotRole(20));
+  EXPECT_FALSE(VrchatSlotRole(22));
   EXPECT_TRUE(ParseVrchatLine("2026.12.18 19:03:11 Debug      -  [VRCTrackingManager] [IK Debug Log] Changed player height... "
                               "tracking scale:0.7169475 eye height:1.645867", c));
   EXPECT_NEAR(c.eyeHeight, 1.645867, 1e-6);
 }
 
-// The watcher: an old log is read from its end; a calibration's slots come out once they stop.
+// Read pre-watch logs from the end even when their library appears late.
 TEST(VrchatCalibration, FollowsTheNewestLog) {
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / "lh_vrchat_log_test";
   fs::remove_all(dir);
-  fs::create_directories(dir);
+  const auto home = dir / u8"\u304b\u3082\u308a\u30fc";
+  fs::create_directories(home);
 #ifdef _WIN32
-  _putenv_s("USERPROFILE", (dir / "home").string().c_str());
-  const fs::path logs = dir / "home" / "AppData" / "LocalLow" / "VRChat" / "VRChat";
+  const auto previous = lh::platform::Env("USERPROFILE");
+  ASSERT_EQ(_wputenv_s(L"USERPROFILE", home.c_str()), 0);
+  const fs::path logs = home / "AppData" / "LocalLow" / "VRChat" / "VRChat";
 #else
-  setenv("HOME", (dir / "home").c_str(), 1);
-  const fs::path logs = dir / "home" / ".local/share/Steam/steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
+  const auto previous = lh::platform::Env("HOME");
+  ASSERT_EQ(setenv("HOME", home.c_str(), 1), 0);
+  fs::create_directories(home / ".local/share/Steam/steamapps/libraryfolders.vdf");
+  const auto apps = home / ".steam/steam/steamapps";
+  const auto library = dir / "second library";
+  fs::create_directories(apps);
+  std::ofstream(apps / "libraryfolders.vdf") << R"("libraryfolders" { "0" { "path" "/missing" } "1" { "path" ")"
+                                             << library.string() << R"(" } })";
+  const fs::path logs = library / "steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat";
 #endif
+  lh::openvr::VrchatLogWatcher split, whole, emptyDir, late;
+  EXPECT_FALSE(late.Poll(0).confirmed);
+  EXPECT_FALSE(split.Poll(0).calibrating);
+  EXPECT_FALSE(whole.Poll(0).calibrating);
+  EXPECT_FALSE(split.Found());
   fs::create_directories(logs);
+  EXPECT_FALSE(emptyDir.Poll(0).calibrating);
+  EXPECT_TRUE(emptyDir.Found());
+  const auto file = logs / "output_log_2026-12-18_18-54-07.txt";
   {
-    std::ofstream old(logs / "output_log_2026-12-18_18-54-07.txt");
+    std::ofstream old(file);
     old << "x [IK Debug Log] Changed player height... tracking scale:1 eye height:1.70\n";
-    old << "x [IK Debug Log] Calibrating trackers...\n";  // an old one: not this session's
+    old << "x [IK Debug Log] Calibrating trackers...\n";
+    old << "x [IK Debug Log] [Steam] Avatar calibration for tracker: A as 20 (primary)\n";
   }
-  lh::openvr::VrchatLogWatcher w;
-  auto e = w.Poll(0);
-  EXPECT_TRUE(w.Found());
-  EXPECT_FALSE(e.calibrating);
-  EXPECT_NEAR(e.eyeHeight, 1.70, 1e-9);
+  EXPECT_TRUE(split.Poll(1).calibrating);
+  std::ofstream(file, std::ios::app) << "x [IK Debug Log] Restore tracking...\n";
+  for (auto* watcher : {&split, &whole, &emptyDir}) {
+    const auto event = watcher->Poll(1.5);
+    EXPECT_TRUE(event.confirmed);
+    EXPECT_EQ(event.slots, (std::map<std::string, int>{{"A", 20}}));
+    EXPECT_FALSE(watcher->Poll(2).confirmed);
+  }
+  lh::openvr::VrchatLogWatcher startup;
+  const auto initial = startup.Poll(0);
+  fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(1));
+  for (const auto& event : {initial, late.Poll(1)}) {
+    EXPECT_FALSE(event.calibrating);
+    EXPECT_FALSE(event.confirmed);
+    EXPECT_TRUE(event.slots.empty());
+    EXPECT_NEAR(event.eyeHeight, 1.70, 1e-9);
+  }
   {
-    std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
+    std::ofstream more(file, std::ios::app);
     more << "x [IK Debug Log] Calibrating trackers...\n";
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 12 (primary)\n";
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: A as 20 (primary)\n";
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: C as 21 (primary)\n";
   }
-  e = w.Poll(1);
+  auto e = late.Poll(2);
   EXPECT_TRUE(e.calibrating);
   EXPECT_FALSE(e.confirmed);
   EXPECT_TRUE(e.slots.empty());
   {
     // confirmed: the parts again, then tracking restored
-    std::ofstream more(logs / "output_log_2026-12-18_18-54-07.txt", std::ios::app);
+    std::ofstream more(file, std::ios::app);
     more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: LHR-0AC3E7C8 as 11 (primary)\n";
+    more << "x [IK Debug Log] [Steam] Avatar calibration for tracker: B as 20 (primary)\n";
     more << "x [IK Debug Log] Restore tracking...\n";
   }
-  e = w.Poll(2);
+  e = late.Poll(3);
   EXPECT_TRUE(e.confirmed);
-  EXPECT_EQ(e.slots.at("LHR-0AC3E7C8"), 11);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"LHR-0AC3E7C8", 11}, {"B", 20}, {"C", 21}}));
+
+  // A newer log disappears after the original has received ordinary writes.
+  std::ofstream(file, std::ios::app) << "ordinary log line\n";
+  EXPECT_FALSE(late.Poll(4).confirmed);
+  // Hiding and restoring a log must not replay its previous confirmation.
+  const auto hidden = logs / "hidden.txt";
+  fs::rename(file, hidden);
+  EXPECT_FALSE(late.Poll(4.1).confirmed);
+  fs::rename(hidden, file);
+  EXPECT_FALSE(late.Poll(4.2).confirmed);
+  std::ofstream(file, std::ios::app) << "x [IK Debug Log] Calibrating trackers...\n"
+                                    << "x [IK Debug Log] Restore tracking...\n";
+  EXPECT_TRUE(late.Poll(4.3).confirmed);
+  std::ofstream(file, std::ios::app) << "x [IK Debug Log] Calibrating trackers...\nx [IK Debug Log] Restore track";
+  EXPECT_TRUE(late.Poll(4.4).calibrating);
+  fs::rename(file, hidden);
+  late.Poll(4.5);
+  std::ofstream(hidden, std::ios::app) << "ing...\nx [IK Debug Log] Restore tracking...\n";
+  fs::rename(hidden, file);
+  EXPECT_FALSE(late.Poll(4.6).confirmed);
+  fs::rename(file, hidden);
+  late.Poll(4.7);
+  std::ofstream(file) << "x [IK Debug Log] Calibrating trackers...\n"
+                      << "x [IK Debug Log] Restore tracking...\n" << std::string(fs::file_size(hidden), '\n');
+  EXPECT_TRUE(late.Poll(4.8).confirmed);  // different prefix at the same path
+  fs::remove(hidden);
+  const auto newer = logs / "output_log_newer.txt";
+  std::ofstream(newer) << "x [IK Debug Log] Changed player height... eye height:1.62\n"
+                       << "x [IK Debug Log] Calibrating trackers...\n"
+                       << "x [IK Debug Log] Restore track";
+  fs::last_write_time(newer, fs::file_time_type::clock::now() + std::chrono::hours(1));
+  e = late.Poll(5);
+  EXPECT_TRUE(e.calibrating);
+  EXPECT_NEAR(e.eyeHeight, 1.62, 1e-9);
+  fs::remove(newer);
+  std::ofstream(file, std::ios::app) << "ing...\nx [IK Debug Log] Restore tracking...\n";
+  e = late.Poll(6);
+  EXPECT_FALSE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_TRUE(e.slots.empty());
+  EXPECT_EQ(e.eyeHeight, 0);
+
+  std::ofstream(file, std::ios::app) << "x [IK Debug Log] Calibrating trackers...\n"
+                                    << "x [IK Debug Log] Avatar calibration for tracker: D as 13 (primary)\n"
+                                    << "x [IK Debug Log] Restore tracking...\n";
+  e = late.Poll(7);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"D", 13}}));
+  EXPECT_FALSE(late.Poll(8).confirmed);
+  std::ofstream(file) << "x [IK Debug Log] Changed player height... eye height:1.67\n";
+  EXPECT_NEAR(late.Poll(9).eyeHeight, 1.67, 1e-9);
+
+  // On re-enable, only the newest height matters, but both logs have a history to skip.
+  const auto older = logs / "output_log_older.txt";
+  std::ofstream(older) << "x [IK Debug Log] Changed player height... eye height:1.50\n"
+                       << "x [IK Debug Log] Calibrating trackers...\n"
+                       << "x [IK Debug Log] Avatar calibration for tracker: OLD as 13 (primary)\n"
+                       << "x [IK Debug Log] Restore tracking...\n";
+  const auto now = fs::file_time_type::clock::now();
+  fs::last_write_time(older, now - std::chrono::hours(1));
+  late = {};
+  EXPECT_NEAR(late.Poll(10).eyeHeight, 1.67, 1e-9);
+  std::ofstream(older, std::ios::app) << "ordinary log line\n";
+  fs::last_write_time(older, now + std::chrono::seconds(10));
+  e = late.Poll(11);
+  EXPECT_FALSE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_EQ(e.eyeHeight, 0);
+
+  // The non-newest cursor needs a boundary even if no append has been read yet.
+  const auto skipped = logs / "output_log_skipped.txt";
+  std::ofstream(skipped) << std::string(256, 'X');
+  fs::last_write_time(skipped, now - std::chrono::hours(3));
+  lh::openvr::VrchatLogWatcher replacedEarly;
+  EXPECT_FALSE(replacedEarly.Poll(0).confirmed);
+  std::ofstream(skipped) << "[IK Debug Log] Calibrating trackers...\n[IK Debug Log] Restore tracking...\n"
+                         << std::string(300, 'Y');
+  EXPECT_TRUE(replacedEarly.Poll(1).confirmed);
+  fs::remove(skipped);
+
+  // Each log can have a calibration and an unfinished line at the same time.
+  std::ofstream(older, std::ios::app) << "x [IK Debug Log] Calibrating trackers...\n"
+                                     << "x [IK Debug Log] Avatar calibration for tracker: A as 11 (primary)\n"
+                                     << "x [IK Debug Log] Restore track";
+  fs::last_write_time(older, now + std::chrono::seconds(20));
+  EXPECT_TRUE(late.Poll(12).calibrating);
+  std::ofstream(file, std::ios::app) << "ing...\nx [IK Debug Log] Calibrating trackers...\n"
+                                    << "x [IK Debug Log] Avatar calibration for tracker: B as 12 (pri";
+  fs::last_write_time(file, now + std::chrono::seconds(30));
+  e = late.Poll(13);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_TRUE(e.calibrating);
+  std::ofstream(older, std::ios::app) << "ing...\n";
+  fs::last_write_time(older, now + std::chrono::seconds(40));
+  e = late.Poll(14);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"A", 11}}));
+  std::ofstream(file, std::ios::app) << "mary)\nx [IK Debug Log] Restore tracking...\n";
+  fs::last_write_time(file, now + std::chrono::seconds(50));
+  e = late.Poll(15);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"B", 12}}));
+  EXPECT_FALSE(late.Poll(16).confirmed);
+
+  // A large append and an unterminated confirmation span another log rotation.
+  {
+    std::ofstream more(file, std::ios::binary | std::ios::app);
+    more << "[IK Debug Log] Calibrating trackers...\r\n";
+    const std::string noise(512, 'x');
+    for (int i = 0; i < 8192; ++i) more << noise << "\r\n";
+    more << "[IK Debug Log] Avatar calibration for tracker: C as 13 (primary)\r\n"
+         << "[IK Debug Log] Restore tracking...";
+  }
+  fs::last_write_time(file, now + std::chrono::seconds(60));
+  e = late.Poll(17);
+  EXPECT_TRUE(e.calibrating);
+  EXPECT_FALSE(e.confirmed);
+  EXPECT_FALSE(late.Poll(18).confirmed);
+  std::ofstream(older, std::ios::app) << "[IK Debug Log] Restore tracking...\n";
+  fs::last_write_time(older, now + std::chrono::seconds(70));
+  EXPECT_FALSE(late.Poll(19).confirmed);
+  std::ofstream(file, std::ios::app) << "\n";
+  fs::last_write_time(file, now + std::chrono::seconds(80));
+  e = late.Poll(20);
+  EXPECT_TRUE(e.confirmed);
+  EXPECT_EQ(e.slots, (std::map<std::string, int>{{"C", 13}}));
+
+  // A replacement can be longer than the consumed lines but shorter than the unfinished tail.
+  const auto replaced = logs / "output_log_replaced.txt";
+  std::ofstream(replaced) << "[IK Debug Log] Calibrating trackers...\n" << std::string(1024, 'x');
+  fs::last_write_time(replaced, now + std::chrono::seconds(90));
+  EXPECT_TRUE(late.Poll(21).calibrating);
+  std::ofstream(replaced) << "[IK Debug Log] Changed player height... eye height:1.61\n"
+                          << "[IK Debug Log] Restore tracking...\n";
+  fs::last_write_time(replaced, now + std::chrono::seconds(100));
+  e = late.Poll(22);
+  EXPECT_NEAR(e.eyeHeight, 1.61, 1e-9);
+  EXPECT_FALSE(e.confirmed);
+
+  for (int slot : {11, 12}) {
+    std::ofstream(replaced) << "[IK Debug Log] Calibrating trackers...\n"
+        << "[IK Debug Log] Avatar calibration for tracker: R as " << slot << " (primary)\n"
+        << "[IK Debug Log] Restore tracking...\n";
+    fs::last_write_time(replaced, now + std::chrono::seconds(100 + slot * 2));
+    EXPECT_EQ(late.Poll(22).slots["R"], slot);
+    fs::last_write_time(replaced, now + std::chrono::seconds(101 + slot * 2));
+    EXPECT_FALSE(late.Poll(22).confirmed);
+  }
+
+  // Consume simultaneous appends, including on filesystems with coarse timestamps.
+  const auto append = [&](const auto& path, const char* serial, int seconds) {
+    std::ofstream(path, std::ios::app) << "[IK Debug Log] Calibrating trackers...\n"
+        << "[IK Debug Log] Avatar calibration for tracker: " << serial << " as 13 (primary)\n"
+        << "[IK Debug Log] Restore tracking...\n";
+    fs::last_write_time(path, now + std::chrono::seconds(seconds));
+  };
+  for (int tie : {0, 1}) {
+    append(file, "A", 101 + tie);
+    append(older, "B", 102);
+    EXPECT_TRUE(late.Poll(23).slots.count("B"));
+    fs::remove(older);
+    EXPECT_FALSE(late.Poll(24).confirmed);
+    append(file, "C", 103);
+    EXPECT_TRUE(late.Poll(25).slots.count("C"));
+    std::ofstream(older) << "\n";
+    late.Poll(26);
+  }
+  std::ofstream(file, std::ios::app) << std::string(100000, 'x') << "[IK Debug Log] Calibrating trackers...\n";
+  EXPECT_FALSE(late.Poll(27).calibrating);
+
+  // A vanished path can be reused for a longer log, without inheriting a pending calibration.
+  std::ofstream(older, std::ios::app) << "[IK Debug Log] Calibrating trackers...\n";
+  EXPECT_TRUE(late.Poll(28).calibrating);
+  const auto size = fs::file_size(older);
+  fs::remove(older);
+  late.Poll(29);
+  std::ofstream(older) << std::string(size, '\n') << "[IK Debug Log] Restore tracking...\n";
+  EXPECT_FALSE(late.Poll(30).confirmed);
+  std::ofstream(older, std::ios::app) << "[IK Debug Log] Calibrating trackers...\n";
+  EXPECT_TRUE(late.Poll(30.1).calibrating);
+  const auto previousSize = fs::file_size(older);
+  std::ofstream(older) << std::string(previousSize, '\n') << "[IK Debug Log] Restore tracking...\n";
+  EXPECT_FALSE(late.Poll(30.2).confirmed);
+
+#ifndef _WIN32
+  // A temporarily unreadable append keeps its place in history. Confirmation and height advance independently.
+  const auto deny = [&](bool blocked) {
+    fs::permissions(file, fs::perms::owner_read, blocked ? fs::perm_options::remove : fs::perm_options::add);
+    return !std::ifstream(file);
+  };
+  if (deny(true)) {
+    std::ofstream(file, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.64\n";
+    append(file, "DELAYED", 104);
+    append(older, "NEW", 105);
+    EXPECT_TRUE(late.Poll(31).slots.count("NEW"));
+    deny(false);
+    e = late.Poll(32);
+    EXPECT_FALSE(e.confirmed);
+    EXPECT_NEAR(e.eyeHeight, 1.64, 1e-9);
+
+    deny(true);
+    std::ofstream(file, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.60\n";
+    append(file, "OLDER", 106);
+    std::ofstream(older, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.70\n";
+    append(older, "NEWEST", 107);
+    EXPECT_NEAR(late.Poll(33).eyeHeight, 1.70, 1e-9);
+    deny(false);
+    append(file, "LATER", 104);  // fresh bytes after the failed prefix, with a reordered clock
+    e = late.Poll(34);
+    EXPECT_EQ(e.eyeHeight, 0);
+    EXPECT_TRUE(e.slots.count("LATER"));
+
+    // Unrelated bytes appended to A after B must not make A's earlier events newer.
+    for (bool newestFirst : {false, true}) {
+      const auto restrict = [&](const auto& path, bool block) {
+        fs::permissions(path, fs::perms::owner_read, block ? fs::perm_options::remove : fs::perm_options::add);
+      };
+      restrict(file, true);
+      restrict(older, true);
+      // Force both retry histories past their cap before the competing confirmations.
+      for (int tick = 0; tick < 160; ++tick) {
+        std::ofstream(file, std::ios::app) << "noise\n";
+        std::ofstream(older, std::ios::app) << "noise\n";
+        late.Poll(34);
+      }
+      std::ofstream(file, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.51\n";
+      append(file, "FIRST", 100);
+      late.Poll(34.1);
+      std::ofstream(older, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.61\n";
+      append(older, "SECOND", 100);
+      late.Poll(34.2);
+      std::ofstream(file, std::ios::app) << "noise\n";
+      late.Poll(34.3);
+      restrict(newestFirst ? older : file, false);
+      e = late.Poll(34.4);
+      EXPECT_TRUE(e.slots.count(newestFirst ? "SECOND" : "FIRST"));
+      EXPECT_NEAR(e.eyeHeight, newestFirst ? 1.61 : 1.51, 1e-9);
+      restrict(newestFirst ? file : older, false);
+      e = late.Poll(34.5);
+      EXPECT_EQ(e.confirmed, !newestFirst);
+      if (!newestFirst) EXPECT_TRUE(e.slots.count("SECOND"));
+      EXPECT_NEAR(e.eyeHeight, newestFirst ? 0 : 1.61, 1e-9);
+      std::ofstream(file, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.71\n";
+      append(file, "FRESH", 99);
+      e = late.Poll(34.6);
+      EXPECT_TRUE(e.slots.count("FRESH"));
+      EXPECT_NEAR(e.eyeHeight, 1.71, 1e-9);
+    }
+
+    // An hour of growth at two polls per second. Each kind of event supersedes a different prefix.
+    deny(true);
+    append(file, "TOO_EARLY", 108);
+    std::ofstream(file, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.50\n";
+    for (int tick = 0; tick < 7200; ++tick) {
+      std::ofstream(file, std::ios::app) << "still writing\n";
+      if (tick == 100)
+        std::ofstream(older, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.72\n";
+      if (tick == 200)
+        std::ofstream(file, std::ios::app) << "[IK Debug Log] Changed player height... eye height:1.68\n";
+      if (tick == 6000) append(older, "ACTIVE", 109);
+      e = late.Poll(35 + tick * 0.5);
+      ASSERT_EQ(e.confirmed, tick == 6000);
+      ASSERT_EQ(e.eyeHeight, tick == 100 ? 1.72 : 0.0);
+    }
+    deny(false);
+    e = late.Poll(3635);
+    EXPECT_FALSE(e.confirmed);
+    EXPECT_NEAR(e.eyeHeight, 1.68, 1e-9);
+    append(file, "RECOVERED", 108);
+    EXPECT_TRUE(late.Poll(3636).slots.count("RECOVERED"));
+
+    // Rewinding a replaced file must not revive the stale part of a delayed read.
+    std::ofstream(file, std::ios::app) << "[IK Debug Log] Calibrating trackers...\n";
+    EXPECT_TRUE(late.Poll(3637).calibrating);
+    deny(true);
+    const auto before = fs::file_size(file);
+    std::ofstream(file) << std::string(before, '\n');
+    append(file, "REPLACEMENT", 110);
+    append(older, "CURRENT", 111);
+    EXPECT_TRUE(late.Poll(3638).slots.count("CURRENT"));
+    deny(false);
+    std::ofstream(file, std::ios::app) << "ordinary line\n";
+    EXPECT_FALSE(late.Poll(3639).confirmed);
+  }
+  deny(false);
+#ifdef __linux__
+  // A previously unindexed Proton library can hold a session from before opt-in.
+  const auto external = dir / "external";
+  const auto extraLogs = external / fs::relative(logs, library);
+  fs::create_directories(extraLogs);
+  const auto historical = extraLogs / "output_log_existing.txt";
+  append(historical, "HISTORY", 120);
+  lh::openvr::VrchatLogWatcher discovery;
+  EXPECT_FALSE(discovery.Poll(0).confirmed);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  std::ofstream(apps / "libraryfolders.vdf", std::ios::app) << "\n\"path\" \"" << external.string() << "\"\n";
+  fs::permissions(extraLogs, fs::perms::owner_exec);
+  if (::access(extraLogs.c_str(), R_OK) != 0) {
+    EXPECT_THROW(discovery.Poll(10), fs::filesystem_error);
+  }
+  fs::permissions(extraLogs, fs::perms::owner_all);
+  std::ofstream(historical, std::ios::app) << "ordinary line\n";
+  EXPECT_FALSE(discovery.Poll(11).confirmed);
+  append(historical, "CURRENT", 121);
+  EXPECT_TRUE(discovery.Poll(12).slots.count("CURRENT"));
+  append(extraLogs / "output_log_new.txt", "NEW", 122);
+  EXPECT_TRUE(discovery.Poll(13).slots.count("NEW"));
+  fs::remove_all(external);
+#endif
+#endif
+
+  lh::openvr::VrchatMonitor monitor;
+  auto poll = [&](double now) {
+    for (int i = 0; i < 2000; ++i) {
+      if (auto result = monitor.Tick(now)) return *result;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ADD_FAILURE() << "no poll result";
+    return lh::openvr::VrchatMonitor::Result{};
+  };
+  const auto bad = logs / "output_log_unreadable.txt";
+  fs::create_directory(bad);  // cannot establish its offset
+  EXPECT_TRUE(poll(0).failed);
+  EXPECT_FALSE(monitor.Ready());
+  fs::remove(bad);
+  EXPECT_FALSE(monitor.Tick(0.49));
+  EXPECT_TRUE(poll(0.5).found);
+  EXPECT_TRUE(monitor.Ready());
+  auto confirm = [&] {
+    std::ofstream(replaced, std::ios::app) << "[IK Debug Log] Calibrating trackers...\n"
+                                         << "[IK Debug Log] Restore tracking...\n";
+    fs::last_write_time(replaced, now + std::chrono::seconds(110));
+  };
+  confirm();
+  EXPECT_FALSE(monitor.Tick(1));
+  monitor.Reset();  // opt out and back in with a result outstanding
+  EXPECT_FALSE(monitor.Ready());
+  EXPECT_FALSE(poll(1).event.confirmed);
+  EXPECT_TRUE(monitor.Ready());
+  confirm();
+  EXPECT_TRUE(poll(1.5).event.confirmed);
+  EXPECT_FALSE(poll(2).event.confirmed);
+  // A large, unterminated sparse append must not delay shutdown.
+  fs::resize_file(file, 64u << 20);
+  EXPECT_FALSE(monitor.Tick(2.5));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const auto stopping = std::chrono::steady_clock::now();
+  monitor.Stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - stopping, std::chrono::seconds(2));
+#ifdef _WIN32
+  _wputenv_s(L"USERPROFILE", lh::platform::ToWide(previous).c_str());
+#else
+  if (previous.empty()) unsetenv("HOME");
+  else setenv("HOME", previous.c_str(), 1);
+#endif
   fs::remove_all(dir);
+}
+
+TEST(TrackerRoles, ReportIsASnapshotOfEffectiveAssignments) {
+  using lh::report::TrackerAssignments;
+  const std::set<std::string> present{"A", "B", "C", "D", "E", "F", "G", "H"};
+  nlohmann::json settings = {
+      {"trackerRoles", {{"A", "waist"}, {"B", "chest"}, {"C", "left foot"}, {"D", "right foot"},
+                        {"E", "left knee"}, {"offline", "right knee"}}},
+      {"trackerRoleSources", {{"A", "Manual"}, {"B", "VRChat"}, {"C", "SteamVR"}, {"D", "Standable"},
+                              {"E", "Detected"}, {"F", "Manual"}, {"G", "Manual"}}},
+      {"bodyRoles", {{"G", {{"role", "waist"}, {"unusedBy", "A"}}}}}};
+  const auto summary = TrackerAssignments(present, settings, "sampling");
+  settings["trackerRoles"]["A"] = "right knee";
+  std::istringstream in(summary);
+  std::string words;
+  for (std::string word; in >> word;) words += word + " ";
+  EXPECT_EQ(words, "Tracker assignments Detection status: Sampling Serial Role Source "
+                   "A Waist Manual B Chest VRChat C Left foot SteamVR D Right foot Standable E Left knee Detected "
+                   "F No role Manual G Conflict Manual Waist assigned to A H Unassigned ");
+  EXPECT_NE(TrackerAssignments({"G"}, settings, "idle").find("stale"), std::string::npos);
+  EXPECT_NE(TrackerAssignments(present, settings, "").find("Unavailable"), std::string::npos);
+  settings.erase("trackerRoleSources");
+  EXPECT_NE(TrackerAssignments(present, settings, "complete").find("Unavailable"), std::string::npos);
+}
+
+TEST(TrackerRoles, SteamAssignments) {
+  using lh::openvr::SteamTrackerRole;
+  using R = lh::BodyRole;
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_LeftWrist"), R::LeftHand);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_RightAnkle"), R::RightFoot);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_RightKnee"), R::RightKnee);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_LeftElbow"), R::LeftElbow);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_Waist"), R::Waist);
+  EXPECT_EQ(SteamTrackerRole("TrackerRole_Camera"), R::None);
+  EXPECT_EQ(SteamTrackerRole(""), R::None);
+}
+
+TEST(TrackerRoles, ArrivalWaitsForTheRegistrationBatchBeforeDisplacingAnOwner) {
+  using namespace lh::runtime;
+  using R = lh::BodyRole;
+  const BodyRoles legs{{"W", R::Waist}, {"L", R::LeftFoot}, {"R", R::RightFoot}};
+  auto session = lh::Session::Create();
+  session->SetBodyRoles(legs);
+  session->LoadBodyCalibration(R"({"waist":"W","legs":{
+    "L":{"shinAxis":[0,1,0],"thigh":0.45,"shin":0.45},
+    "R":{"shinAxis":[0,1,0],"thigh":0.45,"shin":0.45}}})");
+  ASSERT_FALSE(session->BodyCalibration().empty());
+  std::map<R, std::string> owners{{R::Waist, "W"}};
+  std::map<std::string, std::string> hosts{{"W","W"}, {"L","L"}, {"R","R"}, {"A",""}};
+  const auto resolve = [&](const BodyRoles& manual, const BodyRoles& steam) {
+    const auto eligible = lh::openvr::AssignableTrackers(hosts, manual);
+    return ResolveBodyRoles(eligible, owners, manual, {}, steam, lh::openvr::RadioRoles({{"A", R::Waist}}, hosts), legs);
+  };
+  const auto pending = resolve({}, {});
+  EXPECT_EQ(pending.roles, legs);
+  EXPECT_LT(pending.sources.size(), hosts.size());
+  session->SetBodyRoles(pending.roles);
+  EXPECT_EQ(resolve({{"A", R::None}}, {}).sources.at("A"), RoleSource::Manual);
+  EXPECT_EQ(resolve({{"A", R::Chest}}, {}).roles.at("A"), R::Chest);
+  hosts["A"] = "A";
+  const auto registered = resolve({}, {{"A", R::Chest}});
+  EXPECT_EQ(registered.roles.at("A"), R::Chest);
+  EXPECT_EQ(registered.roles.at("W"), R::Waist);
+  session->SetBodyRoles(registered.roles);
+  EXPECT_FALSE(session->BodyCalibration().empty());
+}
+
+TEST(TrackerRoles, RegisteredSerialAndRadioFallback) {
+  using namespace lh::runtime;
+  using lh::openvr::RadioRoles;
+  using R = lh::BodyRole;
+  const std::map<std::string, std::string> hosts{{"LHR-A", "MAKER-01"}, {"LHR-B", "MAKER-02"}, {"LHR-C", "LHR-C"}};
+  const auto vrchat = RadioRoles({{"MAKER-01", R::Waist}, {"LHR-A", R::Chest}}, hosts);
+  const auto standable = RadioRoles({{"LHR-A", R::LeftFoot}, {"MAKER-02", R::RightFoot}, {"LHR-C", R::Chest}}, hosts);
+  EXPECT_EQ(vrchat, (BodyRoles{{"LHR-A", R::Waist}}));
+  EXPECT_EQ(standable, (BodyRoles{{"LHR-A", R::LeftFoot}, {"LHR-B", R::RightFoot}, {"LHR-C", R::Chest}}));
+  std::map<R, std::string> owners;
+  const auto resolved = ResolveBodyRoles({"LHR-A", "LHR-B"}, owners, {{"LHR-A", R::LeftKnee}}, vrchat, {}, standable, {});
+  EXPECT_EQ(resolved.roles, (BodyRoles{{"LHR-A", R::LeftKnee}, {"LHR-B", R::RightFoot}}));
+  EXPECT_EQ(RadioRoles({{"MAKER-01", R::Waist}}, {{"LHR-A", "MAKER-01"}, {"MAKER-01", "OTHER"}}),
+            (BodyRoles{{"MAKER-01", R::Waist}}));
+}
+
+// Anonymized fields from XPC's Standable 3.1.0 Beta 3 profile and VRChat IK debug lines.
+TEST(TrackerRoles, StandableAndVrchat) {
+  using namespace lh::openvr;
+  using R = lh::BodyRole;
+  const auto path = std::filesystem::temp_directory_path() / "lh_test_dm_devices.json";
+  std::filesystem::remove(path);
+  StandableProfile profile;
+  profile.path = path;
+  profile.Poll();
+  EXPECT_TRUE(profile.roles.empty());
+  for (const char* invalid : {"{", "[]", "null", R"({"tracker":{"role":"3","deviceType":0,"id":"tracker"}})"}) {
+    std::ofstream(path) << invalid;
+    profile.Poll();
+    EXPECT_TRUE(profile.roles.empty());
+  }
+  std::ofstream(path) << R"({
+    "LHR-A":{"deviceType":0,"id":"LHR-A","lockRole":false,"role":3},
+    "LHR-B":{"deviceType":0,"id":"LHR-B","role":9},
+    "LHR-C":{"deviceType":0,"id":"LHR-C","role":10},
+    "LHR-D":{"deviceType":0,"id":"LHR-D","role":7},
+    "LHR-E":{"deviceType":0,"id":"LHR-E","role":15},
+    "LHR-F":{"deviceType":0,"id":"LHR-F","role":13},
+    "LHR-G":{"deviceType":0,"id":"LHR-G","role":5},
+    "LHR-H":{"deviceType":0,"id":"LHR-H","role":2},
+    "unknown":{"deviceType":0,"id":"unknown","role":32},
+    "controller":{"deviceType":3,"id":"controller","role":5},
+    "headset":{"deviceType":1,"id":"headset","role":2},
+    "proxy":{"deviceType":0,"id":"LHR-A","role":3},
+    "bad":false
+  })";
+  const lh::runtime::BodyRoles expected{{"LHR-A", R::Waist}, {"LHR-B", R::LeftFoot}, {"LHR-C", R::RightElbow},
+      {"LHR-D", R::LeftKnee}, {"LHR-E", R::RightFoot}, {"LHR-F", R::RightKnee}, {"LHR-G", R::LeftElbow}, {"LHR-H", R::Chest}};
+  profile.Poll();
+  EXPECT_EQ(profile.roles, expected);
+  for (const char* invalid : {"", "{", "[]", "null"}) {
+    std::ofstream(path) << invalid;
+    profile.Poll();
+    EXPECT_EQ(profile.roles, expected);
+  }
+  std::filesystem::remove(path);
+  const auto now = StandableProfile::Clock::now();
+  profile.Poll(nullptr, now);
+  profile.Poll(nullptr, now + std::chrono::milliseconds(5));
+  EXPECT_EQ(profile.roles, expected);
+  std::ofstream(path) << R"({"L":{"id":"L","deviceType":0,"role":4},"R":{"id":"R","deviceType":0,"role":11}})";
+  std::atomic<bool> stopped{true};
+  profile.Poll(&stopped);
+  EXPECT_EQ(profile.roles, expected);
+  profile.Poll();
+  EXPECT_EQ(profile.roles, (lh::runtime::BodyRoles{{"L", R::LeftElbow}, {"R", R::RightElbow}}));
+  std::filesystem::remove(path);
+  profile.Poll(nullptr, now + std::chrono::seconds(1));
+  EXPECT_FALSE(profile.roles.empty());
+  profile.Poll(nullptr, now + std::chrono::seconds(2));
+  EXPECT_TRUE(profile.roles.empty());
+  VrchatCalibration event;
+  for (const char* assignment : {"LHR-A as 13", "LHR-B as 11", "LHR-C as 19", "LHR-D as 20",
+                                 "LHR-E as 12", "LHR-F as 21", "LHR-G as 18", "LHR-H as 24"})
+    ASSERT_TRUE(ParseVrchatLine(std::string("[IK Debug Log] [Steam] Avatar calibration for tracker: ") + assignment + " (primary)", event));
+  EXPECT_FALSE(ParseVrchatLine("[IK Debug Log] [Steam] Avatar calibration for tracker: LHR-G as 22 (secondary)", event));
+  for (const auto& [serial, role] : expected) EXPECT_EQ(VrchatSlotRole(event.slots.at(serial)), role);
 }
 
 // SteamVR's driver looks up every base a universe names in the file's own base_stations list, and throws the whole
