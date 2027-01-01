@@ -676,6 +676,39 @@ TEST(RoomMap, FixedPosesCannotConfirmAPlacement) {
   EXPECT_EQ(room.OriginEpoch(), epoch + 1);
 }
 
+TEST(SessionRoom, OriginReplacementRequiresMeasuredCovariance) {
+  auto session = Session::Create();
+  auto& room = SessionRoomTestAccess::Map(*session);
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  room.ApplySolved(2, Pose(0, 0, -3, 0), 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_EQ(room.OriginGauge(), 2u);
+  room.Bump(1, "synthetic movement");
+  ASSERT_TRUE(room.OriginRelearning());
+  const auto epoch = room.OriginEpoch();
+  const auto before = room.Base(1)->worldFromBase;
+
+  RoomSolveOutput out;
+  out.ok = true;
+  auto& origin = out.bases[1];
+  origin.keyframes = origin.fresh = 80;
+  origin.worldFromBase = Pose(.08, 0, 0, 2);
+  // The positive fallback can pass the variance threshold even when covariance failed.
+  origin.positionVariance = origin.rotationVariance = .0008;
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_TRUE(room.OriginRelearning());
+  EXPECT_EQ(room.OriginEpoch(), epoch);
+  EXPECT_TRUE(room.Base(1)->worldFromBase.isApprox(before));
+
+  origin.covarianceValid = true;
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_FALSE(room.OriginRelearning());
+  EXPECT_TRUE(room.Base(1)->worldFromBase.isApprox(origin.worldFromBase));
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_EQ(room.OriginEpoch(), epoch + 1);
+}
+
 TEST(RoomMap, LearnsRefinesAndRelearnsBases) {
   RoomMap room;
   room.OnBaseSeen(Config(1), {});
