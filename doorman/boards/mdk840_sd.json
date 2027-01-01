@@ -1,0 +1,20 @@
+{
+  "id": 27,
+  "display": "nRF52840 MDK USB Dongle",
+  "product": "Dongle nRF52840 MDK",
+  "note": "Makerdiary / GeeekPi (UF2 bootloader)",
+  "soc": "nrf52840",
+  "bootloader": "uf2",
+  "dfu_by_button": true,
+  "led": {
+    "pin": "P0.23",
+    "active_low": true,
+    "rgb": [
+      "P0.23",
+      "P0.22",
+      "P0.24"
+    ]
+  },
+  "pair_page": "0xEC000",
+  "softdevice": true
+}

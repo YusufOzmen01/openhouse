@@ -741,6 +741,12 @@ bool PickedNordicDfu(int board) {
   return b && std::strcmp(b->bootloader, "nordic_dfu") == 0;
 }
 
+// The board picked enters its bootloader when its button is held while it's plugged in.
+bool PickedDfuByButton(int board) {
+  const auto* b = lh::doorman_boards::Find(board, false);
+  return b && b->dfuByButton;
+}
+
 // The package's dongle firmware: one zip per board (lh/dongle_firmware.hpp).
 fs::path DongleFolder() { return FirmwareFolder() / "dongle"; }
 
@@ -3228,6 +3234,7 @@ void Ui::DonglePage() {
               : dongleBoard_ == 3 ? TR("If it doesn't show up, open the dongle and briefly short pads 1 and 5 to put it in DFU mode")
               : dongleBoard_ == 1 ? TR("If it doesn't show up, bring a magnet close to the dongle's LED window to put it in DFU mode")
               : dongleBoard_ == 0 ? TR("If it doesn't show up, short the RST and GND pins twice to put it in DFU mode")
+              : PickedDfuByButton(dongleBoard_) ? TR("If it doesn't show up, unplug it and hold its button while plugging it back in to put it in DFU mode")
               : PickedNordicDfu(dongleBoard_) ? TR("If it doesn't show up, press its RESET button to put it in DFU mode")
                                               : TR("If it doesn't show up, press its RESET button twice to put it in DFU mode"));
       if (!indexRestoreOnly_) Step(3, TR("Click it when it shows up below to flash it"));

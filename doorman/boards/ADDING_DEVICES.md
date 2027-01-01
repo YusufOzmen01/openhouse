@@ -22,6 +22,7 @@ If the dongle you're adding can also have a SoftDevice (most Adafruit ones do, c
 - `regout0_3v0`: `true` if the board runs directly off USB and its LED is dim (like the PCA10059)
 - `pair_page`: where the pairings are saved. It has to be below the bootloader, so copy it from the example
 - `dfu_by_pads`: `true` if you can only enter the bootloader by shorting pads on the board (like the Kuroshin)
+- `dfu_by_button`: `true` if you enter the bootloader by holding the board's button while plugging it in (like the nRF52840 MDK USB Dongle)
 - `slimevr_board`: optional. The exact `CONFIG_BOARD` name that SlimeVR nRF Receiver's `info` command shows. The installer uses this to detect it automatically
 
 ## Building

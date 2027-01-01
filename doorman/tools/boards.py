@@ -28,6 +28,7 @@ build/doorman_dongle_<name>*, its zip <name>.zip):
   pair_page   the flash page that keeps pairings
   kind        dongle (default) | index_radio | nekovr_radio | check (built in CI, never shipped)
   dfu_by_pads its bootloader only starts from its pads
+  dfu_by_button  its bootloader starts when its button is held while plugging it in
   sync        a NekoVR receiver radio on a synced receiver (radio 1 drives the board's sync line; Valve VR Radio)
   tundra      a Tundra Labs SW receiver's radio (kind nekovr_radio: the same build and flashing; its stock firmware is
               Valve VR Radio, as a synced NekoVR receiver's)
@@ -166,13 +167,14 @@ def cstr(s):
 def cpp(boards):
     rows = []
     for b in sorted((b for b in boards if b['kind'] != 'check'), key=lambda b: (b['id'], b['softdevice'], b['name'])):
-        rows.append('  {%s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s},' % (
+        rows.append('  {%s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s},' % (
             cstr(b['name']), b['id'], 'true' if b['softdevice'] else 'false', cstr(b['display']), cstr(b.get('note', '')),
             cstr(b['soc']), cstr(b['bootloader']),
             'true' if b['kind'] == 'index_radio' else 'false', 'true' if b['kind'] == 'nekovr_radio' else 'false',
             'true' if b.get('sync') else 'false',
             'true' if b.get('tundra') else 'false',
             'true' if b.get('dfu_by_pads') else 'false',
+            'true' if b.get('dfu_by_button') else 'false',
             cstr(b.get('slimevr_board', ''))))
     return f'''// Doorman dongle boards, made by doorman/tools/boards.py from doorman/boards/*.json. Don't edit:
 // change the board files and run `python3 doorman/tools/boards.py cpp src/common/doorman_boards.hpp`.
@@ -197,6 +199,7 @@ struct Board {{
   bool nekoSync;             // ... for a synced receiver (its stock firmware: the Valve VR Radio sync build)
   bool tundra;               // ... for a Tundra receiver (its stock firmware: Valve VR Radio)
   bool dfuByPads;
+  bool dfuByButton;          // its bootloader starts when its button is held while plugging it in
   const char* slimevrBoard;  // optional CONFIG_BOARD name from SlimeVR nRF Receiver `info`
 }};
 

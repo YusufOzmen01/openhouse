@@ -116,6 +116,7 @@ To read more about doorman, head to [docs/doorman.md](docs/doorman.md)!
 | Nordic nRF52840 Dongle (PCA10059) | Nordic bootloader, flashed over USB by the installer |
 | Pro Micro nRF52840 (and its clones) | Adafruit UF2 bootloader. Soldering an antenna to the board is highly recommended |
 | Kuroshin | You need to open it once to put it into DFU mode. Only the version with the anime character on the board is tested |
+| nRF52840 MDK USB Dongle (Makerdiary, GeeekPi) | UF2 bootloader. You can find it under **Other Dongles** in the installer |
 | Generic nRF52840/nRF52833 dongles | Works with the Adafruit UF2 or Nordic DFU bootloader. You can find them under **Other Dongles** in the installer. Not every dongle is tested |
 | SlimeVR nRF52840/nRF52833 based dongles | SlimeVR receivers (Butterfly, FoxDongle, NekoNya, Dawn Tracker Receiver, SK Cheesecake, AeroRX, Estenova, Styria, etee and others). The installer finds them and puts them into DFU mode for you |
 | NekoVR receivers | Every radio in the receiver works as its own Doorman dongle. You can find them under **Other Receivers** in the installer |

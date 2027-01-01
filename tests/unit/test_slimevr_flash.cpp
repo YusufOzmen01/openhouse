@@ -105,6 +105,12 @@ TEST(SlimeVrFlashTest, ValidateUf2LayoutRefusesUnknownOrMissingSoftDeviceVariant
   // Any SoftDevice version: the installer jumps from its end to the stub.
   EXPECT_TRUE(ValidateUf2Layout(0, "S140 7.3.0", &chosen, &err));
   EXPECT_TRUE(ValidateUf2Layout(5, "S132 5.1.0", &chosen, &err));
+  // The nRF52840 MDK USB Dongle: one id, the build picked by what its bootloader reports.
+  EXPECT_TRUE(ValidateUf2Layout(27, "not found", &chosen, &err));
+  EXPECT_STREQ(chosen->name, "mdk840");
+  EXPECT_TRUE(chosen->dfuByButton);
+  EXPECT_TRUE(ValidateUf2Layout(27, "S140 6.1.1", &chosen, &err));
+  EXPECT_STREQ(chosen->name, "mdk840_sd");
   EXPECT_TRUE(ValidateUf2Layout(6, "S140 7.2.0", &chosen, &err));
   EXPECT_TRUE(ValidateUf2Layout(6, "S140 6.1.1", &chosen, &err));
   // Seeed's XIAO bootloader says "S140 version 6.1.1"
