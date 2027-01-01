@@ -13,19 +13,6 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
-
-// Count only starts on the thread calling Init, independent of work in the new threads.
-static thread_local int starts, failAt;
-extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*run)(void*), void* arg) noexcept {
-  if (++starts == failAt) return EAGAIN;
-  return reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, run, arg);
-}
-#endif
-
-#ifdef __linux__
-#include <cerrno>
-#include <pthread.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 
 // Hold individual filesystem calls until the test has seen the driver keep publishing poses.
@@ -48,7 +35,10 @@ extern "C" ssize_t write(int fd, const void* data, size_t size) {
   return reinterpret_cast<decltype(&write)>(dlsym(RTLD_NEXT, "write"))(fd, data, size);
 }
 
+// Count only starts on the thread calling Init, independent of work in the new threads.
+static thread_local int starts, failAt;
 extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*run)(void*), void* arg) noexcept {
+  if (++starts == failAt) return EAGAIN;
   if (const char* path = std::getenv("LH_TEST_FAIL_THREAD"); path && unlink(path) == 0) return EAGAIN;
   return reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, run, arg);
 }
