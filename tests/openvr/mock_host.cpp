@@ -103,6 +103,13 @@ int failures = 0;
   } while (0)
 
 #ifdef __linux__
+void CheckWorkersStopped() {
+  // Linux can briefly list a joined thread while it finishes exiting.
+  const auto workers = [] { return ++std::filesystem::directory_iterator("/proc/self/task") != std::filesystem::directory_iterator{}; };
+  for (int i = 0; i < 100 && workers(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(!workers(), "driver left worker threads behind");
+}
+
 struct StartupHost : Host {
   FakeMailbox mailbox;
   std::atomic<int> inputs{0}, displayPoses{0}, attached{0}, staleEvents{0};
@@ -218,9 +225,7 @@ int main(int argc, char** argv) {
     };
     const auto stopped = [&] {
       CHECK(!listening(), "telemetry listener still open");
-      const auto workers = [] { return ++std::filesystem::directory_iterator("/proc/self/task") != std::filesystem::directory_iterator{}; };
-      for (int i = 0; i < 100 && workers(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      CHECK(!workers(), "driver left worker threads behind");
+      CheckWorkersStopped();
       g.devices.clear();
       g.components.clear();
     };
@@ -354,7 +359,7 @@ int main(int argc, char** argv) {
 #ifdef __linux__
   if (std::getenv("LH_TEST_HELPERS")) {
     CHECK(dlclose(lib) == 0, "unload while desktop helper runs");
-    CHECK(++std::filesystem::directory_iterator("/proc/self/task") == std::filesystem::directory_iterator{}, "helper thread");
+    CheckWorkersStopped();
     CHECK(waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD, "unreaped desktop child");
   }
 #endif
