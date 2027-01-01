@@ -42,6 +42,7 @@
 #include <thread>
 #include <vector>
 #ifndef _WIN32
+#include <cerrno>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -64,16 +65,36 @@ constexpr const char* kStockFile = "driver_lighthouse.dll.stock";
 constexpr const char* kStockFile = "driver_lighthouse.so.stock";
 #endif
 
-// openhouse-updater (installed with the overlay), started on its own: the host's session gives it the
-// desktop (vrserver and monado-service run in it). Detached, so it outlives neither waits on the host.
-// A desktop notification (Linux, notify-send; nothing elsewhere): under Monado, where no SteamVR app can show
-// one. Detached, never waited for.
+#ifndef _WIN32
+// Reap only the short launcher. The desktop app may outlive the host and the driver module.
+// Pass every argument positionally, never as shell source.
+bool StartDetached(const std::string& exe, const std::vector<std::string>& args) {
+  std::vector<std::string> argv{"/bin/sh", "-c", "\"$@\" &", "openhouse", exe};
+  argv.insert(argv.end(), args.begin(), args.end());
+  std::vector<char*> cargv;
+  for (auto& a : argv) cargv.push_back(a.data());
+  cargv.push_back(nullptr);
+  posix_spawn_file_actions_t files;
+  posix_spawn_file_actions_init(&files);
+  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+  pid_t pid = 0;
+  const bool ok = posix_spawn(&pid, cargv[0], &files, &attr, cargv.data(), environ) == 0;
+  posix_spawnattr_destroy(&attr);
+  posix_spawn_file_actions_destroy(&files);
+  if (!ok) return false;
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0)
+    if (errno != EINTR) return errno == ECHILD;  // the host may reap children itself
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
 void DesktopNotify(const std::string& text) {
 #ifndef _WIN32
-  std::string q = "'";
-  for (char c : text) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
-  q += "'";
-  std::thread([cmd = "notify-send -a openhouse openhouse " + q + " >/dev/null 2>&1"] { [[maybe_unused]] int r = std::system(cmd.c_str()); }).detach();
+  StartDetached("notify-send", {"-a", "openhouse", "openhouse", text});
 #else
   (void)text;
 #endif
@@ -99,24 +120,7 @@ bool StartApp(const std::string& name, const std::vector<std::string>& args) {
   return false;
 #else
   const std::string exe = lh::platform::DataDirectory() + "/" + name;
-  if (access(exe.c_str(), X_OK) != 0) return false;
-  std::vector<std::string> argv{exe};
-  argv.insert(argv.end(), args.begin(), args.end());
-  std::vector<char*> cargv;
-  for (auto& a : argv) cargv.push_back(a.data());
-  cargv.push_back(nullptr);
-  posix_spawn_file_actions_t files;
-  posix_spawn_file_actions_init(&files);
-  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-  pid_t pid = 0;
-  const bool ok = posix_spawn(&pid, cargv[0], &files, &attr, cargv.data(), environ) == 0;
-  posix_spawnattr_destroy(&attr);
-  posix_spawn_file_actions_destroy(&files);
-  if (ok) std::thread([pid] { int status = 0; waitpid(pid, &status, 0); }).detach();   // reaped, no zombie
-  return ok;
+  return access(exe.c_str(), X_OK) == 0 && StartDetached(exe, args);
 #endif
 }
 bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("openhouse-updater", args); }
@@ -198,14 +202,10 @@ bool EqualsNoCase(const std::string& a, const char* b) {
 // slots (Create/UpdateBoolean, CreateScalar, CreateHaptic) are laid out as in _004.
 // Windows SteamVR accepted booleans sent through _004 but never applied them (no button
 // presses, no dashboard; grip/thumbstick/trackpad touch refused as invalid or wrong type).
-IVRDriverInput* ComponentInput() {
-  static IVRDriverInput* input = [] {
-    EVRInitError e = VRInitError_None;
-    auto* v5 = static_cast<IVRDriverInput*>(VRDriverContext()->GetGenericInterface("IVRDriverInput_005", &e));
-    if (v5 && e == VRInitError_None) return v5;
-    return VRDriverInput();
-  }();
-  return input;
+IVRDriverInput* ComponentInput(IVRDriverContext* context) {
+  EVRInitError e = VRInitError_None;
+  auto* v5 = static_cast<IVRDriverInput*>(context->GetGenericInterface("IVRDriverInput_005", &e));
+  return v5 && e == VRInitError_None ? v5 : VRDriverInput();
 }
 
 // The log, the recording of what the host was given and the rooms' files.
@@ -487,7 +487,7 @@ constexpr const char* kUpdateUrl = "openhouse://update-dongles";
 
 class Device : public ITrackedDeviceServerDriver {
  public:
-  explicit Device(DeviceStatic info) : info_(std::move(info)) {
+  Device(DeviceStatic info, IVRDriverInput* input) : info_(std::move(info)), input_(input) {
     pose_.qWorldFromDriverRotation = {1, 0, 0, 0};
     pose_.qDriverFromHeadRotation = {1, 0, 0, 0};
     pose_.qRotation = {1, 0, 0, 0};
@@ -513,8 +513,10 @@ class Device : public ITrackedDeviceServerDriver {
     container_ = VRProperties()->TrackedDeviceToPropertyContainer(objectId);
     SetProperties();
     connectedProps_ = true;
-    if (info_.role == lh::DeviceRole::Controller) CreateInputs();
-    else if (info_.role == lh::DeviceRole::Tracker && (HtcTracker() || info_.tundraTracker)) CreateTrackerInputs();
+    if (input_) {
+      if (info_.role == lh::DeviceRole::Controller) CreateInputs();
+      else if (info_.role == lh::DeviceRole::Tracker && (HtcTracker() || info_.tundraTracker)) CreateTrackerInputs();
+    }
     active_ = true;
     return VRInitError_None;
   }
@@ -1075,7 +1077,7 @@ class Device : public ITrackedDeviceServerDriver {
   // them: system -> power, trackpad click -> thumb; menu, grip and trigger keep their names. The
   // pogo pins drive grip (pin 3), trigger (pin 4), thumb (pin 5) and menu (pin 6).
   void CreateTrackerInputs() {
-    auto* in = ComponentInput();
+    auto* in = input_;
     const PropertyContainerHandle_t c = container_;
     auto created = [&](Input i, const char* path, EVRInputError e) {
       paths_[i] = path;
@@ -1097,7 +1099,7 @@ class Device : public ITrackedDeviceServerDriver {
   }
 
   void CreateInputs() {
-    auto* in = ComponentInput();
+    auto* in = input_;
     const PropertyContainerHandle_t c = container_;
     // Each component's path, and any creation error, logged (Windows SteamVR refused one
     // boolean as "wrong type" without saying which).
@@ -1144,7 +1146,7 @@ class Device : public ITrackedDeviceServerDriver {
 
   template <class B, class S1, class S2>
   void CreateIndexInputs(B& b, S1& s1, S2& s2) {
-    auto* in = ComponentInput();
+    auto* in = input_;
     const PropertyContainerHandle_t c = container_;
     b(SystemClick, "/input/system/click");
     b(SystemTouch, "/input/system/touch");
@@ -1191,7 +1193,7 @@ class Device : public ITrackedDeviceServerDriver {
 
   // Every component the profile lays out, by its own path.
   void CreateMappedInputs() {
-    auto* in = ComponentInput();
+    auto* in = input_;
     const PropertyContainerHandle_t c = container_;
     mappedInputs_.clear();
     for (const auto& m : mapped_.components) {
@@ -1215,6 +1217,7 @@ class Device : public ITrackedDeviceServerDriver {
   }
 
   void CreateSkeleton() {
+    if (!VRDriverInput()) return;  // Skeletons use the public interface only.
     const PropertyContainerHandle_t c = container_;
     std::vector<std::string> paths;
     if (const char* p = std::getenv("LH_HAND_POSES")) paths.emplace_back(p);
@@ -1327,7 +1330,7 @@ class Device : public ITrackedDeviceServerDriver {
         grip, s.gripForce, double(s.thumbstickClick), double(s.thumbstickTouch), s.thumbstickX, s.thumbstickY,
         double(s.trackpadTouch), s.trackpadX, s.trackpadY, s.trackpadForce, s.fingerIndex, s.fingerMiddle,
         s.fingerRing, s.fingerPinky, double(s.trackpadClick), double(s.gripClick), double(s.menuClick)};
-    auto* in = ComponentInput();
+    auto* in = input_;
     if (skeletonHandle_ || skeletonOtherHandle_) {
       skeletonInput_ = s;
       SendSkeleton(now);
@@ -1368,6 +1371,7 @@ class Device : public ITrackedDeviceServerDriver {
   bool basePublished_ = false;
   bool hadInput_ = false;
   DeviceStatic info_;
+  IVRDriverInput* const input_;
   std::atomic<bool> active_{false};
   const std::atomic<bool>* externalAlive_ = nullptr;  // AttachExternal: the host still has it
   lh::openvr::PublishedPose* published_ = nullptr;  // AttachExternal: handed every pose we publish
@@ -1432,15 +1436,19 @@ class Provider : public IServerTrackedDeviceProvider {
   // A throw escaping Init ends vrserver (Error 301, then safe mode blocks every driver):
   // it's logged and the driver doesn't load instead.
   EVRInitError Init(IVRDriverContext* context) override {
+    EVRInitError result = VRInitError_Init_HmdNotFound;
     try {
-      return InitImpl(context);
+      result = InitImpl(context);
     } catch (const std::exception& e) {
-      Log(std::string("openhouse failed to start: ") + e.what());
+      try { if (context_) Log(std::string("openhouse failed to start: ") + e.what()); } catch (...) {}
     } catch (...) {
-      Log("openhouse failed to start");
+      try { if (context_) Log("openhouse failed to start"); } catch (...) {}
     }
-    session_.reset();
-    return VRInitError_Init_HmdNotFound;
+    // A host need not call Cleanup after a failed Init.
+    if (result != VRInitError_None) {
+      try { Cleanup(); } catch (...) {}
+    }
+    return result;
   }
   EVRInitError InitImpl(IVRDriverContext* context) {
     VR_INIT_SERVER_DRIVER_CONTEXT(context);
@@ -1580,7 +1588,6 @@ class Provider : public IServerTrackedDeviceProvider {
     poweredOffForExit_ = false;
     if (!session_->Start(&error)) {
       Log("could not start: " + error);
-      session_.reset();
       return VRInitError_Init_HmdNotFound;
     }
     settings_.Get(TrackerRolesPath());
@@ -1590,11 +1597,12 @@ class Provider : public IServerTrackedDeviceProvider {
     // A testing switch: the filter without openhouse's improvements, not SteamVR's own tracking.
     if (std::getenv("LH_STOCK_FILTER"))
       Log("LH_STOCK_FILTER is set: running without openhouse's tracking improvements. Remove it unless you're testing");
-    Log(std::string("input components through ") +
-        (ComponentInput() != VRDriverInput() ? "IVRDriverInput_005" : IVRDriverInput_Version));
+    componentInput_ = ComponentInput(context_);
+    if (componentInput_) Log(std::string("input components through ") +
+                             (componentInput_ != VRDriverInput() ? "IVRDriverInput_005" : IVRDriverInput_Version));
     // SteamVR's dongle pairing menu: ours owns the dongles (registered before the stock
     // driver loads, which is kept off this mailbox).
-    if (options.replayPath.empty()) pairing_.Open(context_, [](const std::string& text) { Log(text); });
+    if (options.replayPath.empty()) pairing_.emplace().Open(context_, [](const std::string& text) { Log(text); });
     {
       std::lock_guard lock(radioMutex_);
       radioSession_ = session_.get();
@@ -1664,20 +1672,32 @@ class Provider : public IServerTrackedDeviceProvider {
   }
 
   void Cleanup() override {
+    if (!context_) {
+      VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+      return;
+    }
+    // Starting the pose thread is the last step of Init. Rollback must not power down devices.
+    const bool started = thread_.joinable();
     // SteamVR aborts (a "critical error") when quitting takes over ~11 s: each step's time is logged.
     const double t0 = SteadyNow();
     double last = t0;
     std::string steps;
     auto step = [&](const char* name) {
+      if (!started) return;
       const double now = SteadyNow();
       steps += std::string(steps.empty() ? "" : ", ") + name + " " + std::to_string(int((now - last) * 1000)) + " ms";
       last = now;
     };
-    PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
+    if (started) PowerOffForExit("SteamVR exiting");  // if EnterStandby didn't already
     step("power-off");
-    StopHeadpose();
     stop_ = true;
-    if (thread_.joinable()) thread_.join();
+    if (started) thread_.join();
+    {
+      std::lock_guard lock(radioMutex_);  // waits for a request being answered
+      radioSession_ = nullptr;
+    }
+    StopHeadpose();
+    headposeStarted_ = -1e300;
     if (edit_) {
       edit_->cancel = true;
       g_writer.Drain();
@@ -1688,7 +1708,7 @@ class Provider : public IServerTrackedDeviceProvider {
     step("main thread");
     if (baseStations_) {
       // The room's stations off (2.0: standby, or off as set) by the helper, after we've gone: not waited for.
-      const BaseSettings b = ReadBaseSettings();
+      const BaseSettings b = started ? ReadBaseSettings() : BaseSettings{};
       if (b.manage && b.autoPower) {
         Log("base stations: turning them " + std::string(b.sleep == "off" ? "off" : "to standby / off"));
         if (!steamvrHostNow()) DesktopNotify("Base stations standing by...");
@@ -1700,10 +1720,9 @@ class Provider : public IServerTrackedDeviceProvider {
     if (reportThread_.joinable()) reportThread_.join();  // a report being saved finishes first
     g_telemetry.Stop();
     step("report, telemetry");
-    {
-      std::lock_guard lock(radioMutex_);  // waits for a request being answered
-      radioSession_ = nullptr;
-    }
+    // Drop local state only. The stock driver never calls slot 1 of the private mailbox ABI.
+    pairing_.reset();
+    expectedControllers_.clear();
     if (!recording_.empty()) {
       const auto path = recording_;
       const bool sidecar = recorderForRecording_;
@@ -1717,10 +1736,13 @@ class Provider : public IServerTrackedDeviceProvider {
     session_.reset();
     g_recorder.Close();
     g_writer.Drain();   // the rooms' files, before what they're written from goes
+    recording_.clear();
+    recorderForRecording_ = false;
     lastReport_.clear();
     lastReportError_.clear();
     reportCount_ = 0;
     devices_.clear();
+    componentInput_ = nullptr;
     snapshot_ = {};
     alignment_ = {};
     setUpAlignment_ = {};
@@ -1739,12 +1761,15 @@ class Provider : public IServerTrackedDeviceProvider {
     loggedUnrouted_ = false;
     step("state");
     stock_.Cleanup();
+    wantStock_ = false;
+    triedStock_ = false;
     step("stock driver");
     // Last, after the final reads: the DLL's global destructors are no place to wait for a thread (loader lock).
     settings_.Clear();
     step("settings");
-    Log("shutdown took " + std::to_string(int((SteadyNow() - t0) * 1000)) + " ms (" + steps + ")");
+    if (started) Log("shutdown took " + std::to_string(int((SteadyNow() - t0) * 1000)) + " ms (" + steps + ")");
     g_writer.Stop();   // the last line written; the DLL's global destructors are no place to wait for a thread
+    context_ = nullptr;
     VR_CLEANUP_SERVER_DRIVER_CONTEXT();
   }
 
@@ -1807,7 +1832,7 @@ class Provider : public IServerTrackedDeviceProvider {
     stock_.RunFrame();
     stockTook = SteadyNow() - stockStart;
     slow.Step("stock driver");
-    if (session_) {
+    if (session_ && pairing_) {
       std::string expected;
       {
         std::lock_guard lock(expectedMutex_);
@@ -1815,7 +1840,7 @@ class Provider : public IServerTrackedDeviceProvider {
       }
       // A malformed mailbox message must not leave RunFrame: it ends vrserver.
       try {
-        pairing_.Poll(*session_, expected);
+        pairing_->Poll(*session_, expected);
       } catch (const std::exception& e) {
         Log(std::string("pairing: ignored a request: ") + e.what());
       }
@@ -1948,7 +1973,7 @@ class Provider : public IServerTrackedDeviceProvider {
         while (const auto hmd = stock_.TakeActivated()) {
           // The stock driver's headset is up: our tracking drives its pose.
           DeviceStatic info{hmd->serial, {}, {}, {}, {}, lh::DeviceRole::Hmd, {}};
-          auto device = std::make_unique<Device>(info);
+          auto device = std::make_unique<Device>(info, componentInput_);
           // Its GetPose returns what we publish (other drivers ask: Bigscreen's eye tracking).
           device->AttachExternal(hmd->objectId, hmd->alive, hmd->published);
           devices_[hmd->serial] = std::move(device);
@@ -2151,7 +2176,7 @@ class Provider : public IServerTrackedDeviceProvider {
 
   void Add(DeviceStatic info, ETrackedDeviceClass cls) {
     if (info.hostSerial.empty()) info.hostSerial = info.serial;
-    auto device = std::make_unique<Device>(info);
+    auto device = std::make_unique<Device>(info, componentInput_);
     device->SetStickDeadzone(thumbDeadzone_);
     Device* raw = device.get();
     devices_[info.serial] = std::move(device);
@@ -2194,8 +2219,9 @@ class Provider : public IServerTrackedDeviceProvider {
   std::mutex radioMutex_;
   lh::Session* radioSession_ = nullptr;  // session_ while it can answer; under radioMutex_
   IVRDriverContext* context_ = nullptr;
+  IVRDriverInput* componentInput_ = nullptr;
   lh::openvr::StockHmd stock_;
-  lh::openvr::PairingMailbox pairing_;
+  std::optional<lh::openvr::PairingMailbox> pairing_;
   std::atomic<bool> wantStock_{false};
   bool triedStock_ = false;
   std::thread thread_;
