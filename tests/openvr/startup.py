@@ -34,16 +34,41 @@ def record(address, starts, attempt):
         while not settings(2)["recording"]:
             pass
         assert len(starts.read_text().splitlines()) == attempt
+        # Let each helper receive both the one-shot wake and the steady configuration.
+        trace = starts.parent / "base-commands"
+        while not trace.exists() or len(trace.read_text().splitlines()) < 2 * attempt:
+            settings()
+        wake, steady = map(json.loads, trace.read_text().splitlines()[-2:])
+        assert wake.pop("autoOn") and wake == steady and steady["manage"]
 
 
 with tempfile.TemporaryDirectory() as directory:
     home = Path(directory)
     starts = home / "capture-starts"
+    settings = home / ".config/lh/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"baseStations":{"manage":true,"autoPower":true}}')
+    (home / "notify-send").symlink_to("/bin/true")
+    helper = home / "openhouse-basestations"
+    # Like the real helper, close stdout before finishing the power operation.
+    helper.write_text(r'''#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"exit"'*) exec 1>&-
+            while test -e "$HOME/hold" && test -d "/proc/$PPID"; do /bin/sleep .02; done
+            exit 0 ;;
+        *) echo "$line" >> "$HOME/base-commands" ;;
+    esac
+done
+''')
+    helper.chmod(0o700)
+    (home / "hold").touch()
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         address = reserve.getsockname()
     env = {k: v for k, v in os.environ.items() if not k.startswith("LH_")}
     env.update(HOME=directory, TMPDIR=directory, XDG_CONFIG_HOME=str(home / ".config"),
+               PATH=directory, OPENHOUSE_BASESTATIONS=str(helper),
                XDG_RUNTIME_DIR=directory, LH_STEAM_ROOT=str(home / "Steam"), STEAMVR_PATH=str(home / "SteamVR"),
                XDG_DATA_HOME=str(home / ".local/share"), LH_TELEMETRY_PORT=str(address[1]),
                LH_STOCK_DRIVER=sys.argv[3], LH_STOCK_HMD="1",
@@ -58,6 +83,8 @@ with tempfile.TemporaryDirectory() as directory:
             else:
                 raise AssertionError("missing recording request")
             record(address, starts, attempt)
+            if attempt == 2:
+                (home / "hold").unlink()
             host.stdin.write("\n")
             host.stdin.flush()
         print(host.stdout.read(), end="")
