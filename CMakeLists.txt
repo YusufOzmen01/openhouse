@@ -547,6 +547,13 @@ endif()
 if(LH_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+    add_executable(lh_report_probe tests/unit/report_probe.cpp)
+    target_link_libraries(lh_report_probe PRIVATE lh_report)
+    target_link_options(lh_report_probe PRIVATE -Wl,--wrap=fread,--wrap=fseek)
+    add_test(NAME bug_report COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_SOURCE_DIR}/tests/unit/bug_report.py $<TARGET_FILE:lh_report_probe>)
+  endif()
   add_executable(lh_unit_tests
     tests/unit/test_platform.cpp
     tests/unit/test_version.cpp
