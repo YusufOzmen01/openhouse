@@ -29,10 +29,35 @@ def exercise(client, settings, counts):
             assert reply["id"] == i and reply["ok"] == ok, reply
             assert ok or reply["error"], reply
 
+    hold = dict(cmd="holdCovered", serial=serial, enabled=False)
+    if sys.argv[3] == "live":
+        def live_hold():
+            # The command reply can precede the next device snapshot.
+            states = (m for m in messages if m["type"] == "state")
+            after = next(states)["t"] + 0.25
+            state = next(m for m in states if m["t"] > after)
+            return next(d["holdCovered"] for d in state["devices"] if d["serial"] == serial)
+
+        assert live_hold()
+        before = settings.read_bytes()
+        directory = os.open(settings.parent, os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            batch(hold)
+            expect(False)
+            assert live_hold() and settings.read_bytes() == before
+        finally:
+            os.close(directory)
+        batch(hold)
+        expect(True)
+        assert not live_hold()
+        assert json.loads(settings.read_text())["holdCoveredExcept"] == [serial]
+        return
+
     directory = os.open(settings.parent, os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
-        batch(height, dict(cmd="holdCovered", serial=serial, enabled=False))
+        batch(height, hold)
         start = len(counts.read_text().splitlines())
         time.sleep(0.4)
         poses = list(map(int, counts.read_text().splitlines()[start:]))
@@ -64,7 +89,7 @@ with tempfile.TemporaryDirectory() as temp:
         reserve.bind(("127.0.0.1", 0))
         address = reserve.getsockname()
     env = {k: v for k, v in os.environ.items() if not k.startswith("LH_")}
-    env.update(HOME=temp, XDG_CONFIG_HOME=temp, XDG_DATA_HOME=temp, TMPDIR=temp,
+    env.update(OPENHOUSE_BASESTATIONS="/bin/true", HOME=temp, XDG_CONFIG_HOME=temp, XDG_DATA_HOME=temp, TMPDIR=temp,
                LH_NO_STOCK_HMD="1", LH_TEST_POSE_COUNTS=str(counts), LH_TELEMETRY_PORT=str(address[1]))
     with subprocess.Popen([*sys.argv[1:], "5", "--telemetry"], env=env) as host:
         while host.poll() is None:

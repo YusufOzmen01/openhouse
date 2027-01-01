@@ -656,6 +656,12 @@ if(LH_BUILD_TESTS)
     add_test(NAME openvr_driver COMMAND lh_openvr_host_test $<TARGET_FILE:driver_lighthouse>
       ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw 14)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+      add_test(NAME openvr_recording COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/recording.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:lh_capture_fixture>)
+      set_tests_properties(openvr_recording PROPERTIES TIMEOUT 30)
+      add_test(NAME openvr_settings_commands COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:driver_lighthouse> ${CMAKE_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw)
       add_library(lh_capture_fixture MODULE tests/openvr/capture_session.cpp)
       target_include_directories(lh_capture_fixture PRIVATE src)
       target_link_options(lh_capture_fixture PRIVATE -Wl,--wrap=shm_open,--wrap=gzopen)
@@ -669,12 +675,9 @@ if(LH_BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/tests/openvr/startup.py $<TARGET_FILE:lh_openvr_host_test>
         $<TARGET_FILE:lh_capture_fixture> $<TARGET_FILE:lh_fake_stock>)
       set_tests_properties(openvr_startup PROPERTIES TIMEOUT 20)
-      add_test(NAME openvr_recording COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/tests/openvr/recording.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:lh_capture_fixture>)
-      set_tests_properties(openvr_recording PROPERTIES TIMEOUT 30)
-      add_test(NAME openvr_settings_commands COMMAND ${Python3_EXECUTABLE}
+      add_test(NAME openvr_live_settings COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
-        $<TARGET_FILE:driver_lighthouse> ${CMAKE_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw)
+        $<TARGET_FILE:lh_capture_fixture> live)
       add_test(NAME openvr_replay_reports COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_SOURCE_DIR}/tests/openvr/replay_reports.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:driver_lighthouse>)
       set_tests_properties(openvr_replay_reports PROPERTIES TIMEOUT 30)

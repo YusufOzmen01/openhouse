@@ -34,6 +34,12 @@ with tempfile.TemporaryDirectory() as home:
     reports = b"".join(struct.pack("<BdHBH", 2, t, 3, 1, 50000) + rng.randbytes(50000) for t in range(4))
     plain = header + endpoint + reports
     member = gzip.compress(plain)
+    raw.write_bytes(plain)
+    poses = raw.with_suffix(".driver.jsonl.gz")
+    poses.write_bytes(b"X" + gzip.compress(b"{}\n")[1:])
+    save(False)
+    save(False, newest=True)
+    poses.unlink()
     for data in (plain, member, member + member):
         raw.write_bytes(data)
         save(True)

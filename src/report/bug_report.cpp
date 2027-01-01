@@ -74,8 +74,8 @@ class ZipWriter {
   bool AddFile(const std::string& name, FILE* in, bool raw) {
     unsigned char magic[2];
     const auto n = std::fread(magic, 1, 2, in);
-    if (name.starts_with("recording/") && n != 2) return false;
     const bool gzip = n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+    if (!raw && name.starts_with("recording/") && !gzip) return false;  // pose logs are always gzip
     if (std::ferror(in) || std::fseek(in, 0, SEEK_SET)) return false;
     return Add(name, [in](auto& buffer) { return std::fread(buffer.data(), 1, buffer.size(), in); }, gzip, raw)
         && !std::ferror(in);
