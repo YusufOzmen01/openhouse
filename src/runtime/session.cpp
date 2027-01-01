@@ -36,6 +36,9 @@
 #include "model_scale.hpp"
 #include "room_map.hpp"
 #include "room_solver.hpp"
+#ifdef LH_RUNTIME_TESTS
+#include "session_test.hpp"
+#endif
 #include "rotor_reference.hpp"
 #include "sob_channels.hpp"
 #include "tracking/disambiguator_sob.hpp"
@@ -457,8 +460,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   // the less learned of the two, is relearned.
   void TakeContradictions(const DeviceId& id, Device& d);
   std::map<std::pair<uint32_t, uint32_t>, std::deque<std::pair<double, DeviceId>>> contradictions_;
-  bool SolveDue() const;
+  bool SolveDue();
   RoomSolveInput SolveInput();
+  friend struct SessionRoomTestAccess;
   void ApplySolve(const RoomSolveOutput& out);
   void SolverMain();
   void LoadSettings();
@@ -1989,9 +1993,15 @@ static void DropRelearned(RoomMap& room, KeyframeStore& store) {
   for (uint32_t base : room.TakeRelearned()) store.DropBase(base);
 }
 
+static void RetryRoomSolve(RoomMap& room, KeyframeStore& store) {
+  DropRelearned(room, store);
+  store.RetrySubmitted();
+}
+
 void SessionImpl::TakeKeyframes(Device& d) {
-  DropRelearned(room_, keyframes_);
-  for (auto& k : d.tracker->TakeKeyframes()) {
+  auto views = d.tracker->TakeKeyframes();
+  if (!views.empty()) DropRelearned(room_, keyframes_);
+  for (auto& k : views) {
     if (room_.Conflicted(k->primary) ||
         std::any_of(k->samples.begin(), k->samples.end(), [&](const auto& entry) { return room_.Conflicted(entry.first); }))
       continue;
@@ -2008,7 +2018,9 @@ void SessionImpl::TakeKeyframes(Device& d) {
   }
 }
 
-bool SessionImpl::SolveDue() const {
+bool SessionImpl::SolveDue() {
+  // A station can move after the device wakes the solver and before it takes the lock.
+  DropRelearned(room_, keyframes_);
   if (!keyframes_.HasFresh() || !room_.Active() || !room_.Origin()) return false;
   // Locating a seen base quickly matters most; refinement can be slower.
   bool missing = false;
@@ -2048,6 +2060,15 @@ RoomSolveInput SessionImpl::SolveInput() {
   return in;
 }
 
+#ifdef LH_RUNTIME_TESTS
+RoomMap& SessionRoomTestAccess::Map(Session& session) { return static_cast<SessionImpl&>(session).room_; }
+KeyframeStore& SessionRoomTestAccess::Store(Session& session) { return static_cast<SessionImpl&>(session).keyframes_; }
+bool SessionRoomTestAccess::Due(Session& session) { return static_cast<SessionImpl&>(session).SolveDue(); }
+void SessionRoomTestAccess::Apply(Session& session, const RoomSolveOutput& out) {
+  static_cast<SessionImpl&>(session).ApplySolve(out);
+}
+#endif
+
 void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
   Emit(SessionEventType::Log, "", "room solve: " + out.summary, LogLevel::Debug);
   if (!out.ok || std::getenv("LH_EVALUATE_ROOM")) return;
@@ -2077,6 +2098,7 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
     Emit(SessionEventType::Log, "", text, LogLevel::Debug);
   }
   if (LightMovedLockedBase(out)) {
+    RetryRoomSolve(room_, keyframes_);
     CollectLogs(nullptr);
     return;
   }
@@ -2099,6 +2121,7 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
     }
     if (others >= 2 && farOff == others) {
       room_.Bump(origin, "every other base appears moved by it");
+      RetryRoomSolve(room_, keyframes_);
       CollectLogs(nullptr);
       return;
     }
@@ -2236,9 +2259,7 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
 
 bool AcceptRoomSolve(RoomMap& room, KeyframeStore& store, uint64_t bumps) {
   if (bumps == room.Bumps()) return true;
-  // A bump can precede the next device update that normally drops its stale views.
-  DropRelearned(room, store);
-  store.RetrySubmitted();
+  RetryRoomSolve(room, store);
   return false;
 }
 

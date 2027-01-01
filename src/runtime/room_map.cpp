@@ -676,7 +676,7 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
       target->farSolves = 0;
       // Still the solver's: with solved cleared, the next observation from this same
       // device blended the base half way to its view.
-      relearned_.push_back(target->serial);
+      InvalidateKeyframes(target->serial);
       Changed();
     }
     return;
@@ -802,12 +802,17 @@ void RoomMap::Refine(uint32_t serial, const std::string& why) {
   Log(text);
 }
 
+void RoomMap::InvalidateKeyframes(uint32_t serial) {
+  ++bumps_;  // Invalidate any snapshot already using these views.
+  relearned_.push_back(serial);
+}
+
 void RoomMap::Bump(uint32_t serial, const std::string& why) {
   Room* room = ActiveRoom();
   if (!room || frozen_) return;
   auto found = room->bases.find(serial);
   if (found == room->bases.end()) return;
-  ++bumps_;  // a solve already running was made from keyframes before this
+  InvalidateKeyframes(serial);  // Another knock during relearning also invalidates intervening views.
   RoomBase& b = found->second;
   if (b.origin) {
     if (!OriginGauge()) { Log("Origin base " + Hex(serial) + " knocked (" + why + "), but no other placed base to relearn it against"); return; }
@@ -830,7 +835,6 @@ void RoomMap::Bump(uint32_t serial, const std::string& why) {
     std::snprintf(text, sizeof text, "Base %08X knocked (%s): relearning its pose", serial, why.c_str());
     Log(text);
   }
-  relearned_.push_back(serial);  // keyframes from before the knock are stale
   Changed();
 }
 
@@ -996,7 +1000,7 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
     b.storedObservations = 0;  // earlier sessions' evidence is for the old place, as after a bump
     b.farSolves = 0;
     ++b.epoch;
-    relearned_.push_back(serial);  // keyframes from before the move are stale
+    InvalidateKeyframes(serial);
     Changed();
     return;
   }

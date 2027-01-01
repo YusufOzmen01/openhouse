@@ -34,6 +34,7 @@
 #include "runtime/model_scale.hpp"
 #include "runtime/room_map.hpp"
 #include "runtime/room_solver.hpp"
+#include "runtime/session_test.hpp"
 #include "runtime/sob_channels.hpp"
 #include "tracking/lighthouse_model.hpp"
 #ifdef LH_TEST_USB
@@ -2422,6 +2423,117 @@ TEST(SessionReplay, TracksBothDevicesInTheSharedRoom) {
 namespace {
 using namespace lh;
 using namespace lh::runtime;
+
+class RoomSubmission : public testing::Test {
+ protected:
+  std::unique_ptr<Session> session = Session::Create();
+  RoomMap& room = SessionRoomTestAccess::Map(*session);
+  KeyframeStore& store = SessionRoomTestAccess::Store(*session);
+
+  void SetUp() override {
+    room.OnBaseSeen(Config(1), {});
+    ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+    for (uint32_t base : {2u, 3u}) {
+      room.OnBaseSeen(Config(base), {});
+      room.ApplySolved(base, Pose(base, 0, -3, 0), 1e-6, 1e-7, 99, 1e-4);
+    }
+  }
+
+  void Add(uint32_t primary, uint32_t other) {
+    auto view = std::make_shared<Keyframe>();
+    view->primary = primary;
+    view->samples[other] = {};
+    ASSERT_TRUE(store.Add(view, std::nullopt));
+  }
+};
+
+TEST_F(RoomSubmission, BumpBeforeSubmissionDropsStaleViewsBeforeCheckingForWork) {
+  Add(1, 2);
+  Add(1, 3);
+  ASSERT_EQ(store.TakeInput().fresh, 2);
+  Add(3, 1);
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  room.Bump(3, "after waking solver");
+  EXPECT_FALSE(SessionRoomTestAccess::Due(*session));
+  EXPECT_EQ(store.Size(), 1u);
+
+  Add(1, 3);
+  Add(1, 2);
+  room.Bump(3, "moved again while relearning");
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  const auto input = store.TakeInput();
+  ASSERT_EQ(input.keyframes.size(), 2u);
+  EXPECT_EQ(input.fresh, 1);
+  for (const auto& view : input.keyframes) EXPECT_TRUE(view->samples.contains(2));
+}
+
+TEST_F(RoomSubmission, DiscardingViewsDuringAFitInvalidatesItsSnapshot) {
+  Add(1, 2);
+  const auto before = room.Bumps();
+  ASSERT_EQ(store.TakeInput().fresh, 1);
+  for (int i = 0; i < 10; ++i) room.Observe("dev", 1, 2, Pose(4, 0, -3, 0).inverse(), 1e-5, 1e-6, i);
+  EXPECT_FALSE(SessionRoomTestAccess::Due(*session));
+  EXPECT_EQ(store.Size(), 0u);
+  EXPECT_NE(room.Bumps(), before);
+}
+
+TEST_F(RoomSubmission, MovementDuringApplicationRetriesOnlyUnusedPeerCredit) {
+  room.ApplySolved(3, room.Base(3)->worldFromBase, 1e-6, 1e-7, 99, 1e-4, 1);
+  ASSERT_TRUE(RoomMap::Locked(*room.Base(3)));
+  RoomSolveOutput out;
+  out.ok = true;
+  auto& moved = out.bases[3];
+  moved.worldFromBase = Pose(3, 0, -3, 5);
+  moved.devices = moved.supportingDevices = 2;
+  moved.keyframes = 40;
+  moved.fresh = 1;
+  auto& peer = out.bases[2];
+  peer.worldFromBase = room.Base(2)->worldFromBase;
+  peer.keyframes = 40;
+  peer.positionVariance = peer.rotationVariance = 1e-6;
+  Add(1, 2);
+  store.TakeInput();
+  for (int vote = 1; vote <= 3; ++vote) {
+    Add(1, 3);
+    if (vote == 3) {
+      Add(1, 2);
+      peer.fresh = 1;
+    }
+    store.TakeInput();
+    SessionRoomTestAccess::Apply(*session, out);
+  }
+  ASSERT_TRUE(room.Base(3)->relearn);
+  EXPECT_EQ(room.Base(2)->observations, 99);
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  const auto retry = store.TakeInput();
+  ASSERT_EQ(retry.keyframes.size(), 2u);
+  EXPECT_EQ(retry.fresh, 1);
+  out.bases.erase(3);
+  SessionRoomTestAccess::Apply(*session, out);
+  EXPECT_EQ(room.Base(2)->observations, 100);
+  EXPECT_FALSE(store.HasFresh());
+}
+
+TEST_F(RoomSubmission, MovedOriginDiscardsOnlyViewsUsingTheOrigin) {
+  Add(1, 2);
+  Add(2, 3);
+  store.TakeInput();
+  RoomSolveOutput out;
+  out.ok = true;
+  for (uint32_t base : {2u, 3u}) {
+    auto& moved = out.bases[base];
+    moved.worldFromBase = Pose(base, 0, -3, 5);
+    moved.keyframes = 40;
+    moved.fresh = 1;
+  }
+  SessionRoomTestAccess::Apply(*session, out);
+  ASSERT_TRUE(room.OriginRelearning());
+  ASSERT_TRUE(SessionRoomTestAccess::Due(*session));
+  const auto retry = store.TakeInput();
+  ASSERT_EQ(retry.keyframes.size(), 1u);
+  EXPECT_EQ(retry.keyframes.front()->primary, 2u);
+  EXPECT_EQ(retry.fresh, 1);
+}
 
 TEST(SessionRoom, BumpDuringSolveRetriesOnlySurvivingSubmissions) {
   RoomMap room;
