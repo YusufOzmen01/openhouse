@@ -2174,10 +2174,13 @@ struct ReplayResult {
   SessionSnapshot last;
 };
 
-ReplayResult Replay(const std::string& roomPath, const std::string& capture = kCapture) {
+ReplayResult Replay(const std::string& roomPath, const std::string& capture = kCapture, double from = 0,
+                    const std::vector<SessionOptions::HiddenLight>& hidden = {}) {
   SessionOptions options;
   options.replayPath = capture + "/input.lhraw";
   options.replayRealtime = false;
+  options.replayFrom = from;
+  options.replayHideLight = hidden;
   options.roomMapPath = roomPath;
   auto session = Session::Create(options);
   ReplayResult result;
@@ -2985,6 +2988,161 @@ TEST(SessionReplay, OriginTiltedWhileNothingRan) {
         EXPECT_LT(d.translation().norm(), 0.03) << std::hex << a["serial"].get<uint32_t>();
       }
   std::filesystem::remove_all(dir);
+}
+
+// A capture in the room learned from it, stored with some of its bases hanging otherwise than they do: turned while
+// nothing ran, about the vertical (their accelerometers read the same) or down.
+class TurnedBase : public ::testing::Test {
+ protected:
+  static constexpr uint32_t kOne = 0x58CDC7BB, kTwo = 0x2F1A01AB, kThree = 0x5C2B6B0F;  // of lh2-five-devices
+  struct Turn {
+    double sideways = 0, down = 0;         // deg
+    std::optional<Eigen::Vector3d> about;  // the turn sideways goes round this point; none: round the base itself
+  };
+
+  void SetUp() override {
+    dir = (std::filesystem::temp_directory_path() / ("lh-test-turned-base-" + std::to_string(lh::platform::ProcessId()))).string();
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+  }
+  void TearDown() override { std::filesystem::remove_all(dir); }
+
+  bool Learn(const char* name) {
+    const std::string capture = TestCapture(name) + "/input.lhraw";
+    if (!std::filesystem::exists(capture)) return false;
+    std::filesystem::copy_file(capture, dir + "/input.lhraw");  // without the SteamVR rooms beside it
+    for (const auto& [serial, count] : Replay(dir + "/room.json", dir).total) devices.push_back(serial);
+    learned = nlohmann::json::parse(ReadFile(dir + "/room.json"));
+    return learned["rooms"].size() == 1;
+  }
+
+  // The bases called knocked, in that order. Every device's light can be hidden for a while (s).
+  std::vector<uint32_t> Blamed(uint32_t origin, const std::map<uint32_t, Turn>& turned, double from = 0,
+                               std::pair<double, double> hidden = {}) {
+    auto stored = learned;
+    for (auto& b : stored["rooms"][0]["bases"]) {
+      const bool isOrigin = b["serial"] == origin;
+      b["origin"] = isOrigin;
+      b["observations"] = isOrigin ? 1 : 300;
+      b["positionVariance"] = isOrigin ? 0 : 1e-5;
+      b["rotationVariance"] = isOrigin ? 1e-7 : 1e-6;
+      b["levelSamples"] = isOrigin ? 200 : 0;
+      const auto turn = turned.find(b["serial"].get<uint32_t>());
+      if (turn == turned.end()) continue;
+      const Eigen::Quaterniond q(Eigen::AngleAxisd(turn->second.sideways * kRadiansPerDegree, Eigen::Vector3d::UnitY()) * PoseOf(b).rotation() *
+                                 Eigen::AngleAxisd(turn->second.down * kRadiansPerDegree, Eigen::Vector3d::UnitX()));
+      b["pose"]["orientation"] = {q.w(), q.x(), q.y(), q.z()};
+      if (!turn->second.about) continue;
+      const Eigen::Vector3d& about = *turn->second.about;
+      const Eigen::Vector3d p = about + Eigen::AngleAxisd(turn->second.sideways * kRadiansPerDegree, Eigen::Vector3d::UnitY()) * (PoseOf(b).translation() - about);
+      b["pose"]["position"] = {p.x(), p.y(), p.z()};
+    }
+    for (auto& c : stored["baseStations"]) {  // turned down, its accelerometer read otherwise too when the room was stored
+      const auto turn = turned.find(c["serial"].get<uint32_t>());
+      if (turn == turned.end() || turn->second.down == 0 || !c.contains("gravity")) continue;
+      const auto g = c["gravity"].get<std::array<double, 3>>();
+      const Eigen::Vector3d was = Eigen::AngleAxisd(-turn->second.down * kRadiansPerDegree, Eigen::Vector3d::UnitX()) * Eigen::Vector3d(g[0], g[1], g[2]);
+      c["gravity"] = {was.x(), was.y(), was.z()};
+    }
+    std::ofstream(dir + "/room.json") << stored.dump();
+    std::vector<SessionOptions::HiddenLight> hide;
+    if (hidden.second > hidden.first)
+      for (const auto& serial : devices) hide.push_back({serial, hidden.first, hidden.second});
+    std::vector<uint32_t> blamed;
+    why.clear();
+    for (const auto& e : Replay(dir + "/room.json", dir, from, hide).events)
+      if (const auto at = e.text.find("ase "); at != std::string::npos && e.text.find(" knocked (") == at + 12) {
+        blamed.push_back(uint32_t(std::stoul(e.text.substr(at + 4, 8), nullptr, 16)));
+        why.push_back(e.text);
+      }
+    now = nlohmann::json::parse(ReadFile(dir + "/room.json"));
+    return blamed;
+  }
+
+  // How far a base is, in the room as saved since, from where the light had it: mm, a degree counted as 35 (at 2 m).
+  double Off(uint32_t serial) const {
+    for (const auto& a : learned["rooms"][0]["bases"])
+      for (const auto& b : now["rooms"][0]["bases"])
+        if (a["serial"] == serial && b["serial"] == serial) {
+          const Eigen::Isometry3d d = PoseOf(a).inverse() * PoseOf(b);
+          return 1000 * d.translation().norm() + 35 * Eigen::AngleAxisd(d.rotation()).angle() * kDegreesPerRadian;
+        }
+    return 1e9;
+  }
+
+  static Eigen::Isometry3d PoseOf(const nlohmann::json& b) {
+    const auto p = b["pose"]["position"].get<std::array<double, 3>>();
+    const auto q = b["pose"]["orientation"].get<std::array<double, 4>>();
+    return Eigen::Isometry3d(Eigen::Translation3d(p[0], p[1], p[2]) * Eigen::Quaterniond(q[0], q[1], q[2], q[3]).normalized());
+  }
+
+  Eigen::Vector3d Place(uint32_t serial) const {
+    for (const auto& b : learned["rooms"][0]["bases"])
+      if (b["serial"] == serial) return PoseOf(b).translation();
+    return Eigen::Vector3d::Zero();
+  }
+
+  std::string dir;
+  nlohmann::json learned, now;
+  std::vector<std::string> devices, why;  // why: what the log said of each base blamed
+};
+
+// The origin turned: the others were blamed one after the other and placed around it, and the whole room was turned
+// (upstream issue 321, the second part). From 12 s on, the devices lose the light over it before the third base is seen.
+TEST_F(TurnedBase, TheOriginIsFoundByTheOthers) {
+  if (!Learn("lh2-five-devices")) GTEST_SKIP();
+  struct Case { uint32_t origin; Turn turn; double from; };
+  for (const auto& [origin, turn, from] : {Case{kOne, {8, 0}, 0}, Case{kOne, {0, -10}, 0}, Case{kThree, {5, 0}, 0}, Case{kOne, {8, 0}, 12},
+                                           Case{kTwo, {-8, 0}, 12}}) {
+    char what[96];
+    std::snprintf(what, sizeof what, "origin %08X, %.0f deg sideways, %.0f down, from %.0f s", origin, turn.sideways, turn.down, from);
+    SCOPED_TRACE(what);
+    EXPECT_EQ(Blamed(origin, {{origin, turn}}, from), std::vector<uint32_t>{origin});
+    for (const uint32_t serial : {kOne, kTwo, kThree}) EXPECT_LT(Off(serial), serial == origin ? 100 : 60) << std::hex << serial;
+  }
+}
+
+// Any other base turned is blamed itself, and of two that were turned each on its own neither lets the origin be blamed.
+TEST_F(TurnedBase, TheOriginIsNotBlamedForOthers) {
+  if (!Learn("lh2-five-devices")) GTEST_SKIP();
+  EXPECT_EQ(Blamed(kOne, {{kTwo, {8, 0}}}), std::vector<uint32_t>{kTwo});
+  EXPECT_LT(Off(kOne), 10);
+  EXPECT_EQ(Blamed(kOne, {{kThree, {0, 8}}}), std::vector<uint32_t>{kThree});
+  EXPECT_LT(Off(kOne), 10);
+  EXPECT_EQ(Blamed(kOne, {{kTwo, {8, 0}}, {kThree, {8, 0}}}), (std::vector<uint32_t>{kTwo, kThree}));
+  EXPECT_LT(Off(kOne), 10);
+}
+
+// Two others turned together about their own middle, as on one shelf: the origin would have to be 30 cm and more from its
+// place as well. Swung about the origin, though, they give the very light of an origin turned the other way: it is blamed.
+TEST_F(TurnedBase, TwoOthersMovedTogether) {
+  if (!Learn("lh2-five-devices")) GTEST_SKIP();
+  const Eigen::Vector3d middle = (Place(kOne) + Place(kThree)) / 2;
+  for (const double turn : {8., -8.}) {
+    SCOPED_TRACE(turn);
+    const auto blamed = Blamed(kTwo, {{kOne, {turn, 0, middle}}, {kThree, {turn, 0, middle}}});
+    EXPECT_EQ(std::set<uint32_t>(blamed.begin(), blamed.end()), (std::set<uint32_t>{kOne, kThree}));
+    EXPECT_LT(Off(kTwo), 30);  // (levelling turns it by 0.1 deg; placed again, it would be off by 280 and more)
+  }
+  EXPECT_EQ(Blamed(kTwo, {{kOne, {8, 0, Place(kTwo)}}, {kThree, {8, 0, Place(kTwo)}}}), std::vector<uint32_t>{kTwo});
+}
+
+// The third base isn't solved yet when two are accused, and no light comes in to solve it: after 5 s the other one of the
+// two is blamed, as if there were only those.
+TEST_F(TurnedBase, WithoutASolveTheWaitEnds) {
+  if (!Learn("lh2-five-devices")) GTEST_SKIP();
+  const auto blamed = Blamed(kOne, {{kOne, {8, 0}}}, 12, {15, 22});
+  ASSERT_FALSE(blamed.empty());
+  EXPECT_EQ(blamed[0], kTwo);
+  EXPECT_NE(why[0].find("no solve in time"), std::string::npos) << why[0];
+}
+
+// With two bases there is no other one to tell: the room keeps its origin, and the other is placed again.
+TEST_F(TurnedBase, OfTwoTheOriginStays) {
+  if (!Learn("ms-n2-all")) GTEST_SKIP();
+  uint32_t origin = 0, other = 0;
+  for (const auto& b : learned["rooms"][0]["bases"]) (b.value("origin", false) ? origin : other) = b["serial"];
+  EXPECT_EQ(Blamed(origin, {{origin, {8, 0}}}), std::vector<uint32_t>{other});
 }
 
 // The room map's file on a disk that takes 1.5 s a write: poses and reports go on meanwhile. The

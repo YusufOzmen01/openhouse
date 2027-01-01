@@ -453,9 +453,12 @@ class SessionImpl final : public Session, public InputSinkBase {
   // Some, from several devices (or many from one), in a short while: the room has those two
   // wrong relative to each other, and it never learns better, because devices that keep
   // reacquiring make no keyframes (a room from SteamVR whose bases no longer agree with the
-  // light: every device lost 1-2 times a second for minutes). The pair's non-origin base, or
-  // the less learned of the two, is relearned.
+  // light: every device lost 1-2 times a second for minutes). The less learned of the two is
+  // relearned; of a pair with the origin the other one, or the origin (BlameOriginOrOther).
   void TakeContradictions(const DeviceId& id, Device& d);
+  void BlameOriginOrOther();
+  std::optional<bool> OriginMoved() const;
+  struct Accused { uint32_t other = 0; double since = 0; std::string burst; } accused_;  // contradicts the origin; 0: none
   std::map<std::pair<uint32_t, uint32_t>, std::deque<std::pair<double, DeviceId>>> contradictions_;
   bool SolveDue() const;
   RoomSolveInput SolveInput();
@@ -670,7 +673,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool syncSolve_ = false;
   double lastSolve_ = -1e300;   // session time of the last solve
   double solveInterval_ = 1.0;  // grows while solves stop moving the bases (see ApplySolve)
-  std::map<uint32_t, Eigen::Isometry3d> lastSolved_;  // previous solve's bases
+  std::map<uint32_t, SolvedBase> lastSolved_;  // previous solve's bases
   double lastAdvance_ = -1e300;  // room bases gliding to solved poses
   std::string levelSettledRoom_;   // the room whose settled level was logged
   std::condition_variable solverWake_;
@@ -1974,17 +1977,97 @@ void SessionImpl::TakeContradictions(const DeviceId& id, Device& d) {
     std::set<DeviceId> devices;
     for (const auto& [t, device] : seen) devices.insert(device);
     if (seen.size() < kFromOne && (devices.size() < 2 || seen.size() < kFromSeveral)) continue;
-    uint32_t target;
-    if (p->origin || a->origin) target = p->origin ? alt : primary;   // the room keeps its origin (SteamVR's, with its rooms)
-    else target = std::max(p->observations, p->storedObservations) <= std::max(a->observations, a->storedObservations) ? primary : alt;
+    char burst[80];
+    std::snprintf(burst, sizeof burst, "%zu reacquisitions by %zu device(s) in %.0f s", seen.size(), devices.size(), now_ - seen.front().first);
+    if (p->origin || a->origin) {
+      if (!accused_.other) accused_ = {p->origin ? alt : primary, now_, burst};
+      continue;
+    }
+    const uint32_t target = std::max(p->observations, p->storedObservations) <= std::max(a->observations, a->storedObservations) ? primary : alt;
     if (const auto c = lightCooldown_.find(target); c != lightCooldown_.end() && now_ < c->second) continue;
     char why[200];
-    std::snprintf(why, sizeof why, "its light and base %08X's keep contradicting each other: %zu reacquisitions by %zu device(s) in %.0f s",
-                  target == primary ? alt : primary, seen.size(), devices.size(), now_ - seen.front().first);
+    std::snprintf(why, sizeof why, "its light and base %08X's keep contradicting each other: %s", target == primary ? alt : primary, burst);
     room_.Bump(target, why);
     lightCooldown_[target] = now_ + kCooldown;
     seen.clear();
   }
+  BlameOriginOrOther();
+}
+
+// The room keeps its origin (SteamVR's, with its rooms), so of a pair with it the other one is relearned. But an origin
+// that was turned while nothing ran contradicts every other base: one after the other was relearned around it, and with
+// none left to say otherwise the whole room was turned (upstream issue 321). So the last solve is asked first.
+void SessionImpl::BlameOriginOrOther() {
+  constexpr double kCooldown = 60, kSolveWait = 5;  // s
+  if (!accused_.other) return;
+  const uint32_t origin = room_.Origin(), other = accused_.other;
+  const RoomBase* b = room_.Base(other);
+  if (!b || b->origin || b->relearn) { accused_ = {}; return; }  // settled meanwhile
+  const std::optional<bool> moved = OriginMoved();
+  if (!moved && now_ - accused_.since < kSolveWait) return;
+  const std::string burst = std::move(accused_.burst);
+  accused_ = {};
+  const uint32_t target = moved.value_or(false) ? origin : other;
+  if (target == origin && room_.OriginRelearning()) return;
+  if (const auto c = lightCooldown_.find(target); c != lightCooldown_.end() && now_ < c->second) return;
+  char why[200];
+  std::snprintf(why, sizeof why, "its light and base %08X's keep contradicting each other: %s%s", target == origin ? other : origin, burst.c_str(),
+                target == origin ? "; the others agree" : moved ? "" : "; no solve in time to ask the others");
+  room_.Bump(target, why);
+  lightCooldown_[target] = now_ + kCooldown;
+  if (target == origin) contradictions_.clear();
+  else contradictions_[std::minmax(origin, other)].clear();
+}
+
+// Whether the last solve has the origin turned: at least two other bases hang to each other as the room has them, none
+// hangs so to the origin, and by them the origin is still where it was. Two others moved together, as one piece, give
+// the very light of an origin moved the other way; but turned about their own middle (on one shelf) by 8 deg, that origin
+// would have been carried 33-57 cm as well. One only turned shifts by the solve's error, under 5 cm. What stays untold:
+// two moved together by a few degrees, or swung about the origin. Nothing: there are two that could tell, but they
+// aren't solved yet.
+std::optional<bool> SessionImpl::OriginMoved() const {
+  constexpr double kSure = 3 * 0.02 * 0.02;  // m^2: as certain as a solve that re-places a base (RoomMap::ApplySolved)
+  constexpr double kCarried = 0.2;           // m
+  // Off by this much, or it's the solve's own error: up to 0.7 deg and 4 cm in rooms where nothing had moved.
+  constexpr double kTurned = 1.5 * kRadiansPerDegree, kShifted = 0.08;  // (8 cm: 1.5 deg at 3 m)
+  if (!room_.OriginGauge()) return false;
+  const RoomBase* origin = nullptr;
+  std::vector<RoomBase> others;  // solved well enough
+  int could = 0;
+  const auto bases = room_.Bases();
+  for (const auto& b : bases) {
+    if (b.origin) { origin = &b; continue; }
+    const auto live = bases_.find(b.serial);
+    if (b.relearn || live == bases_.end() || !live->second.seen) continue;
+    ++could;
+    const auto s = lastSolved_.find(b.serial);
+    if (s != lastSolved_.end() && s->second.keyframes > 0 && s->second.positionVariance < kSure) others.push_back(b);
+  }
+  if (!origin || could < 2) return false;
+  if (room_.OriginRelearning()) return true;  // known already
+  if (others.empty() || !lastSolved_.contains(origin->serial)) return std::nullopt;
+  // Where the last solve has `b`, with `by` where the room has it.
+  const auto placed = [&](const RoomBase& b, const RoomBase& by) {
+    return Eigen::Isometry3d(by.worldFromBase * lastSolved_.at(by.serial).worldFromBase.inverse() * lastSolved_.at(b.serial).worldFromBase);
+  };
+  for (const auto& b : others) {
+    const SolvedBase& s = lastSolved_.at(b.serial);
+    const Eigen::Isometry3d at = placed(b, *origin), d = b.worldFromBase.inverse() * at;
+    if (!room_.FarOff(b.serial, at, s.positionVariance, s.rotationVariance) ||
+        (d.translation().norm() < kShifted && Eigen::AngleAxisd(d.rotation()).angle() < kTurned))
+      return false;
+  }
+  if (others.size() < 2) return std::nullopt;
+  const auto off = [&](const RoomBase& b, const RoomBase& by) {  // m, for a device 3 m from it
+    const Eigen::Isometry3d d = b.worldFromBase.inverse() * placed(b, by);
+    return d.translation().norm() + 3 * Eigen::AngleAxisd(d.rotation()).angle();
+  };
+  for (const auto& b : others)
+    for (const auto& by : others)
+      if (b.serial != by.serial && 3 * off(b, by) < off(b, *origin) &&
+          (placed(*origin, by).translation() - origin->worldFromBase.translation()).norm() < kCarried)
+        return true;
+  return false;
 }
 
 void SessionImpl::TakeKeyframes(Device& d) {
@@ -2065,12 +2148,11 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
     if (serial == origin || b.keyframes <= 0) continue;
     const auto previous = lastSolved_.find(serial);
     if (previous == lastSolved_.end()) { settled = false; continue; }
-    worstMove = std::max(worstMove, (b.worldFromBase.translation() - previous->second.translation()).norm());
-    worstTurn = std::max(worstTurn, Eigen::AngleAxisd(previous->second.rotation().transpose() * b.worldFromBase.rotation()).angle());
+    worstMove = std::max(worstMove, (b.worldFromBase.translation() - previous->second.worldFromBase.translation()).norm());
+    worstTurn = std::max(worstTurn, Eigen::AngleAxisd(previous->second.worldFromBase.rotation().transpose() * b.worldFromBase.rotation()).angle());
   }
   settled = settled && worstMove < 0.003 && worstTurn < 0.15 * kRadiansPerDegree;
-  lastSolved_.clear();
-  for (const auto& [serial, b] : out.bases) lastSolved_[serial] = b.worldFromBase;
+  lastSolved_ = out.bases;
   solveInterval_ = settled ? std::min(2 * solveInterval_, 4.0) : 1.0;
   {
     char text[128];

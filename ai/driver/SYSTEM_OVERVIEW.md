@@ -135,6 +135,10 @@ switches were removed for the release). Details and numbers are in `tracking_imp
 - **Knocks:** lhbs bases refresh their accelerometer in OOTX. A turn of more than 1.2°,
   seen twice, relearns the base. A knocked origin is re-solved against the best other
   base, and the host frame follows it (see below).
+- **Contradictions:** when devices keep reacquiring because two bases' light disagrees, one of
+  the two is relearned: the less learned one, and never the origin, unless the last solve has
+  two other bases agreeing with each other, none with it (1.5° or 8 cm), and the origin turned
+  where it is, not carried off (20 cm) (`OriginMoved`, #321).
 - **Locks:** a base with 100+ keyframes of evidence (this session or saved) is locked:
   no solve, observation or wake-up moves it; only its own accelerometer (a knock, or a
   gravity that differs from the saved one) unlocks it.
