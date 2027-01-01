@@ -21,6 +21,7 @@ namespace {
 class CaptureSession final : public DriverSession {
   static constexpr auto kTracker = "LHR-002169E6";
   mutable int snapshots_ = 0;
+  bool hold_ = true;
 
  public:
   bool Start(std::string*) override { return true; }
@@ -43,6 +44,7 @@ class CaptureSession final : public DriverSession {
     auto& tracker = s.devices.emplace_back().info;
     tracker.serial = kTracker;
     tracker.connected = tracker.enabled = true;
+    tracker.holdCovered = hold_;
     const bool replay = std::getenv("LH_REPLAY");
     if (!replay || ++snapshots_ >= 2) {
       auto& hmd = s.devices.emplace_back().info;
@@ -59,6 +61,7 @@ class CaptureSession final : public DriverSession {
   std::vector<SessionEvent> PollEvents() override { return {}; }
   void SetDeviceEnabled(const std::string&, bool) override {}
   void SetDeviceImuDisabled(const std::string&, bool) override {}
+  void SetDeviceHoldCovered(const std::string&, bool value) override { hold_ = value; }
   void SetOutputTuning(double, double, bool) override {}
   void SetMixedLight(const MixedLightOptions&) override {}
   std::vector<Receiver> Receivers() const override {

@@ -645,6 +645,9 @@ if(LH_BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/tests/openvr/startup.py $<TARGET_FILE:lh_openvr_host_test>
         $<TARGET_FILE:lh_capture_fixture> $<TARGET_FILE:lh_fake_stock>)
       set_tests_properties(openvr_startup PROPERTIES TIMEOUT 20)
+      add_test(NAME openvr_live_settings COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:lh_capture_fixture> live)
     endif()
   endif()
   add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp)

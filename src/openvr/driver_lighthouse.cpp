@@ -3308,32 +3308,28 @@ class Provider : public IServerTrackedDeviceProvider {
       const auto it = f.find(key);
       return it != f.end() && it->is_number() ? it->get<double>() : fallback;
     };
-    auto flag = [&](const nlohmann::json& j, const char* key, bool fallback) {
-      const auto it = j.find(key);
-      return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
-    };
     const double position = std::clamp(number("positionSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
     const double rotation = std::clamp(number("rotationSmoothingMs", 60), 0.0, 1000.0) / 1000.0;
-    const bool acceleration = flag(f, "predictWithAcceleration", true);
+    const bool acceleration = Flag(f, "predictWithAcceleration", true);
     session_->SetOutputTuning(position, rotation, acceleration);
-    const bool holdCovered = flag(f, "holdCoveredTrackers", false), holdControllers = flag(f, "holdCoveredControllers", false);
+    const bool holdCovered = Flag(f, "holdCoveredTrackers", false), holdControllers = Flag(f, "holdCoveredControllers", false);
     // held for as long as they're connected: a covered tracker moves with the body, so there's no time it goes wrong
     const double holdSeconds = 1e9;
-    const bool moveBody = flag(f, "moveCoveredBody", flag(f, "moveCoveredLegs", false)), moveArms = flag(f, "moveCoveredArms", false);
+    const bool moveBody = Flag(f, "moveCoveredBody", Flag(f, "moveCoveredLegs", false)), moveArms = Flag(f, "moveCoveredArms", false);
     session_->SetHoldCovered(holdCovered, holdControllers, holdSeconds, moveBody, moveArms);
     moveCovered_ = moveBody || moveArms;
     g_lostGrace = std::clamp(number("lostGraceMs", 0), 0.0, 500.0) / 1000.0;
-    g_hideLost = flag(f, "hideLostDevices", true);
-    g_experimentalFingers = flag(f, "experimentalIndexFingers", false);
+    g_hideLost = Flag(f, "hideLostDevices", true);
+    g_experimentalFingers = Flag(f, "experimentalIndexFingers", false);
     vrchatCalibration_ = f.contains("vrchatCalibration") && f["vrchatCalibration"].is_boolean()
                              ? std::optional<bool>(f["vrchatCalibration"].get<bool>()) : std::nullopt;
     applied_ = {{"positionSmoothingMs", position * 1000}, {"rotationSmoothingMs", rotation * 1000},
                 {"predictWithAcceleration", acceleration}, {"holdCoveredTrackers", holdCovered},
                 {"holdCoveredControllers", holdControllers}, {"holdCoveredSeconds", holdSeconds},
                 {"moveCoveredBody", moveBody}, {"moveCoveredArms", moveArms}, {"hideLostDevices", g_hideLost.load()},
-                {"lostGraceMs", g_lostGrace * 1000}, {"useSteamVRRooms", flag(f, "useSteamVRRooms", true)},
-                {"showRepeatersInSteamVR", flag(f, "showRepeatersInSteamVR", true)},
-                {"ignoreUpdates", flag(f, "ignoreUpdates", false)},
+                {"lostGraceMs", g_lostGrace * 1000}, {"useSteamVRRooms", Flag(f, "useSteamVRRooms", true)},
+                {"showRepeatersInSteamVR", Flag(f, "showRepeatersInSteamVR", true)},
+                {"ignoreUpdates", Flag(f, "ignoreUpdates", false)},
                 {"experimentalIndexFingers", g_experimentalFingers.load()},
                 {"vrchatCalibration", vrchatCalibration_.value_or(vrchatLog_.Found())}};
     // Every pass, the feature on or not: a role's owner follows the real connection order, and the overlay sees it.
@@ -3373,12 +3369,12 @@ class Provider : public IServerTrackedDeviceProvider {
       if (m->is_boolean()) {
         mixed.enabled = m->get<bool>();
       } else if (m->is_object()) {
-        mixed.enabled = flag(*m, "enabled", false);
-        mixed.controllers = flag(*m, "controllers", true);
-        mixed.trackers = flag(*m, "trackers", true);
-        mixed.scout = flag(*m, "scout", true);
-        mixed.preferLh2 = flag(*m, "preferLh2", false);
-        mixed.rotorReference = flag(*m, "rotorReference", true);
+        mixed.enabled = Flag(*m, "enabled", false);
+        mixed.controllers = Flag(*m, "controllers", true);
+        mixed.trackers = Flag(*m, "trackers", true);
+        mixed.scout = Flag(*m, "scout", true);
+        mixed.preferLh2 = Flag(*m, "preferLh2", false);
+        mixed.rotorReference = Flag(*m, "rotorReference", true);
       }
     }
     const lh::MixedLightOptions now = session_->MixedLight();

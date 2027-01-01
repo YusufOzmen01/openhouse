@@ -39,11 +39,14 @@ def record(address, starts, attempt):
 with tempfile.TemporaryDirectory() as directory:
     home = Path(directory)
     starts = home / "capture-starts"
+    config = home / ".config/lh"
+    config.mkdir(parents=True)
+    (config / "settings.json").write_text('{"baseStations":{"manage":false},"vrchatCalibration":false}')
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         address = reserve.getsockname()
     env = {k: v for k, v in os.environ.items() if not k.startswith("LH_")}
-    env.update(HOME=directory, TMPDIR=directory, XDG_CONFIG_HOME=str(home / ".config"),
+    env.update(HOME=directory, TMPDIR=directory, XDG_CONFIG_HOME=str(config.parent), OPENHOUSE_BASESTATIONS="/bin/true",
                XDG_RUNTIME_DIR=directory, LH_STEAM_ROOT=str(home / "Steam"), STEAMVR_PATH=str(home / "SteamVR"),
                XDG_DATA_HOME=str(home / ".local/share"), LH_TELEMETRY_PORT=str(address[1]),
                LH_STOCK_DRIVER=sys.argv[3], LH_STOCK_HMD="1",
