@@ -1757,6 +1757,43 @@ class SupportedPoseRecovery : public testing::Test {
       Feed(2, 10.02 + i * 0.02, sensors);
     }
   }
+  void CheckIndependentCorrections(double positionTau, double rotationTau) {
+    tracker->SetSmoothing(positionTau, rotationTau);
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    ExpectRecovery();
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const auto held = tracker->Output().worldFromImu;
+    LighthouseDirect::Seed seed;
+    seed.base = 3;
+    seed.calibrated = true;
+    for (int i = 0; i <= 48; ++i) {
+      // 512 ms into the X glide, an ordinary correction arrives on Y.
+      seed.time = 10.216 + i * .016;
+      seed.baseFromImu = held;
+      seed.baseFromImu.translation() += Eigen::Vector3d(.2, i >= 32 ? .018 : 0., 0);
+      seed.baseFromImu.linear() = Eigen::AngleAxisd(i >= 32 ? .02 : 0., Eigen::Vector3d::UnitY()) *
+                                Eigen::AngleAxisd(.1, Eigen::Vector3d::UnitX()) * held.linear();
+      ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+      DeviceTrackerTestAccess::Now(*tracker, seed.time);
+      DeviceTrackerTestAccess::UpdateOutput(*tracker);
+      const auto& out = tracker->Output();
+      ASSERT_TRUE(out.valid);
+      ASSERT_EQ(out.primary, 3u);
+      const auto& pose = out.worldFromImu;
+      const double glide = 1 - std::exp(-(i + 1) * .016 / .25);
+      const auto shown = [i](double tau) {
+        if (i < 32) return 0.;
+        return tau == 0 ? 1. : 1 - std::exp(-(i - 31) * .016 / tau);
+      };
+      const Eigen::Vector3d correction = pose.translation() - held.translation();
+      EXPECT_NEAR(correction.x(), .2 * glide, 1e-6) << i;
+      EXPECT_NEAR(correction.y(), .018 * shown(positionTau), 1e-6) << i;
+      const Eigen::Matrix3d expected = Eigen::AngleAxisd(.02 * shown(rotationTau), Eigen::Vector3d::UnitY()) *
+                                       Eigen::AngleAxisd(.1 * glide, Eigen::Vector3d::UnitX()) * held.linear();
+      EXPECT_LT(Eigen::AngleAxisd(pose.linear() * expected.transpose()).angle(), 1e-6) << i;
+    }
+  }
+
   void CheckLateRelease(int start, int sign = 0, double z = 0, bool gap = false) {
     tracker->SetSmoothing(.005, .005);
     DeviceTrackerTestAccess::UpdateOutput(*tracker);
@@ -2007,6 +2044,9 @@ TEST_F(SupportedPoseRecovery, EqualTimeReturnAndSubsequentOrdinaryCorrections) {
     if (i == 318) { EXPECT_LT(x - previous, .020); }
   }
 }
+
+TEST_F(SupportedPoseRecovery, IndependentCorrectionsAtZero) { CheckIndependentCorrections(0, 0); }
+TEST_F(SupportedPoseRecovery, IndependentCorrectionsWithSmoothing) { CheckIndependentCorrections(.04, .06); }
 
 TEST_F(SupportedPoseRecovery, ZeroSmoothingGlidesOnlyTheHandover) {
   tracker->SetSmoothing(0, 0);

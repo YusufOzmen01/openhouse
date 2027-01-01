@@ -1296,7 +1296,7 @@ void DeviceTracker::UpdateOutput() {
     if (raw.primary != lastRaw_.primary) {
       handedOverAt_ = Now();
       handoverP_ += offsetP_;
-      handoverQ_ = handoverQ_ * offsetQ_;
+      handoverQ_ = offsetQ_ * handoverQ_;
       offsetP_.setZero();
       offsetQ_.setIdentity();
     }
@@ -1334,23 +1334,27 @@ void DeviceTracker::UpdateOutput() {
       const bool correctQ = Eigen::AngleAxisd(jumpQ).angle() > threshQ;
       if (correctP) dp -= jumpP;
       if (correctQ) dq = dq * jumpQ.conjugate();
-      // During a residual glide, split a new correction along the net motion.
-      // A dot product alone can hide a reversal on one axis behind motion on another.
-      const auto fastShare = [](const Eigen::Vector3d& total, const Eigen::Vector3d& ordinary) {
-        const double norm2 = total.squaredNorm();
-        return norm2 > 0 ? std::clamp(total.dot(ordinary) / norm2, 0., 1.) : 0.;
+      // Only opposing components cancel. A correction on another axis keeps its own rate.
+      const auto remaining = [](Eigen::Vector3d glide, const Eigen::Vector3d& ordinary) {
+        for (int i = 0; i < 3; ++i)
+          glide[i] = std::clamp(glide[i] + ordinary[i], std::min(0., glide[i]), std::max(0., glide[i]));
+        return glide;
       };
       if (!switching && correctP && handoverP_.squaredNorm() > 0) {
         const Eigen::Vector3d total = handoverP_ + offsetP_;
-        offsetP_ = fastShare(total, offsetP_) * total;
-        handoverP_ = total - offsetP_;
+        handoverP_ = remaining(handoverP_, offsetP_);
+        offsetP_ = total - handoverP_;
       }
       if (!switching && correctQ && handoverQ_.vec().squaredNorm() > 0) {
-        const Eigen::Quaterniond total = (handoverQ_ * offsetQ_).normalized();
-        const Eigen::AngleAxisd net(total), ordinary(offsetQ_);
-        const double share = fastShare(net.angle() * net.axis(), ordinary.angle() * ordinary.axis());
-        offsetQ_ = Eigen::Quaterniond::Identity().slerp(share, total);
-        handoverQ_ = total * offsetQ_.conjugate();
+        // Apply ordinary rotations in world axes. Carry the old glide through the raw turn.
+        handoverQ_.vec() = jumpQ * handoverQ_.vec();
+        const Eigen::Quaterniond total = (offsetQ_ * handoverQ_).normalized();
+        const Eigen::AngleAxisd glide(handoverQ_), ordinary(offsetQ_);
+        const auto left = remaining(glide.angle() * glide.axis(), ordinary.angle() * ordinary.axis());
+        const double angle = left.norm();
+        if (angle > 0) handoverQ_ = Eigen::AngleAxisd(angle, left / angle);
+        else handoverQ_.setIdentity();
+        offsetQ_ = total * handoverQ_.conjugate();
       }
       const auto positionTau = [&](const Eigen::Vector3d& offset) {
         return offset.norm() > .1 ? 2.5 * smoothPosition_ : smoothPosition_;
@@ -1378,7 +1382,7 @@ void DeviceTracker::UpdateOutput() {
   lastSmoothAt_ = Now();
   TrackerOutput out = raw;
   Eigen::Vector3d outP = p + offsetP_ + handoverP_;
-  Eigen::Quaterniond outQ = (handoverQ_ * offsetQ_ * q).normalized();
+  Eigen::Quaterniond outQ = (offsetQ_ * handoverQ_ * q).normalized();
   // A hold replaces the displayed offset. Release it on the same glide as light corrections.
   const bool switching = handoverHold_ || gliding();
   handoverHold_ = false;
