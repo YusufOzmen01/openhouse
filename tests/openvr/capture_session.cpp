@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sys/stat.h>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <zlib.h>

@@ -3,6 +3,7 @@ import gzip
 import os
 from pathlib import Path
 import random
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,15 +28,21 @@ with tempfile.TemporaryDirectory() as home:
         assert not list(Path(home).rglob("*.zip"))
 
     save(False)
-    plain = b"LHRAW001" + random.Random(42).randbytes(200000)
+    header = b"LHRAW001"
+    endpoint = struct.pack("<BHHHBBI3sbbI", 1, 3, 1, 2, 0, 1, 3, b"dev", -1, -1, 2) + b"{}"
+    rng = random.Random(42)
+    reports = b"".join(struct.pack("<BdHBH", 2, t, 3, 1, 50000) + rng.randbytes(50000) for t in range(4))
+    plain = header + endpoint + reports
     member = gzip.compress(plain)
-    for data in (plain, member, member + gzip.compress(b"A" * 200000)):
+    for data in (plain, member, member + member):
         raw.write_bytes(data)
         save(True)
         save(True, newest=True)
         for fault in ("probe", "seek", "copy"):
             save(False, fault)
-    for data in (b"", member[:1], member[:-1], member + member[:1], member + member[:-8]):
+    for data in (b"", header[:2], header + endpoint[:-1], plain[:-1], plain + header[:5],
+                 gzip.compress(plain[:-1]), member + gzip.compress(header + endpoint[:-1]),
+                 b"X" + member[1:], member[:1], member[:-1], member + member[:1], member + member[:-8]):
         raw.write_bytes(data)
         save(False)
         save(False, newest=True)

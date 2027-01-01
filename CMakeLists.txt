@@ -275,6 +275,7 @@ else()
   message(WARNING "third_party/openvr is missing (git submodule update --init); using the system's OpenVR headers")
   find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
 endif()
+find_package(Python3 COMPONENTS Interpreter QUIET)
 if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
   # The driver's code, compiled once: the SteamVR driver below and lhsession (the same driver run
   # without SteamVR) are both built from it.
@@ -309,7 +310,6 @@ if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/openvr/lighthouse/bin/${LH_OPENVR_PLATFORM})
   target_include_directories(driver_lighthouse PRIVATE include src ${OPENVR_INCLUDE_DIR})
   target_link_libraries(driver_lighthouse PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
-  find_package(Python3 COMPONENTS Interpreter QUIET)
   find_program(PATCHELF_EXECUTABLE patchelf)
   if(NOT WIN32 AND NOT APPLE AND Python3_Interpreter_FOUND AND PATCHELF_EXECUTABLE)
     add_custom_target(driver_package

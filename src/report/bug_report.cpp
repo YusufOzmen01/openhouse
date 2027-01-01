@@ -5,15 +5,18 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "common/raw_capture_format.hpp"
 #include "lh/version.hpp"
 #include "platform/platform.hpp"
 
@@ -27,6 +30,30 @@
 namespace lh {
 namespace {
 namespace fs = std::filesystem;
+
+// The ZIP copy supplies one uncompressed block at a time. Raw fields may straddle blocks.
+bool CopyBlocks(bool raw, const auto& next) {
+  if (!raw) {
+    while (!next().empty()) {}
+    return true;
+  }
+  std::string_view block;
+  const auto read = [&](void* data, size_t n) {
+    auto* out = static_cast<char*>(data);
+    while (n) {
+      if (block.empty()) block = next();
+      if (block.empty()) return false;
+      const size_t take = std::min(n, block.size());
+      std::memcpy(out, block.data(), take);
+      block.remove_prefix(take);
+      out += take;
+      n -= take;
+    }
+    return true;
+  };
+  const auto ignore = [](const auto&) {};
+  return usb::raw::ReadHeader(read) && usb::raw::ReadRecords(read, ignore, ignore);
+}
 
 // A plain zip (deflate, data descriptors, no zip64: 4 GB per file and in total).
 class ZipWriter {
@@ -44,13 +71,13 @@ class ZipWriter {
     });
   }
   // Gzip recordings are already compressed.
-  bool AddFile(const std::string& name, FILE* in) {
+  bool AddFile(const std::string& name, FILE* in, bool raw) {
     unsigned char magic[2];
     const auto n = std::fread(magic, 1, 2, in);
     if (name.starts_with("recording/") && n != 2) return false;
     const bool gzip = n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
     if (std::ferror(in) || std::fseek(in, 0, SEEK_SET)) return false;
-    return Add(name, [in](auto& buffer) { return std::fread(buffer.data(), 1, buffer.size(), in); }, gzip)
+    return Add(name, [in](auto& buffer) { return std::fread(buffer.data(), 1, buffer.size(), in); }, gzip, raw)
         && !std::ferror(in);
   }
   bool Close() {
@@ -77,7 +104,7 @@ class ZipWriter {
   void U16(uint16_t v) { const char b[2] = {char(v), char(v >> 8)}; out_.write(b, 2); }
   void U32(uint32_t v) { U16(uint16_t(v)); U16(uint16_t(v >> 16)); }
 
-  bool Add(const std::string& name, const auto& read, bool store = false) {
+  bool Add(const std::string& name, const auto& read, bool store = false, bool raw = false) {
     if (!time_) Stamp();
     Entry e{name, 0, 0, 0, Offset(), uint16_t(store ? 0 : 8)};
     // Flag 0x0808: sizes and CRC follow the data (data descriptor), names are UTF-8.
@@ -86,54 +113,57 @@ class ZipWriter {
     out_.write(name.data(), std::streamsize(name.size()));
     std::vector<char> input(1 << 16), output(1 << 16);
     uLong crc = crc32(0, nullptr, 0);
+    z_stream z{};
+    const auto fill = [&] {
+      const auto got = read(input);
+      z.next_in = reinterpret_cast<Bytef*>(input.data());
+      z.avail_in = uInt(got);
+      crc = crc32(crc, z.next_in, z.avail_in);
+      e.size += got;
+      return got;
+    };
     if (store) {
       // Validate each gzip trailer as we copy. Recent recordings concatenate one member per minute.
-      z_stream z{};
       if (inflateInit2(&z, 15 + 16) != Z_OK) return false;
       int result = Z_OK;
-      for (;;) {
-        const auto got = read(input);
-        if (got == 0) break;
-        z.next_in = reinterpret_cast<Bytef*>(input.data());
-        z.avail_in = uInt(got);
-        while (z.avail_in) {
+      const bool ok = CopyBlocks(raw, [&]() -> std::string_view {
+        for (;;) {
+          if (!z.avail_in) {
+            const auto got = fill();
+            if (!got) return {};
+            out_.write(input.data(), std::streamsize(got));
+          }
           if (result == Z_STREAM_END) inflateReset(&z);
           z.next_out = reinterpret_cast<Bytef*>(output.data());
           z.avail_out = uInt(output.size());
           result = inflate(&z, Z_NO_FLUSH);
-          if (result != Z_OK && result != Z_STREAM_END) {
-            inflateEnd(&z);
-            return false;
-          }
+          if (result != Z_OK && result != Z_STREAM_END) return {};
+          if (z.avail_out != output.size()) return {output.data(), output.size() - z.avail_out};
         }
-        crc = crc32(crc, reinterpret_cast<const Bytef*>(input.data()), uInt(got));
-        out_.write(input.data(), std::streamsize(got));
-        e.size += got;
-      }
+      });
       inflateEnd(&z);
-      if (result != Z_STREAM_END) return false;
+      if (!ok || result != Z_STREAM_END) return false;
       e.compressed = e.size;
     } else {
-    z_stream z{};
-    if (deflateInit2(&z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
-    int flush = Z_NO_FLUSH;
-    do {
-      const auto got = read(input);
-      crc = crc32(crc, reinterpret_cast<const Bytef*>(input.data()), uInt(got));
-      e.size += got;
-      flush = got < input.size() ? Z_FINISH : Z_NO_FLUSH;
-      z.next_in = reinterpret_cast<Bytef*>(input.data());
-      z.avail_in = uInt(got);
-      do {
-        z.next_out = reinterpret_cast<Bytef*>(output.data());
-        z.avail_out = uInt(output.size());
-        deflate(&z, flush);
-        const size_t made = output.size() - z.avail_out;
-        out_.write(output.data(), std::streamsize(made));
-        e.compressed += made;
-      } while (z.avail_out == 0);
-    } while (flush != Z_FINISH);
-    deflateEnd(&z);
+      if (deflateInit2(&z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
+      int result = Z_OK;
+      const bool ok = CopyBlocks(raw, [&]() -> std::string_view {
+        if (result == Z_STREAM_END) return {};
+        const auto got = fill();
+        const int flush = got < input.size() ? Z_FINISH : Z_NO_FLUSH;
+        do {
+          z.next_out = reinterpret_cast<Bytef*>(output.data());
+          z.avail_out = uInt(output.size());
+          result = deflate(&z, flush);
+          if (result != Z_OK && result != Z_STREAM_END) return {};
+          const size_t made = output.size() - z.avail_out;
+          out_.write(output.data(), std::streamsize(made));
+          e.compressed += made;
+        } while (result != Z_STREAM_END && (z.avail_in || flush == Z_FINISH));
+        return {input.data(), got};
+      });
+      deflateEnd(&z);
+      if (!ok || result != Z_STREAM_END) return false;
     }
     e.crc = uint32_t(crc);
     if (e.size > kMax || e.compressed > kMax || e.offset > kMax) return false;
@@ -297,7 +327,7 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   bool ok = true;
   for (const auto& [name, source] : files) {
     auto in = platform::OpenExternalFile(source);
-    if (in) ok = writer.AddFile(name, in.get());
+    if (in) ok = writer.AddFile(name, in.get(), source == recording);
     else if (source == recording) ok = false;
     else info << "missing: " << PathUtf8(source) << "\n";
     if (!ok) {
