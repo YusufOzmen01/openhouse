@@ -2956,7 +2956,7 @@ TEST(CoveredHold, ListedDeviceIsNeverHeld) {
   if (!std::filesystem::exists(capture)) GTEST_SKIP();
   const auto path = (std::filesystem::temp_directory_path() /
                      ("lh-test-hold-listed-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
-  { std::ofstream(path) << R"({"holdCoveredTrackers":false,"holdCoveredExcept": ["LHR-002169E6"]})"; }
+  { std::ofstream(path) << R"({"controllers":1,"holdCoveredTrackers":false,"holdCoveredExcept":["LHR-002169E6"]})"; }
   SessionOptions options;
   options.replayPath = capture;
   options.replayRealtime = false;
