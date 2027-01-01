@@ -228,8 +228,8 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   fs::create_directories(dir, ec);
   if (ec) return fail("cannot create " + Utf8(dir) + ": " + ec.message());
   // The process id too: the driver and the viewer can both save one in the same second.
-  const fs::path zip = dir / ("openhouse-report-" + Timestamp("%Y%m%d-%H%M%S") + "-" +
-                              std::to_string(platform::ProcessId()) + ".zip");
+  const fs::path zip = platform::UnusedPath(dir / ("openhouse-report-" + Timestamp("%Y%m%d-%H%M%S") + "-" +
+                              std::to_string(platform::ProcessId()) + ".zip"));
 
   // (name in the zip, source); a missing one is listed as such in info.txt.
   std::vector<std::pair<std::string, fs::path>> files;
@@ -270,6 +270,8 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   for (const auto& f : files) {
     // Present if it opens: one that is there but unreadable lost the whole report.
     if (fs::is_regular_file(f.second, ec) && std::ifstream(f.second, std::ios::binary)) present.push_back(f);
+    else if (!options.recording.empty() && f.second == recording)
+      return fail("cannot read requested recording " + Utf8(recording));
     else info << "missing: " << Utf8(f.second) << "\n";
   }
   if (!options.summary.empty()) info << "\n" << options.summary << (options.summary.back() == '\n' ? "" : "\n");
