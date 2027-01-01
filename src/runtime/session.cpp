@@ -478,6 +478,7 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   std::vector<ScaleReference> scaleRefs_;
   std::set<std::string> scaleRoots_;
   std::mutex deviceSettingsMutex_;  // serialize standalone edits without blocking the pose lock
+  std::atomic<bool> deviceSettingsEdited_{false};
   bool SaveDeviceSetting(const char* key, const std::string& serial, bool enabled);
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
   void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) override;
@@ -708,6 +709,7 @@ bool SessionImpl::Start(std::string* error) {
   settingsPath_ = options_.settingsPath.empty() && !replay ? DefaultSettingsPath() : options_.settingsPath;
   preinitDir_ = options_.preinitDirectory == "-" ? "" : options_.preinitDirectory.empty() && !replay ? DefaultPreinitDirectory()
                                                                                                     : options_.preinitDirectory;
+  stop_ = false;
   settingsReady_ = false;
   if (!LoadSettings()) {
     const auto why = "cannot read settings " + settingsPath_ + " (unreadable or invalid JSON)";
@@ -747,7 +749,6 @@ bool SessionImpl::Start(std::string* error) {
     for (auto& text : room_.TakeLogs()) Emit(SessionEventType::Log, "", text);
     UpdateMixedRoom();
   }
-  stop_ = false;
   finished_ = false;
   syncSolve_ = replay && !options_.replayRealtime;
   // The solver thread starts only once Start can't fail any more: a failed Start left it
@@ -1114,6 +1115,7 @@ std::map<DeviceId, std::string> SessionImpl::ReadPreinit() {
     if (e.path().extension() == ".json") files.push_back(e.path());
   std::sort(files.begin(), files.end());
   for (const auto& file : files) {
+    if (stop_) break;
     const std::string config = ReadFile(platform::PathUtf8(file));
     // The serial: a file named like one (LHR-0704E07A.json, as `lhtool configs` saves
     // them), else the config's own (wired headsets' configs say "LHR-XXXXXXXX").
@@ -2681,21 +2683,25 @@ void SessionImpl::ApplyLearnedImu(const DeviceId& id, const std::string& config,
 }
 
 bool SessionImpl::LoadSettings() {
-  // A standalone edit must not commit between reading the baseline and applying it after preinit.
-  std::unique_lock edit(deviceSettingsMutex_, std::defer_lock);
+  deviceSettingsEdited_ = false;
   std::optional<json> file;
   if (!settingsPath_.empty()) {
-    if (!settingsReader_) edit.lock();
     file = settingsReader_ ? settingsReader_(settingsPath_) : platform::ReadSettingsFile(settingsPath_);
     if (!file) return false;
   }
+  {
+    std::lock_guard lock(mutex_);
+    // Retry a stale read before preinit. Edits during preinit then apply on top of the baseline.
+    if (stop_ || deviceSettingsEdited_) return false;
+    if (file) ApplySettings(*file);
+    if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
+    for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
+    for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
+  }
   const auto saved = ReadPreinit();
   std::lock_guard lock(mutex_);
-  if (file) ApplySettings(*file);
+  if (stop_) return false;
   settingsReady_ = true;
-  if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
-  for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
-  for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
   // USB can attach while settings are unavailable. Prefer live data, falling back by serial.
   for (auto& [id, d] : devices_)
     if (d.attached && !d.tracker && !d.info.configJson.empty()) ConfigureAttached(id, d.info.configJson);
@@ -2719,7 +2725,7 @@ bool SessionImpl::WaitForSettings() {
   if (settingsReady_) return true;
   while (!stop_) {
     if (LoadSettings()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!stop_) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   return false;
 }
@@ -2925,11 +2931,15 @@ void SessionImpl::SetMixedLight(const MixedLightOptions& options) {
 }
 
 bool SessionImpl::SaveDeviceSetting(const char* key, const std::string& serial, bool enabled) {
-  if (settingsReader_ || settingsPath_.empty()) return true;
+  if (settingsPath_.empty()) return true;
   try {
-    platform::EditSettingsFile(settingsPath_, [&](auto& settings) {
-      return platform::SetDevicePreference(settings, key, serial, enabled);
-    });
+    if (!settingsReader_) {
+      platform::EditSettingsFile(settingsPath_, [&](auto& settings) {
+        return platform::SetDevicePreference(settings, key, serial, enabled);
+      });
+    }
+    // The driver has already updated its cache. Even a no-op in memory can supersede a read.
+    deviceSettingsEdited_ = true;
     return true;
   } catch (const std::exception& e) {
     std::lock_guard lock(mutex_);

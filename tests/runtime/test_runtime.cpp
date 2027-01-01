@@ -11,6 +11,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <map>
 #include "platform/platform.hpp"
@@ -2813,6 +2814,49 @@ TEST(DeviceSettings, WaitsForBaselineBeforeExposingReplayedDevices) {
   EXPECT_EQ(input->CoveredHoldSeconds(), 1e9);
   session->Stop();
   std::filesystem::remove(path);
+}
+
+TEST(DeviceSettings, DriverEditsInvalidateAnInFlightSettingsRead) {
+  using namespace std::chrono_literals;
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  options.replayRealtime = true;
+  options.replayTo = 0.15;
+  options.settingsPath = (std::filesystem::temp_directory_path() / ("lh-driver-" + std::to_string(lh::platform::ProcessId()))).string();
+  const std::string id = "LHR-002169E6";
+  std::promise<void> reading, resume;
+  int reads = 0;
+  auto session = DriverSession::Create(options, [&](const auto&) -> std::optional<nlohmann::json> {
+    if (++reads == 1) return {};  // Retry on the replay thread.
+    if (reads == 2) {
+      reading.set_value();
+      resume.get_future().wait();
+      return nlohmann::json{{"disabledDevices", {id}}, {"disableImuDevices", {id}}, {"holdCoveredExcept", {id}}};
+    }
+    return nlohmann::json::object();  // Updated driver cache.
+  });
+  ASSERT_TRUE(session->Start());
+  EXPECT_EQ(reading.get_future().wait_for(3s), std::future_status::ready);
+  // The driver has committed the edits, even though they match the current defaults.
+  auto edit = std::async(std::launch::async, [&] {
+    session->SetDeviceEnabled(id, true);
+    session->SetDeviceImuDisabled(id, false);
+    session->SetDeviceHoldCovered(id, true);
+    return session->Snapshot().devices.empty();
+  });
+  EXPECT_EQ(edit.wait_for(3s), std::future_status::ready);
+  resume.set_value();
+  EXPECT_TRUE(edit.get());
+  for (int i = 0; i < 500 && !session->Finished(); ++i) std::this_thread::sleep_for(10ms);
+  session->Stop();
+  EXPECT_EQ(reads, 3);
+  const auto devices = session->Snapshot().devices;
+  const auto tracker = std::find_if(devices.begin(), devices.end(), [&](const auto& d) { return d.info.serial == id; });
+  ASSERT_NE(tracker, devices.end());
+  EXPECT_TRUE(tracker->info.enabled);
+  EXPECT_FALSE(tracker->info.imuDisabled);
+  EXPECT_TRUE(tracker->info.holdCovered);
 }
 
 TEST(DeviceSettings, AttachmentsMergeWithPreinitRegardlessOfBaselineTiming) {
