@@ -54,9 +54,6 @@ struct TrackerOutput {
 class DeviceTracker {
  public:
   static constexpr double kDefaultSmoothing = 0.06;  // s
-  // How long a correction from the light takes to show in the output (glide time
-  // constant, s), for position and rotation; 0 shows it at once (less latency in fast
-  // motion, more visible steps).
   // Whether the output carries the acceleration (hosts predict with it; settings.json
   // "acceleration").
   void SetReportAcceleration(bool on) { reportAcceleration_ = on; }

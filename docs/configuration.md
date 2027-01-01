@@ -61,7 +61,7 @@ You can change most of these from openhouse-overlay, but you can also edit the f
 | `controllers` | Which controller is left and which is right |
 | `disabledDevices` | openhouse completely ignores these devices |
 | `disableImuDevices` | Tracks these devices without using their IMU (useful if a device has a broken or noisy IMU) |
-| `positionSmoothingMs`, `rotationSmoothingMs` | Smooths out the tracking corrections. It's 60 ms by default. Lowering it reduces the delay, but you might see tiny jumps. 0 turns it off |
+| `positionSmoothingMs`, `rotationSmoothingMs` | Smooths out tracking corrections. The default is 60 ms. Lowering it reduces the delay, but you might see tiny jumps. At 0, ordinary corrections appear immediately. Smoothing still applies [when the primary station changes](overlay.md#settings) |
 | `hideLostDevices` | Hides a controller or tracker when it loses tracking (SteamVR only). If you turn it off, the device stays where it was last seen. On by default |
 | `lostGraceMs` | **Hide after** in openhouse-overlay. How long to wait before hiding a lost device (0 to 500 ms), so it doesn't blink when it loses tracking for a moment. It's 0 by default, and 150 is enough for most cases |
 | `experimentalIndexFingers` | Makes your fingers smoother on Index controllers and lets them spread apart. Off by default |
