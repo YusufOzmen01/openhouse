@@ -764,11 +764,13 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   dongles[0].repeaters = {{0, true, 0.1, 60, 55}};
   dongles[1].serial = "OHDG-B"; dongles[1].role = 1; dongles[1].mainBase = 0x21436587; dongles[1].mainSerial = "OHDG-A";
   dongles[1].following = true; dongles[1].heardPerSec[2] = 100; dongles[1].heardRssi[2] = -62;
+  server.SetSettings(R"({"trackerRoles":{"B":"waist"}})");
   server.PublishState(2.0, snapshot, {}, receivers, {false, 3, 0.005}, dongles);
   server.Log(2.1, lh::LogLevel::Debug, "", "[multi] chatter");
   auto next = readLines(2);
   ASSERT_GE(next.size(), 2u);
   EXPECT_EQ(next[0]["type"], "state");
+  EXPECT_EQ(next[0]["settings"]["trackerRoles"]["B"], "waist");
   EXPECT_EQ(next[0]["room"]["epoch"], 3);
   EXPECT_FALSE(next[0]["room"]["settled"].get<bool>());
   EXPECT_NEAR(next[0]["bases"][0]["sigma"].get<double>(), 0.017, 1e-9);
