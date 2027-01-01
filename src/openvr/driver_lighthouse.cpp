@@ -2054,8 +2054,10 @@ class Provider : public IServerTrackedDeviceProvider {
         ApplyTuning(false);
       }
       FollowBodySetup(now);
-      if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
-        lastTelemetry_ = now;
+      // Replay time stops at EOF, but clients still need replies and report completion.
+      const double publishNow = replay_ ? SteadyNow() : now;
+      if (publishNow - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
+        lastTelemetry_ = publishNow;
         g_telemetry.PublishState(now, snapshot_, updates, session_->Receivers(),
                                  {roomPublisher_.Settled(), roomPublisher_.Epoch(), lh::openvr::RoomSettle::kMaxSigma,
                                   session_->RoomResets()},
@@ -2068,8 +2070,8 @@ class Provider : public IServerTrackedDeviceProvider {
       AssignWandHands(updates);
       UpdateHostHead(updates, now);
       HandleCommands();
-      if (now - lastSettings_ >= 0.25) {
-        lastSettings_ = now;
+      if (publishNow - lastSettings_ >= 0.25) {
+        lastSettings_ = publishNow;
         TickBaseStations(now);
         PublishSettings();
       }
