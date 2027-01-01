@@ -22,6 +22,8 @@
 #undef SendMessage  // IVRMailbox::SendMessage, below
 #elif defined(__linux__)
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -851,6 +853,26 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   lh::net::Close(s);
   server.Stop();
 }
+
+#ifdef __linux__
+TEST(Telemetry, HelpersDoNotInheritLoopbackSockets) {
+  const auto listener = lh::net::ListenLoopback(0);
+  ASSERT_NE(listener, lh::net::kInvalid);
+  sockaddr_in address{};
+  socklen_t size = sizeof address;
+  ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size), 0);
+  const auto client = lh::net::ConnectLoopback(ntohs(address.sin_port));
+  ASSERT_NE(client, lh::net::kInvalid);
+  pollfd incoming{int(listener), POLLIN, 0};
+  ASSERT_EQ(poll(&incoming, 1, 1000), 1);
+  const auto peer = lh::net::Accept(listener);
+  ASSERT_NE(peer, lh::net::kInvalid);
+  for (auto socket : {listener, client, peer}) {
+    EXPECT_EQ(fcntl(socket, F_GETFD), FD_CLOEXEC);
+    lh::net::Close(socket);
+  }
+}
+#endif
 
 TEST(LogLevels, ClassifiesAndParses) {
   EXPECT_EQ(lh::ClassifyLog("LHR-1: [multi] multi: base X at relative slot 3"), lh::LogLevel::Debug);
