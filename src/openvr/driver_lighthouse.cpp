@@ -1463,13 +1463,9 @@ class Provider : public IServerTrackedDeviceProvider {
     settings_.Clear();   // a session starts with what the files say now
     if (steamvrHost) {
       MigrateSteamVRSettings();  // older versions' SteamVR settings page
-      const nlohmann::json settings = ReadSettings();
-      const auto rep = settings.find("showRepeatersInSteamVR");
-      if (rep == settings.end() || !rep->is_boolean() || rep->get<bool>()) InstallRepeaterIcons();  // no value: on
-      if (hostFrameMode.empty()) {
-        const auto on = settings.find("useSteamVRRooms");
-        steamRooms_ = on == settings.end() || !on->is_boolean() || on->get<bool>();  // no value: on
-      }
+      const auto settings = settings_.Get(SettingsPath());
+      if (Flag(settings, "showRepeatersInSteamVR", true)) InstallRepeaterIcons();
+      if (hostFrameMode.empty()) steamRooms_ = Flag(settings, "useSteamVRRooms", true);
     }
     if (const char* force = std::getenv("LH_STEAMVR_ROOMS"); force && *force && hostFrameMode.empty())
       steamRooms_ = std::string(force) == "1";  // any host (tests)
@@ -2511,9 +2507,9 @@ class Provider : public IServerTrackedDeviceProvider {
     BaseSettings b;
     const nlohmann::json s = settings_.Get(SettingsPath());
     if (const auto it = s.find("baseStations"); it != s.end() && it->is_object()) {
-      b.manage = it->value("manage", false);
-      b.autoPower = it->value("autoPower", false);
-      b.sleep = it->value("sleep", std::string("standby")) == "off" ? "off" : "standby";
+      b.manage = Flag(*it, "manage", false);
+      b.autoPower = Flag(*it, "autoPower", false);
+      b.sleep = it->contains("sleep") && it->at("sleep") == "off" ? "off" : "standby";
       if (const auto n = it->find("noAutoOn"); n != it->end() && n->is_array())
         for (const auto& x : *n)
           if (x.is_string()) b.noAutoOn.insert(x.get<std::string>());
@@ -3129,49 +3125,18 @@ class Provider : public IServerTrackedDeviceProvider {
   static std::string SettingsPath() { return lh::platform::ConfigDirectory() + "/settings.json"; }
   // Body roles set in the overlay, {"LHR-…": "left foot"}: by serial, so a role goes with its tracker.
   static std::string TrackerRolesPath() { return lh::platform::ConfigDirectory() + "/tracker_roles.json"; }
-  static std::optional<nlohmann::json> ReadSettingsFile(const std::string& file) {
-    const auto path = lh::platform::FsPath(file);
-    std::ifstream in(path);
-    if (!in) {
-      std::error_code ec;
-      if (std::filesystem::exists(path, ec) || ec) return std::nullopt;
-      return nlohmann::json::object();
-    }
-    nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
-    if (!j.is_object()) return std::nullopt;
-    return j;
+  static bool Flag(const nlohmann::json& j, const char* key, bool fallback) {
+    const auto it = j.find(key);
+    return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
   }
-  // From the disk, now: only where no poses wait for it. The driver thread takes settings_.Get().
-  static nlohmann::json ReadSettings(const std::string& file = SettingsPath()) {
-    return ReadSettingsFile(file).value_or(nlohmann::json::object());
-  }
-  lh::openvr::SettingsCache settings_{&ReadSettingsFile};
+  lh::openvr::SettingsCache settings_{[](const std::string& path) { return lh::platform::ReadSettingsFile(path); }};
   // Preserve unrelated settings and skip the write if the callback reports no change.
   bool UpdateSettings(const std::function<bool(nlohmann::json&)>& change) { return UpdateSettings(SettingsPath(), change); }
   bool UpdateSettings(const std::string& settingsPath, const std::function<bool(nlohmann::json&)>& change) {
     try {
-      const auto path = lh::platform::FsPath(settingsPath);
-      nlohmann::json j = nlohmann::json::object();
-      {
-        std::ifstream in(path);
-        if (in) {
-          j = nlohmann::json::parse(in, nullptr, false);
-          // Never overwrite a file we can't read: its controllers and roles would be lost.
-          if (!j.is_object()) { Log("settings " + settingsPath + " isn't valid JSON: not changed"); return false; }
-        }
-      }
-      if (!change(j)) return true;
-      std::filesystem::create_directories(path.parent_path());
-      auto temp = path;
-      temp += ".tmp";
-      {
-        std::ofstream out(temp);
-        out << j.dump(2) << "\n";
-        out.close();
-        if (!out) { Log("cannot write " + settingsPath + ".tmp"); return false; }
-      }
-      lh::platform::ReplaceFile(temp, path);
-      settings_.Put(settingsPath, std::move(j));
+      auto contents = lh::platform::EditSettingsFile(settingsPath, change);
+      if (!contents) return false;
+      settings_.Put(settingsPath, std::move(*contents));
       return true;
     } catch (const std::exception& e) {
       Log(std::string("saving settings failed: ") + e.what());
@@ -3203,34 +3168,26 @@ class Provider : public IServerTrackedDeviceProvider {
   void MigrateSteamVRSettings() {
     // <Steam>/config/, not SteamConfigDirectory() (<Steam>/config/lighthouse): there it was never found.
     const std::string path = lh::platform::SteamRoot() + "/config/steamvr.vrsettings";
-    std::ifstream in(std::filesystem::u8path(path));
-    if (!in) return;
-    const nlohmann::json vr = nlohmann::json::parse(in, nullptr, false);
-    if (!vr.is_object() || !vr.contains("driver_openhouse") || !vr["driver_openhouse"].is_object()) return;
-    const nlohmann::json& old = vr["driver_openhouse"];
-    const nlohmann::json current = ReadSettings();
-    auto has = [&](const std::string& key) {
-      if (const char* field = MixedField(key))
-        return current.contains("mixedLight") && (current["mixedLight"].is_object() ? current["mixedLight"].contains(field) : std::string(field) == "enabled");
-      return current.contains(key);
-    };
-    std::vector<std::string> moved;
-    nlohmann::json values = nlohmann::json::object();
-    for (const char* key : {"positionSmoothingMs", "rotationSmoothingMs", "predictWithAcceleration", "hideLostDevices",
-                            "useSteamVRRooms", "mixedLight", "mixedLightControllers", "mixedLightTrackers",
-                            "mixedLightScout", "mixedLightPreferLh2", "mixedLightRotorReference"}) {
-      if (!old.contains(key) || has(key)) continue;
-      const auto& v = old[key];
-      if (!v.is_boolean() && !v.is_number()) continue;
-      values[key] = v;
-      moved.push_back(key);
-    }
-    if (moved.empty()) return;
-    if (UpdateSettings([&](nlohmann::json& j) {
-          for (const auto& [k, v] : values.items()) SetSetting(j, k, v);
-          return true;
-        }))
-      Log("moved " + std::to_string(moved.size()) + " settings from SteamVR's settings to " + SettingsPath());
+    const auto settings = lh::platform::ReadSettingsFile(path);
+    if (!settings || !settings->contains("driver_openhouse") || !settings->at("driver_openhouse").is_object()) return;
+    const nlohmann::json& old = settings->at("driver_openhouse");
+    int moved = 0;
+    const bool saved = UpdateSettings(SettingsPath(), [&](nlohmann::json& current) {
+      for (const char* key : {"positionSmoothingMs", "rotationSmoothingMs", "predictWithAcceleration", "hideLostDevices",
+                              "useSteamVRRooms", "mixedLight", "mixedLightControllers", "mixedLightTrackers",
+                              "mixedLightScout", "mixedLightPreferLh2", "mixedLightRotorReference"}) {
+        const auto value = old.find(key);
+        if (value == old.end() || !(value->is_boolean() || value->is_number())) continue;
+        if (const char* field = MixedField(key)) {
+          const auto mixed = current.find("mixedLight");
+          if (mixed != current.end() && (mixed->is_object() ? mixed->contains(field) : std::string(field) == "enabled")) continue;
+        } else if (current.contains(key)) continue;
+        SetSetting(current, key, *value);
+        ++moved;
+      }
+      return moved != 0;
+    });
+    if (saved && moved) Log("moved " + std::to_string(moved) + " settings from SteamVR's settings to " + SettingsPath());
   }
 
   // On the driver thread: a throw from here (a filesystem call when recording starts or

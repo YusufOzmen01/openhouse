@@ -1,5 +1,6 @@
 // Platform services shared by transport, runtime and the OpenVR wrapper.
 #pragma once
+#include "external_file.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -312,30 +313,42 @@ inline bool VrserverRunning() {
 // The Watchman dongles' device-info requests (ff 83: a set, then gets) from two processes at
 // once wedge the dongles: SteamVR's watchdog (in Steam) and the driver starting in vrserver each
 // take this lock around them. Per user session. Held by this object until destroyed or Release().
-class DongleQueryLock {
+enum class LockTarget { DongleQuery, Settings };
+template<LockTarget Target>
+class ProcessLock {
  public:
-  DongleQueryLock() = default;
-  DongleQueryLock(const DongleQueryLock&) = delete;
-  DongleQueryLock& operator=(const DongleQueryLock&) = delete;
-  ~DongleQueryLock() { Release(); }
+  ProcessLock() = default;
+  ProcessLock(const ProcessLock&) = delete;
+  ProcessLock& operator=(const ProcessLock&) = delete;
+  ~ProcessLock() { Release(); }
   // Waits up to `timeout`; false when the other side still holds it (it's then not taken).
-  bool Acquire(std::chrono::milliseconds timeout) {
+  bool Acquire(std::chrono::milliseconds timeout, const std::atomic<bool>* cancel = nullptr,
+               const std::filesystem::path& directory = {}) {
     Release();
+    constexpr bool settings = Target == LockTarget::Settings;
+    const auto until = std::chrono::steady_clock::now() + timeout;
 #ifdef _WIN32
-    handle_ = CreateMutexW(nullptr, FALSE, L"Local\\openhouse-dongle-query");
+    handle_ = CreateMutexW(nullptr, FALSE, settings ? L"Local\\openhouse-settings" : L"Local\\openhouse-dongle-query");
     if (!handle_) return false;
-    const DWORD r = WaitForSingleObject(handle_, static_cast<DWORD>(timeout.count()));
-    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) { held_ = true; return true; }
+    do {
+      const DWORD r = WaitForSingleObject(handle_, cancel ? 20 : static_cast<DWORD>(timeout.count()));
+      if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) { held_ = true; return true; }
+      if (r != WAIT_TIMEOUT) break;
+    } while (cancel && !*cancel && std::chrono::steady_clock::now() < until);
     CloseHandle(handle_);
     handle_ = nullptr;
     return false;
 #else
-    std::string dir = Env("XDG_RUNTIME_DIR");
-    if (dir.empty()) dir = "/tmp";
-    fd_ = ::open((dir + "/openhouse-dongle-query.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if constexpr (settings) {
+      // Replacing the file changes its inode. The parent survives across cooperating edits.
+      fd_ = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {
+      std::string dir = Env("XDG_RUNTIME_DIR");
+      if (dir.empty()) dir = "/tmp";
+      fd_ = ::open((dir + "/openhouse-dongle-query.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    }
     if (fd_ < 0) return false;
-    const auto until = std::chrono::steady_clock::now() + timeout;
-    for (;;) {
+    while (!cancel || !*cancel) {
       if (flock(fd_, LOCK_EX | LOCK_NB) == 0) { held_ = true; return true; }
       if (std::chrono::steady_clock::now() >= until) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -369,4 +382,6 @@ class DongleQueryLock {
   int fd_ = -1;
 #endif
 };
+using DongleQueryLock = ProcessLock<LockTarget::DongleQuery>;
+using SettingsLock = ProcessLock<LockTarget::Settings>;
 }
