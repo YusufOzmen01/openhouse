@@ -2976,14 +2976,20 @@ TEST(SessionReplay, OriginTiltedWhileNothingRan) {
   const auto result = Replay(room, dir);
   EXPECT_TRUE(HasEvent(result, "re-placed after a bump"));
   const auto now = nlohmann::json::parse(ReadFile(room));
-  for (const auto& a : learned["rooms"][0]["bases"])
-    for (const auto& b : now["rooms"][0]["bases"])
-      if (a["serial"] == b["serial"]) {
-        const Eigen::Isometry3d d = pose(a).inverse() * pose(b);
-        std::printf("%08X: %.0f mm, %.2f deg off\n", a["serial"].get<uint32_t>(), 1000 * d.translation().norm(),
-                    Eigen::AngleAxisd(d.rotation()).angle() * kDegreesPerRadian);
-        EXPECT_LT(d.translation().norm(), 0.03) << std::hex << a["serial"].get<uint32_t>();
-      }
+  std::map<uint32_t, Eigen::Isometry3d> expected;
+  for (const auto& a : learned.at("rooms").at(0).at("bases"))
+    ASSERT_TRUE(expected.emplace(a.at("serial").get<uint32_t>(), pose(a)).second);
+  ASSERT_EQ(expected.size(), 3u);
+  for (const auto& b : now.at("rooms").at(0).at("bases")) {
+    const auto serial = b.at("serial").get<uint32_t>();
+    ASSERT_TRUE(expected.contains(serial)) << std::hex << serial;
+    const Eigen::Isometry3d d = expected.at(serial).inverse() * pose(b);
+    std::printf("%08X: %.0f mm, %.2f deg off\n", serial, 1000 * d.translation().norm(),
+                Eigen::AngleAxisd(d.rotation()).angle() * kDegreesPerRadian);
+    EXPECT_LT(d.translation().norm(), 0.03) << std::hex << serial;
+    expected.erase(serial);
+  }
+  EXPECT_TRUE(expected.empty());
   std::filesystem::remove_all(dir);
 }
 
