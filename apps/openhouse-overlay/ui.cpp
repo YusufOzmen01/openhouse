@@ -3,6 +3,7 @@
 #include "common/ui_language.hpp"
 #include "ui.hpp"
 #include "driver_check.hpp"
+#include "firmware_list.hpp"
 
 #include "openvr_runtime.hpp"
 
@@ -273,6 +274,10 @@ void Ui::Send(const std::string& text, const std::string& what) {
 void Ui::Poll(double now) {
   now_ = now;
   client_.Poll(now);
+  if (client_.ConnectionGeneration() != firmwareConnection_) {   // the driver started again: Ignore was for the last one
+    firmwareConnection_ = client_.ConnectionGeneration();
+    IgnoreFirmware(false);
+  }
   PollBaseChannels();
   CheckInterference(client_.Current());
   CheckBaseWaking(client_.Current());
@@ -488,21 +493,99 @@ void Ui::UpdateCard() {
   if (ImGui::Button(TR("Ignore"), ImVec2(ignore, 0))) ActOnNotice(NoticeAction::Ignore);
 }
 
-// A dongle or device radio older than the installed openhouse's firmware: a card under the update one.
+// Dongles and device radios on other firmware than the installed openhouse's: one line under the update card,
+// always as high, with the list behind it. Only what's on counts, as it is now: a device turned on later comes in
+// by itself. Until Ignore, or until the versions match.
 void Ui::FirmwareCard() {
-  const NoticeState n = Notice();
-  if (n.kind != NoticeKind::Firmware || (n.handled && n.error.empty())) return;
+  if (!client_.Connected() || !client_.HaveState() || FirmwareIgnored()) return;
+  const State& s = client_.Current();
+  const FirmwareList list = OldFirmwareIn(s.receivers);
+  if (list.on.empty()) return;
+
+  const ImGuiStyle& style = ImGui::GetStyle();
   ImGui::Spacing();
+  ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kWarn.x, kWarn.y, kWarn.z, 0.12f));
+  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(kWarn.x, kWarn.y, kWarn.z, 0.24f));
+  ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(kWarn.x, kWarn.y, kWarn.z, 0.32f));
+  const int count = int(list.on.size());
+  const std::string label = lh::i18n::Fmt(TRN("%d firmware update", "%d firmware updates", count), count) + "  >###firmware";
+  if (ImGui::Button(label.c_str(), ImVec2(-1, 0))) ImGui::OpenPopup(NOTR("firmware-list"));
+  ImGui::PopStyleColor(4);
+  ImGui::SetNextWindowPos(ImVec2(ImGui::GetItemRectMax().x + style.WindowPadding.x + style.ItemSpacing.x, ImGui::GetItemRectMin().y),
+                          ImGuiCond_Appearing);
+  ImVec4 back = style.Colors[ImGuiCol_PopupBg];
+  back.w = 1;   // over the page's own lists: nothing of them shines through
+  ImGui::PushStyleColor(ImGuiCol_PopupBg, back);
+  const bool shown = ImGui::BeginPopup(NOTR("firmware-list"));
+  ImGui::PopStyleColor();
+  if (!shown) return;
+
+  const float em = ImGui::GetFontSize(), width = em * 27;
+  // As high as its rows, up to `most`: more of them scroll.
+  const auto table = [&](const char* id, const std::vector<OldFirmware>& rows, float most) {
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(em * 0.5f, style.CellPadding.y));
+    const float height = (ImGui::GetTextLineHeight() + style.CellPadding.y * 2) * float(rows.size()) + 2;
+    if (ImGui::BeginTable(id, 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(width, std::min(height, most)))) {
+      const float hex = ImGui::CalcTextSize(NOTR("DDDDDDDD")).x;
+      ImGui::TableSetupColumn(NOTR("name"), ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn(NOTR("serial"), ImGuiTableColumnFlags_WidthFixed, hex);
+      ImGui::TableSetupColumn(NOTR("version"), ImGuiTableColumnFlags_WidthFixed, hex);
+      for (const OldFirmware& f : rows) {
+        std::string name = f.slot < 0 ? TR("Dongle") : TR("Device");
+        if (f.slot >= 0 && f.device.empty()) name = lh::i18n::Fmt(TR("Slot %d on dongle"), f.slot + 1);
+        for (const auto& d : s.devices) if (d.serial == f.device) name = DeviceName(d);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(name.c_str());
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", Short(f.device.empty() ? f.dongle : f.device).substr(0, 8).c_str());
+        ImGui::TableNextColumn();
+        ImGui::Text(f.slot < 0 ? "%04X" : "%08X", f.version);
+      }
+      ImGui::EndTable();
+    }
+    ImGui::PopStyleVar();
+  };
+  const ImGuiViewport* view = ImGui::GetMainViewport();
   ImGui::TextColored(kWarn, TR("Firmware update needed"));
-  ImGui::PushTextWrapPos(0);
-  ImGui::TextDisabled("%s", n.tag.c_str());
+  ImGui::Spacing();
+  table("on", list.on, view->Size.y * 0.5f);
+  ImGui::Spacing();
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+  ImGui::TextDisabled(TR("The firmware updater opens on your desktop"));
+  // The desktop dialog's Update couldn't start it.
+  if (const NoticeState n = Notice(); n.kind == NoticeKind::Firmware && !n.error.empty()) ImGui::TextColored(kBad, "%s", n.error.c_str());
   ImGui::PopTextWrapPos();
-  if (!n.error.empty()) ImGui::TextColored(kBad, "%s", n.error.c_str());
-  const float ignore = ImGui::CalcTextSize(TR("Ignore")).x + ImGui::GetStyle().FramePadding.x * 2;
-  if (ImGui::Button(TR("Update"), ImVec2(ImGui::GetContentRegionAvail().x - ignore - ImGui::GetStyle().ItemSpacing.x, 0)))
-    confirm_ = true;
+  const float w = (width - style.ItemSpacing.x) / 2;
+  if (ImGui::Button(TR("Update"), ImVec2(w, 0))) {
+    std::string error;
+    if (!UpdateFirmware(&error)) Toast(error, true);
+    ImGui::CloseCurrentPopup();
+  }
   ImGui::SameLine();
-  if (ImGui::Button(TR("Ignore"), ImVec2(ignore, 0))) ActOnNotice(NoticeAction::Ignore);
+  if (ImGui::Button(TR("Ignore"), ImVec2(w, 0))) {
+    IgnoreFirmware(true);
+    ImGui::CloseCurrentPopup();
+  }
+  if (!list.off.empty()) {
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.5f, 0.5f, 0.5f, 0.15f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.5f, 0.5f, 0.5f, 0.30f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.5f, 0.5f, 0.5f, 0.40f));
+    const std::string fold = (firmwareShowOff_ ? std::string(TR("Hide turned off devices"))
+                                               : lh::i18n::Fmt(TR("Show turned off devices (%d)"), int(list.off.size()))) + "###fold";
+    if (ImGui::Button(fold.c_str(), ImVec2(width, 0))) firmwareShowOff_ = !firmwareShowOff_;
+    ImGui::PopStyleColor(3);
+    // Down to the window's lower edge at most.
+    if (firmwareShowOff_)
+      table("off", list.off, std::max(view->Pos.y + view->Size.y - ImGui::GetCursorScreenPos().y - style.WindowPadding.y * 2, em * 4));
+    ImGui::PopStyleColor();
+  }
+  ImGui::EndPopup();
 }
 
 // A SteamVR update replaced the driver: across the top, above the sidebar and the page (which
@@ -557,18 +640,13 @@ void Ui::NoticePopups() {
   if (ImGui::BeginPopupModal(TR("Confirm"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
     ImGui::PushFont(nullptr, lh::ui::kTitleSize);
     const bool remove = replaced && uninstall_;
-    const bool firmware = n.kind == NoticeKind::Firmware;
-    ImGui::TextUnformatted(remove ? TR("Uninstall openhouse?") : replaced ? TR("Fix openhouse?") : firmware ? TR("Update the firmware?")
-                                                                                       : lh::i18n::Fmt(TR("Update openhouse to %s?"), n.tag.c_str()).c_str());
+    ImGui::TextUnformatted(remove ? TR("Uninstall openhouse?") : replaced ? TR("Fix openhouse?")
+                                                                          : lh::i18n::Fmt(TR("Update openhouse to %s?"), n.tag.c_str()).c_str());
     ImGui::PopFont();
-    if (firmware) {   // openhouse-updater: VR keeps running
-      ImGui::TextDisabled(TR("The firmware updater opens on your desktop"));
-    } else {
-      ImGui::TextColored(kWarn, TR("VR will shut down. These will be closed:"));
-      ImGui::TextUnformatted(ClosingText(inVR_).c_str());
-    }
+    ImGui::TextColored(kWarn, TR("VR will shut down. These will be closed:"));
+    ImGui::TextUnformatted(ClosingText(inVR_).c_str());
     if (remove) ImGui::TextDisabled(TR("Your room and settings are kept"));
-    else if (!replaced && !firmware) ImGui::TextDisabled(TR("The changelog opens on your desktop"));
+    else if (!replaced) ImGui::TextDisabled(TR("The changelog opens on your desktop"));
     ImGui::Spacing();
     if (BigButton(remove ? TR("Uninstall") : replaced ? TR("Fix") : TR("Update"), w)) {
       ActOnNotice(remove ? NoticeAction::Uninstall : NoticeAction::Update);

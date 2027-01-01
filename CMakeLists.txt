@@ -556,6 +556,7 @@ if(LH_BUILD_TESTS)
     tests/unit/test_rotor_wobble.cpp
     tests/unit/test_rotor_reference.cpp
     tests/unit/test_dongle_manager_board.cpp
+    tests/unit/test_firmware_list.cpp
     tests/unit/test_slimevr_flash.cpp
     tests/unit/test_base_auto_on_chase.cpp
     tests/unit/test_standing_height.cpp

@@ -189,7 +189,7 @@ int Run(const std::string& mode) {
 // --update (the overlay's Update / Reinstall): download the latest release and hand over to its
 // installer; --install (that installer) and --repair (the overlay's Fix, from the package kept at
 // install): install right away; --uninstall (its Uninstall openhouse): uninstall right away;
-// --dongles (the overlay's firmware warning): the dongle update, closing SteamVR / Monado for it.
+// --dongles (the overlay's firmware warning): the dongle update.
 // --url LINK: an openhouse:// link (SteamVR's firmware Update button on a device): the dongle update.
 int main(int argc, char** argv) {
   lh::crash::Install("openhouse-installer");

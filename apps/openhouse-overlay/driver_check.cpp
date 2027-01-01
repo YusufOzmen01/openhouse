@@ -53,6 +53,7 @@ const char* kTitle = "openhouse";
 
 std::mutex g_mutex;
 NoticeState g_notice;
+bool g_firmwareIgnored = false;  // until the driver starts again
 
 void Log(const std::string& line) {
   const fs::path dir = lh::platform::FsPath(lh::platform::DataDirectory());
@@ -402,6 +403,25 @@ void ActOnNotice(NoticeAction action) {
   }
   std::lock_guard lock(g_mutex);
   g_notice.handled = true;
+  if (g_notice.kind == NoticeKind::Firmware) g_firmwareIgnored = true;
+}
+
+void IgnoreFirmware(bool ignore) {
+  std::lock_guard lock(g_mutex);
+  g_firmwareIgnored = ignore;
+  if (ignore && g_notice.kind == NoticeKind::Firmware) g_notice.handled = true;
+}
+bool FirmwareIgnored() {
+  std::lock_guard lock(g_mutex);
+  return g_firmwareIgnored;
+}
+
+bool UpdateFirmware(std::string* error) {
+  const NoticeState n = Notice();
+  if (n.kind != NoticeKind::Firmware || n.handled) return StartInstaller("--dongles", error);
+  ActOnNotice(NoticeAction::Update);
+  *error = Notice().error;
+  return error->empty();
 }
 
 std::string ClosingText(bool underSteamVR) {
@@ -431,7 +451,8 @@ void RunFirmwareCheck(bool underSteamVR) {
   const auto start = Clock::now();
   bool everConnected = false;
   // Each Doorman Dongle that turns up (there at the start, plugged in or replugged later) is checked
-  // once: its firmware, and the radios of the devices that join it within kWindow.
+  // once: its firmware, and the radios of the devices that join it within kWindow. What's off isn't
+  // counted: the overlay's sidebar shows it once it's on.
   struct Watch { Clock::time_point since; std::optional<Clock::time_point> settled; };
   std::map<std::string, Watch> watching;
   std::set<std::string> present;
@@ -460,17 +481,15 @@ void RunFirmwareCheck(bool underSteamVR) {
       Watch& w = it->second;
       if (!present.count(dongle)) { it = watching.erase(it); continue; }   // unplugged again
       std::string found;
-      bool pending = false, unknownOff = false;
+      bool pending = false;
       for (const auto& r : receivers) {
         if (r.slot < 0 || r.serial.rfind(dongle + "/", 0) != 0) continue;
         if (!r.firmware) pending = true;
         if (r.linked && !r.radio) pending = true;
-        if (r.paired && !r.linked && !r.radio) unknownOff = true;   // off, and the dongle doesn't remember it
-        if (r.paired && r.radio && r.radioOld) {
+        if (r.paired && r.linked && r.radio && r.radioOld) {
           char v[16];
           std::snprintf(v, sizeof v, "%08X", r.radio);
-          found += "- " + (r.connected.empty() ? "Slot " + std::to_string(r.slot + 1) + " of " + dongle : r.connected) + " (radio " + v +
-                   (r.linked ? ")\n" : ", off)\n");
+          found += "- " + (r.connected.empty() ? "Slot " + std::to_string(r.slot + 1) + " of " + dongle : r.connected) + " (radio " + v + ")\n";
         }
         if (r.firmwareOld && found.find("Doorman Dongle " + dongle) == std::string::npos) {
           char v[16];
@@ -483,8 +502,6 @@ void RunFirmwareCheck(bool underSteamVR) {
       const bool settled = w.settled && now - *w.settled >= std::chrono::seconds(5);
       // Old firmware once its answers are in; up to date once its window is over.
       if (settled && !found.empty()) {
-        // Devices that are off and whose radio isn't known (dongles before 0x002C don't keep it).
-        if (unknownOff) found += "- Turn on all the devices on " + dongle + " so they're updated too\n";
         list += found;
         it = watching.erase(it);
         continue;
@@ -497,6 +514,7 @@ void RunFirmwareCheck(bool underSteamVR) {
     Log("firmware check: old firmware:\n" + list);
     // A notice still waiting for an answer goes first (the overlay's card, the dialog).
     while (Notice().kind != NoticeKind::None && !Notice().handled) std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (FirmwareIgnored()) continue;   // in the sidebar, before this was found
     Set(NoticeKind::Firmware, list);
     Dialog();
     if (Notice().updating) return;   // the installer takes over (and closes VR)

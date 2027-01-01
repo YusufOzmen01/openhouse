@@ -2166,7 +2166,6 @@ void Ui::StartAutoInstall() {
 
 void Ui::StartDongleUpdate() {
   inSetupGuide_ = false;
-  autoInstall_ = true;   // the user agreed to close VR in the overlay's warning
   Go(Page::DongleUpdatePick);
 }
 
@@ -3938,7 +3937,6 @@ void Ui::RadioWirelessPage(bool restore) {
 
 void Ui::DongleUpdatePick() {
   Title(TR("Update Dongles"));
-  if (autoInstall_) RuntimesClosed();   // --dongles: VR closes from the start (the user agreed in the overlay)
   if (!homeWatching_) {
     homeDongles_.Start(FindDongleUpdates, 5.0, true);
     homeWatching_ = true;
