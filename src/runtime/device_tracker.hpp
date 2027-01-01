@@ -294,9 +294,11 @@ class DeviceTracker {
   double inertialLag_ = 0.12;  // s behind the newest IMU sample the filter may advance without light
   TrackerOutput output_, lastRaw_;
   double lastSmoothAt_ = 0;  // Now() of the last smoothed output
-  bool haveSmooth_ = false;
+  bool haveSmooth_ = false, handoverHold_ = false;
   Eigen::Vector3d offsetP_ = Eigen::Vector3d::Zero();
   Eigen::Quaterniond offsetQ_ = Eigen::Quaterniond::Identity();
+  Eigen::Vector3d handoverP_ = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond handoverQ_ = Eigen::Quaterniond::Identity();
   struct CoastAnchor { Eigen::Vector3d position, velocity; double time; };
   std::optional<CoastAnchor> coastAnchor_;
   // When the filter last took light, in IMU time (Now()). Not the light's own time: LH2

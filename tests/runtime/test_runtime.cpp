@@ -183,6 +183,7 @@ struct DeviceTrackerTestAccess {
   static const std::optional<direct::DirectFilter>& Calm(const DeviceTracker& d) { return d.calm_; }
   static void SetRefusedLit(DeviceTracker& d, int n) { d.refusedLit_ = n; }
   static void SetHeldPose(DeviceTracker& d, const Eigen::Isometry3d& pose) { d.heldPose_ = pose; }
+  static void Still(DeviceTracker& d, bool value) { d.still_ = value; }
   static bool HasHeldPose(const DeviceTracker& d) { return d.heldPose_.has_value(); }
   static void UpdateOutput(DeviceTracker& d) { d.UpdateOutput(); }
   static void Check(DeviceTracker& d, double now) { d.latestImu_ = now; d.CheckHealth(); }
@@ -1756,6 +1757,54 @@ class SupportedPoseRecovery : public testing::Test {
       Feed(2, 10.02 + i * 0.02, sensors);
     }
   }
+  void CheckLateRelease(int start, int sign = 0) {
+    tracker->SetSmoothing(.005, .005);
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    ExpectRecovery();
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const auto held = tracker->Output();
+    LighthouseDirect::Seed seed;
+    seed.base = 3;
+    seed.calibrated = true;
+    const Eigen::Vector3d axis = sign ? Eigen::Vector3d(sign, 0, -2).normalized() : Eigen::Vector3d(1, 0, -1).normalized();
+    double previous = 0;
+    for (int i = 0; i <= 900; ++i) {
+      const int up = (i >= 100) + (i >= 108) + (i >= 116);
+      const int down = start ? 0 : (i >= 127) + (i >= 135) + (i >= 143);
+      const double shift = .018 * (up - down);
+      seed.time = 10.204 + .004 * i;
+      seed.baseFromImu.translation() = held.worldFromImu.translation() + shift * axis;
+      if (sign) {
+        seed.baseFromImu.translation() = held.worldFromImu.translation() + .018 * up * axis;
+        if (i >= 127) seed.baseFromImu.translation().x() -= .018 * sign;
+      } else {
+        seed.baseFromImu.linear() = Eigen::AngleAxisd(shift, axis) * held.worldFromImu.linear();
+      }
+      ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+      DeviceTrackerTestAccess::Still(*tracker, start && i >= start && i <= start + 4);
+      DeviceTrackerTestAccess::Now(*tracker, seed.time);
+      DeviceTrackerTestAccess::UpdateOutput(*tracker);
+      const auto& pose = tracker->Output().worldFromImu;
+      const Eigen::Vector3d delta = pose.translation() - held.worldFromImu.translation();
+      if (sign) {
+        EXPECT_GE(sign * delta.x(), -1e-8) << i;
+        EXPECT_LE(sign * delta.x(), .054 * std::abs(axis.x()) + 1e-8) << i;
+        EXPECT_LE(delta.z(), 1e-8) << i;
+        EXPECT_GE(delta.z(), .054 * axis.z() - 1e-8) << i;
+        if (i == 900) { EXPECT_LT((pose.translation() - seed.baseFromImu.translation()).norm(), 1e-6); }
+        continue;
+      }
+      const double shown = delta.dot(axis);
+      EXPECT_GE(shown, -1e-8) << i;
+      EXPECT_LE(shown, .05400001) << i;
+      EXPECT_LT(std::abs(shown - previous), .020) << i;
+      const Eigen::AngleAxisd turn(pose.linear() * held.worldFromImu.linear().transpose());
+      EXPECT_NEAR(turn.angle() * turn.axis().dot(axis), shown, 1e-6) << i;
+      previous = shown;
+    }
+    if (!sign) { EXPECT_NEAR(previous, start ? .054 : 0, 1e-6); }
+  }
+
   void ExpectRecovery() {
     EXPECT_EQ(DeviceTrackerTestAccess::RejectedAlt(*tracker, 3), 0u);
     EXPECT_EQ(DeviceTrackerTestAccess::RejectedAlt(*tracker, 3), 3u);
@@ -1844,6 +1893,204 @@ TEST_F(SupportedPoseRecovery, ResetAndBackwardsTimeCannotReuseOldSupport) {
   Seed();
   EXPECT_EQ(DeviceTrackerTestAccess::Fitting(*tracker, 3), 0);
   ExpectRecovery();
+}
+
+TEST_F(SupportedPoseRecovery, ContradictionReacquisitionGlidesLikeAPrimaryHandover) {
+  tracker->SetSmoothing(.005, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ASSERT_TRUE(tracker->Output().valid);
+  const auto before = tracker->Output().worldFromImu.translation().eval();
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ASSERT_EQ(tracker->Output().state, TrackingState::Coasting);
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.calibrated = true;
+  auto previous = before;
+  for (int i = 0; i < 240; ++i) {
+    seed.time = 10.216 + i * .016;
+    const double correction = .2 + (i >= 29 ? .015 : 0) + (i >= 30 ? .015 : 0) +
+                              (i >= 46 ? .018 : 0) + (i >= 47 ? .018 : 0);
+    seed.baseFromImu.translation() = before + Eigen::Vector3d(correction, 0, 0);
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+    DeviceTrackerTestAccess::Now(*tracker, seed.time);
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const auto out = tracker->Output();
+    ASSERT_TRUE(out.valid);
+    EXPECT_EQ(out.primary, 3u);
+    const double step = (out.worldFromImu.translation() - previous).norm();
+    if (!i) { EXPECT_NEAR(step, .2 * (1 - std::exp(-.016 / .25)), 1e-6); }
+    EXPECT_LT(step, .020) << i;
+    previous = out.worldFromImu.translation();
+  }
+  EXPECT_LT((previous - seed.baseFromImu.translation()).norm(), 1e-6);
+}
+
+TEST_F(SupportedPoseRecovery, HeldSwitchStartsFromLastDisplayedPoseAcrossLongFilterGap) {
+  tracker->SetSmoothing(.005, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto before = tracker->Output().worldFromImu.translation().eval();
+  ExpectRecovery();
+  DeviceTrackerTestAccess::Now(*tracker, 10.334);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ASSERT_EQ(tracker->Output().state, TrackingState::Coasting);
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.time = 10.350;
+  seed.calibrated = true;
+  seed.baseFromImu.translation() = before + Eigen::Vector3d(.2, 0, 0);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+  DeviceTrackerTestAccess::Now(*tracker, seed.time);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ASSERT_TRUE(tracker->Output().valid);
+  EXPECT_NEAR((tracker->Output().worldFromImu.translation() - before).norm(), .2 * (1 - std::exp(-.016 / .25)), 1e-6);
+}
+
+TEST_F(SupportedPoseRecovery, DelayedLightCannotSkipTheDisplayedHold) {
+  tracker->SetSmoothing(.005, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto before = tracker->Output();
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto held = tracker->Output();
+  ASSERT_DOUBLE_EQ(held.deviceTime, 10.2);
+  EXPECT_EQ(held.filterTime, before.filterTime);
+  auto& core = DeviceTrackerTestAccess::Core(*tracker);
+  core.OnImu({10.204});
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.calibrated = true;
+  seed.baseFromImu.translation() = before.worldFromImu.translation() + Eigen::Vector3d(.03, 0, 0);
+  for (double time : {10.144, 10.152}) {
+    seed.baseFromImu.translation().x() += .03;
+    seed.time = time;
+    ASSERT_TRUE(core.SeedPose(seed));
+    DeviceTrackerTestAccess::Now(*tracker, std::max(10.204, time));
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const auto out = tracker->Output();
+    EXPECT_TRUE(out.valid);
+    EXPECT_DOUBLE_EQ(out.deviceTime, held.deviceTime);
+    EXPECT_DOUBLE_EQ(out.filterTime, time);
+    EXPECT_LT((out.worldFromImu.translation() - held.worldFromImu.translation()).norm(), .005);
+  }
+}
+
+TEST_F(SupportedPoseRecovery, EqualTimeReturnAndSubsequentOrdinaryCorrections) {
+  tracker->SetSmoothing(.005, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto held = tracker->Output();
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.calibrated = true;
+  double previous = 0;
+  for (int i = 0; i <= 318; ++i) {
+    seed.time = held.deviceTime + i * .004;
+    seed.baseFromImu.translation() = held.worldFromImu.translation();
+    seed.baseFromImu.translation().x() += .03 + (i >= 310 ? .018 : 0) + (i >= 314 ? .018 : 0);
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+    DeviceTrackerTestAccess::Now(*tracker, seed.time);
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const double x = tracker->Output().worldFromImu.translation().x() - held.worldFromImu.translation().x();
+    if (i == 0) { EXPECT_NEAR(x, 0, 1e-9); }
+    if (i == 312) previous = x;
+    if (i == 318) { EXPECT_LT(x - previous, .020); }
+  }
+}
+
+TEST_F(SupportedPoseRecovery, LargeHandoverKeepsTheConfiguredSlowGlide) {
+  tracker->SetSmoothing(.15, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto held = tracker->Output();
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.calibrated = true;
+  seed.time = 10.204;
+  seed.baseFromImu.translation() = held.worldFromImu.translation() + Eigen::Vector3d(.25, 0, 0);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+  DeviceTrackerTestAccess::Now(*tracker, seed.time);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto delta = (tracker->Output().worldFromImu.translation() - held.worldFromImu.translation()).norm();
+  EXPECT_NEAR(delta, .25 * (1 - std::exp(-.004 / .375)), 1e-6);
+}
+
+TEST_F(SupportedPoseRecovery, HeldDisplacementReleasesOnTheHandoverGlide) {
+  tracker->SetSmoothing(.005, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto held = tracker->Output();
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.calibrated = true;
+  seed.baseFromImu.translation() = held.worldFromImu.translation() + Eigen::Vector3d(.04, 0, 0);
+  DeviceTrackerTestAccess::SetHeldPose(*tracker, held.worldFromImu);
+  for (bool still : {true, false}) {
+    seed.time = still ? 10.204 : 10.208;
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+    DeviceTrackerTestAccess::Still(*tracker, still);
+    DeviceTrackerTestAccess::Now(*tracker, seed.time);
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const auto delta = (tracker->Output().worldFromImu.translation() - held.worldFromImu.translation()).norm();
+    EXPECT_NEAR(delta, still ? 0 : .04 * (1 - std::exp(-.004 / .25)), 1e-6);
+  }
+}
+
+TEST_F(SupportedPoseRecovery, LongHoldReleasesOnlyTheRemainingDisplacement) {
+  tracker->SetSmoothing(.06, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto held = tracker->Output();
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.calibrated = true;
+  DeviceTrackerTestAccess::SetHeldPose(*tracker, held.worldFromImu);
+  for (int i = 0; i <= 182; ++i) {
+    seed.time = 10.204 + .004 * i;
+    seed.baseFromImu.translation() = held.worldFromImu.translation();
+    if (i < 179) seed.baseFromImu.translation().x() += .15;
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+    DeviceTrackerTestAccess::Still(*tracker, i <= 174 || i == 179);
+    if (i == 179) DeviceTrackerTestAccess::SetHeldPose(*tracker, held.worldFromImu);
+    DeviceTrackerTestAccess::Now(*tracker, seed.time);
+    DeviceTrackerTestAccess::UpdateOutput(*tracker);
+    const auto delta = (tracker->Output().worldFromImu.translation() - held.worldFromImu.translation()).norm();
+    if (i == 178) { EXPECT_NEAR(delta, .15 * (1 - std::exp(-.016 / .25)), 1e-6); }
+    if (i >= 179) { EXPECT_NEAR(delta, 0, 1e-6); }
+  }
+}
+
+TEST_F(SupportedPoseRecovery, ObliqueReversalDoesNotOvershoot) { CheckLateRelease(0, 1); }
+TEST_F(SupportedPoseRecovery, MirroredObliqueReversalDoesNotOvershoot) { CheckLateRelease(0, -1); }
+TEST_F(SupportedPoseRecovery, ReversalCancelsOpposingOffsets) { CheckLateRelease(0); }
+TEST_F(SupportedPoseRecovery, HoldBeforeExpiryKeepsGlide) { CheckLateRelease(124); }
+TEST_F(SupportedPoseRecovery, HoldAfterExpiryKeepsGlide) { CheckLateRelease(127); }
+
+TEST_F(SupportedPoseRecovery, MovingReturnUsesPublishedHoldTime) {
+  tracker->SetSmoothing(.005, .005);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  ExpectRecovery();
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto held = tracker->Output();
+  LighthouseDirect::Seed seed;
+  seed.base = 3;
+  seed.time = 10.216;
+  seed.calibrated = true;
+  seed.velocity.x() = .5;
+  seed.baseFromImu.translation() = held.worldFromImu.translation() + Eigen::Vector3d(.054, 0, 0);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+  DeviceTrackerTestAccess::Now(*tracker, seed.time);
+  DeviceTrackerTestAccess::UpdateOutput(*tracker);
+  const auto out = tracker->Output();
+  ASSERT_TRUE(out.valid);
+  EXPECT_DOUBLE_EQ(out.velocity.x(), .5);
+  const auto motion = (.5 * (held.velocity + out.velocity) * (out.deviceTime - held.deviceTime)).eval();
+  EXPECT_NEAR((out.worldFromImu.translation() - held.worldFromImu.translation() - motion).norm(),
+              .05 * (1 - std::exp(-.016 / .25)), 1e-6);
 }
 
 TEST_F(SupportedPoseRecovery, PrimaryHandoverCannotReuseOldSupport) {

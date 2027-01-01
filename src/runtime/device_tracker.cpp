@@ -1059,7 +1059,6 @@ void DeviceTracker::CheckHealth() {
       }
       ResetFilter();
       switchedAt_ = Now();
-      handedOverAt_ = Now();
       if (seed) {
         seed->carry = &*carry_;
         seed->calibrated = carry_->updateCount > 200;
@@ -1227,12 +1226,22 @@ void DeviceTracker::UpdateOutput() {
     output_.velocity.setZero();
     output_.angularVelocity.setZero();
     output_.acceleration.setZero();
-    lastSmoothAt_ = Now();  // the glide afterwards starts from this held pose, not the gap
+    // Resume from the stationary pose the host saw, even across a long filter gap.
+    output_.deviceTime = lastSmoothAt_ = Now();
+    lastRaw_ = output_;
+    handoverHold_ = false;
+    offsetP_.setZero();
+    offsetQ_.setIdentity();
+    handoverP_.setZero();
+    handoverQ_.setIdentity();
     return;
   }
+  const bool returning = switchedAt_ && output_.state == TrackingState::Coasting;
   if (raw.valid) switchedAt_.reset();
   if (!smoothOutput_ || !raw.valid) {
     haveSmooth_ = false;
+    handoverHold_ = false;
+    handedOverAt_ = -1e9;
     coastAnchor_.reset();
     if (raw.valid) EndHoldDark("light back");
     if (!raw.valid) {
@@ -1257,6 +1266,7 @@ void DeviceTracker::UpdateOutput() {
     }
     return;
   }
+  constexpr double kMicroJumpP = 1e-5, kMicroJumpQ = 5e-6;
   constexpr double kCoastTau = 0.12, kCoastAfter = 0.06, kHandoverGlide = 0.25, kHandoverGlideFor = 0.5;
   const Eigen::Vector3d p = raw.worldFromImu.translation();
   const Eigen::Quaterniond q(raw.worldFromImu.rotation());
@@ -1264,6 +1274,8 @@ void DeviceTracker::UpdateOutput() {
     haveSmooth_ = true;
     offsetP_.setZero();
     offsetQ_.setIdentity();
+    handoverP_.setZero();
+    handoverQ_.setIdentity();
     if (darkPose_) {  // light back after a covered hold: glide from the held pose as shown
       offsetP_ = output_.worldFromImu.translation() - p;
       offsetQ_ = (Eigen::Quaterniond(output_.worldFromImu.rotation()) * q.conjugate()).normalized();
@@ -1276,8 +1288,20 @@ void DeviceTracker::UpdateOutput() {
       EndHoldDark(text);
     }
   } else {
+    // A reset after contradictory light can change primary just like a seeded handover.
+    if (raw.primary != lastRaw_.primary) {
+      handedOverAt_ = Now();
+      handoverP_ += offsetP_;
+      handoverQ_ = handoverQ_ * offsetQ_;
+      offsetP_.setZero();
+      offsetQ_.setIdentity();
+    }
+    // A delayed bootstrap may predate the displayed hold. Retain filterTime for freshness.
+    const bool delayed = (returning || Now() - handedOverAt_ < kHandoverGlideFor) && Now() >= lastSmoothAt_ &&
+                         raw.deviceTime <= lastRaw_.deviceTime && lastRaw_.deviceTime - raw.deviceTime < 0.25;
+    if (delayed) raw.deviceTime = lastRaw_.deviceTime;
     const double dt = raw.deviceTime - lastRaw_.deviceTime;
-    if (dt > 0 && dt < 0.25) {
+    if (delayed || (dt > 0 && dt < 0.25)) {
       // Where the last raw pose was heading; what it can't explain is a jump. The mean of
       // the two velocities, so acceleration within the step (a head starting to turn)
       // reads as motion rather than as a jump.
@@ -1292,26 +1316,40 @@ void DeviceTracker::UpdateOutput() {
       // held still: 79 steps/s, median 0.05 mm, max 0.42 mm, all under the 2 mm that
       // used to be needed to glide). Moving, only clear jumps (2 mm, 0.5 deg), as
       // before: small corrections hide in the motion there, and nothing should trail.
-      constexpr double kJumpP = 0.002, kJumpQ = 0.0087, kMicroJumpP = 1e-5, kMicroJumpQ = 5e-6;
+      constexpr double kJumpP = 0.002, kJumpQ = 0.0087;
       auto ramp = [](double x, double lo, double hi) { return std::clamp((x - lo) / (hi - lo), 0.0, 1.0); };
       const double fast = std::max(ramp(raw.velocity.norm(), 0.05, 0.3), ramp(raw.angularVelocity.norm(), 0.15, 1.0));
       const double threshP = imuDisabled_ ? kMicroJumpP : (kMicroJumpP + (kJumpP - kMicroJumpP) * fast);
       const double threshQ = imuDisabled_ ? kMicroJumpQ : (kMicroJumpQ + (kJumpQ - kMicroJumpQ) * fast);
-      if (jumpP.norm() > threshP) offsetP_ -= jumpP;
-      if (Eigen::AngleAxisd(jumpQ).angle() > threshQ)
-        offsetQ_ = offsetQ_ * jumpQ.conjugate();
-      // Corrections over 10 cm glide 2.5x slower (they were jumps of a wrong pose).
-      double tauP = offsetP_.norm() > 0.1 ? 2.5 * smoothPosition_ : smoothPosition_;
-      double tauQ = smoothRotation_;
-      // After a switch of primary base the new base's light moves the pose by what the filter's own view of that
-      // base, refined from this device's light, disagrees with the room's (a Beyond in a 4-base room: 12-45 mm).
-      // That glides, slowly and whatever the smoothing setting: at 5 ms each switch was a snap of the view, at 60 ms
-      // still a wobble (worst kick per switch 2.6 mm median), at 0.25 s 0.9 mm, under the frame-to-frame motion.
-      // Holding the filter to the room instead, to avoid the disagreement, made tracking worse everywhere else.
-      if (Now() - handedOverAt_ < kHandoverGlideFor) {
-        tauP = std::max(tauP, kHandoverGlide);
-        tauQ = std::max(tauQ, kHandoverGlide);
+      // Keep handover corrections separate so their remaining offset decays at
+      // the same rate after the switch window, without slowing new corrections.
+      const bool switching = Now() - handedOverAt_ < kHandoverGlideFor;
+      auto& dp = switching ? handoverP_ : offsetP_;
+      auto& dq = switching ? handoverQ_ : offsetQ_;
+      if (jumpP.norm() > threshP) dp -= jumpP;
+      if (Eigen::AngleAxisd(jumpQ).angle() > threshQ) dq = dq * jumpQ.conjugate();
+      // Opposing offsets must decay along the net correction, including an oblique reversal.
+      const auto fastShare = [](const Eigen::Vector3d& total, const Eigen::Vector3d& ordinary) {
+        const double norm2 = total.squaredNorm();
+        return norm2 > 0 ? std::clamp(total.dot(ordinary) / norm2, 0., 1.) : 0.;
+      };
+      if (!switching && handoverP_.dot(offsetP_) < 0) {
+        const Eigen::Vector3d total = handoverP_ + offsetP_;
+        offsetP_ = fastShare(total, offsetP_) * total;
+        handoverP_ = total - offsetP_;
       }
+      if (!switching && handoverQ_.w() * offsetQ_.w() * handoverQ_.vec().dot(offsetQ_.vec()) < 0) {
+        const Eigen::Quaterniond total = (handoverQ_ * offsetQ_).normalized();
+        const Eigen::AngleAxisd net(total), ordinary(offsetQ_);
+        const double share = fastShare(net.angle() * net.axis(), ordinary.angle() * ordinary.axis());
+        offsetQ_ = Eigen::Quaterniond::Identity().slerp(share, total);
+        handoverQ_ = total * offsetQ_.conjugate();
+      }
+      const auto positionTau = [&](const Eigen::Vector3d& offset) {
+        return offset.norm() > .1 ? 2.5 * smoothPosition_ : smoothPosition_;
+      };
+      const double tauP = positionTau(offsetP_);
+      const double tauQ = smoothRotation_;
       // The glide runs on output time: dt is filter time, and across a reacquire it
       // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
       // (vrchat-01: an 18 cm step).
@@ -1320,22 +1358,47 @@ void DeviceTracker::UpdateOutput() {
       const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
       offsetP_ *= keepP;
       offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
+      handoverP_ *= std::exp(-step / std::max(kHandoverGlide, positionTau(handoverP_)));
+      handoverQ_ = Eigen::Quaterniond::Identity().slerp(std::exp(-step / std::max(kHandoverGlide, tauQ)), handoverQ_);
     } else if (dt >= 0.25 || dt < -0.25) {
       offsetP_.setZero();
       offsetQ_.setIdentity();
+      handoverP_.setZero();
+      handoverQ_.setIdentity();
     }
   }
   lastRaw_ = raw;
   lastSmoothAt_ = Now();
   TrackerOutput out = raw;
-  Eigen::Vector3d outP = p + offsetP_;
-  Eigen::Quaterniond outQ = (offsetQ_ * q).normalized();
+  Eigen::Vector3d outP = p + offsetP_ + handoverP_;
+  Eigen::Quaterniond outQ = (handoverQ_ * offsetQ_ * q).normalized();
+  // A hold replaces the displayed offset. Release it on the same glide as light corrections.
+  const bool switching = handoverHold_ || Now() - handedOverAt_ < kHandoverGlideFor ||
+                         handoverP_.norm() > kMicroJumpP || handoverQ_.vec().norm() > .5 * kMicroJumpQ;
+  handoverHold_ = false;
+  const auto holdPosition = [&](const Eigen::Vector3d& shown) {
+    handoverHold_ = switching;
+    if (switching) {
+      handoverP_ = shown - p;
+      offsetP_.setZero();
+    } else {
+      handoverP_.setZero();
+      offsetP_ = shown - p;
+    }
+  };
   // Still: the pose it came to rest at, whatever few-sensor optics (one base, a side
   // on the sheet) make of it meanwhile (live: 21 cm of depth drift on a bed).
   if (still_ && holdStill_ && allowHold_) {
     if (!heldPose_) heldPose_ = Eigen::Isometry3d(Eigen::Translation3d(outP) * outQ);
-    offsetP_ = heldPose_->translation() - p;  // moving off glides from here
-    offsetQ_ = (Eigen::Quaterniond(heldPose_->rotation()) * q.conjugate()).normalized();
+    holdPosition(heldPose_->translation());
+    const auto rotation = (Eigen::Quaterniond(heldPose_->rotation()) * q.conjugate()).normalized();
+    if (switching) {
+      handoverQ_ = rotation;
+      offsetQ_.setIdentity();
+    } else {
+      handoverQ_.setIdentity();
+      offsetQ_ = rotation;
+    }
     out.worldFromImu = *heldPose_;
     out.velocity.setZero();
     out.angularVelocity.setZero();
@@ -1359,7 +1422,7 @@ void DeviceTracker::UpdateOutput() {
     outP = coastAnchor_->position + coastAnchor_->velocity * kCoastTau * (1 - decay);
     out.velocity = coastAnchor_->velocity * decay;
     out.acceleration.setZero();
-    offsetP_ = outP - p;  // so light coming back glides from here
+    holdPosition(outP);
   } else {
     coastAnchor_.reset();
   }
