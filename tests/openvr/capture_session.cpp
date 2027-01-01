@@ -47,6 +47,7 @@ class CaptureSession final : public DriverSession {
     writer_.WriteReport(1, 0, true, reinterpret_cast<const uint8_t*>(text.data()), text.size());
   }
   int stopped_ = 0;
+  bool headReported_ = false;
   mutable int snapshots_ = 0;
   bool enabled_ = true, imuDisabled_ = false, hold_ = true;
 
@@ -60,6 +61,12 @@ class CaptureSession final : public DriverSession {
   void Stop() override {}
   bool Running() const override { return true; }
   bool Finished() const override { return false; }
+  void SetHostHead(const std::optional<Pose>& head) override {
+    if (head && !headReported_ && std::getenv("LH_TEST_STARTS")) {
+      std::ofstream(std::string(std::getenv("LH_TEST_STARTS")) + ".heads", std::ios::app) << head->position[0] << '\n';
+      headReported_ = true;
+    }
+  }
   double HostNow() const override {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
