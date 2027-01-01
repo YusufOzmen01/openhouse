@@ -662,10 +662,16 @@ RoomSolveInput KeyframeStore::TakeInput() {
   in.fresh = 0;
   for (auto& entry : entries_) {
     in.keyframes.push_back(entry.keyframe);
-    if (entry.fresh) ++in.fresh;
-    entry.fresh = false;
+    entry.state = entry.state == State::Fresh ? State::Submitted : State::Old;
+    if (entry.state == State::Submitted) ++in.fresh;
   }
   return in;
+}
+
+void KeyframeStore::RetrySubmitted() {
+  // Only one solve runs at a time. Its surviving submissions precede any later arrivals.
+  for (auto& entry : entries_)
+    if (entry.state == State::Submitted) entry.state = State::Fresh;
 }
 
 }  // namespace lh::runtime

@@ -1985,8 +1985,12 @@ void SessionImpl::TakeContradictions(const DeviceId& id, Device& d) {
   }
 }
 
+static void DropRelearned(RoomMap& room, KeyframeStore& store) {
+  for (uint32_t base : room.TakeRelearned()) store.DropBase(base);
+}
+
 void SessionImpl::TakeKeyframes(Device& d) {
-  for (uint32_t base : room_.TakeRelearned()) keyframes_.DropBase(base);
+  DropRelearned(room_, keyframes_);
   for (auto& k : d.tracker->TakeKeyframes()) {
     if (room_.Conflicted(k->primary) ||
         std::any_of(k->samples.begin(), k->samples.end(), [&](const auto& entry) { return room_.Conflicted(entry.first); }))
@@ -2230,6 +2234,14 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
   return bumped;
 }
 
+bool AcceptRoomSolve(RoomMap& room, KeyframeStore& store, uint64_t bumps) {
+  if (bumps == room.Bumps()) return true;
+  // A bump can precede the next device update that normally drops its stale views.
+  DropRelearned(room, store);
+  store.RetrySubmitted();
+  return false;
+}
+
 void SessionImpl::SolverMain() {
   std::unique_lock lock(mutex_);
   while (!stop_) {
@@ -2243,10 +2255,8 @@ void SessionImpl::SolverMain() {
     lock.unlock();
     const RoomSolveOutput out = SolveRoom(input);
     lock.lock();
-    // A reset meanwhile: solved against the old room. A base bumped meanwhile: solved from
-    // keyframes before the knock, it would re-place the base where it was and end the
-    // relearn. The next solve, from the fresh keyframes, is soon.
-    if (resets == roomResets_ && bumps == room_.Bumps()) ApplySolve(out);
+    if (resets != roomResets_) continue;
+    if (AcceptRoomSolve(room_, keyframes_, bumps)) ApplySolve(out);
   }
 }
 

@@ -2423,6 +2423,49 @@ namespace {
 using namespace lh;
 using namespace lh::runtime;
 
+TEST(SessionRoom, BumpDuringSolveRetriesOnlySurvivingSubmissions) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0., 0.}, 1e-6));
+  for (uint32_t base : {2u, 3u}) {
+    room.OnBaseSeen(Config(base), {});
+    room.ApplySolved(base, Pose(base, 0, -3, 0), 1e-6, 1e-7, 150, 1e-4);
+  }
+  KeyframeStore store;
+  auto add = [&](uint32_t other) {
+    auto view = std::make_shared<Keyframe>();
+    view->primary = 1;
+    view->samples[other] = {};
+    EXPECT_TRUE(store.Add(view, std::nullopt));
+    return view;
+  };
+  const auto old = add(2);
+  EXPECT_EQ(store.TakeInput().fresh, 1);
+  const auto good = add(2);
+  add(3);
+  const auto bumps = room.Bumps();
+  const auto input = store.TakeInput();
+  ASSERT_EQ(input.fresh, 2);
+  room.Bump(3, "station turned during solve");
+  EXPECT_FALSE(AcceptRoomSolve(room, store, bumps));
+  ASSERT_TRUE(store.HasFresh());
+  const auto retry = store.TakeInput();
+  ASSERT_EQ(retry.keyframes.size(), 2u);
+  EXPECT_EQ(retry.keyframes.front(), old);
+  EXPECT_EQ(retry.keyframes.back(), good);
+  EXPECT_EQ(retry.fresh, 1);
+  EXPECT_TRUE(AcceptRoomSolve(room, store, room.Bumps()));
+  EXPECT_FALSE(store.HasFresh());
+
+  add(2);
+  const auto before = room.Bumps();
+  EXPECT_EQ(store.TakeInput().fresh, 1);
+  room.Bump(2, "all views affected");
+  EXPECT_FALSE(AcceptRoomSolve(room, store, before));
+  EXPECT_FALSE(store.HasFresh());
+  EXPECT_EQ(store.Size(), 0u);
+}
+
 TEST(KeyframeStore, DroppingAStationNeverMakesAnOldViewFresh) {
   KeyframeStore store(3);
   auto add = [&](uint32_t primary, uint32_t other) {
