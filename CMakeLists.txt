@@ -659,6 +659,12 @@ if(LH_BUILD_TESTS)
   endif()
   target_link_libraries(lh_runtime_tests PRIVATE lh lh_tracking Eigen3::Eigen nlohmann_json::nlohmann_json GTest::gtest_main)
   add_test(NAME runtime COMMAND lh_runtime_tests)
+  if(TARGET lhtool AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME replay_discovery COMMAND ${CMAKE_COMMAND}
+      -DLHTOOL=$<TARGET_FILE:lhtool>
+      -DCAPTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/replay_discovery.cmake)
+  endif()
   # Doorman air codec: every frame of the bundled LH2 capture, batched as the radio does at 8 devices,
   # must come back exactly (doorman/test, ai/doorman/testing.md). Built as C++: the codec headers are
   # plain C that compiles either way.

@@ -105,7 +105,8 @@ inline std::string SteamRoot() {
   return (dir.empty() ? "C:/Program Files (x86)" : dir) + "/Steam";
 #else
   const auto modern = Home() + "/.local/share/Steam";
-  if (std::filesystem::exists(FsPath(modern))) return modern;
+  std::error_code ec;
+  if (std::filesystem::exists(FsPath(modern), ec)) return modern;
   return Home() + "/.steam/steam";
 #endif
 }
@@ -156,8 +157,7 @@ inline std::vector<std::string> JsonStringList(const std::string& text, const st
   return out;
 }
 inline std::string SteamVRFromOpenVRPaths() {
-  std::ifstream in(FsPath(OpenVRPathsFile()), std::ios::binary);
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const auto text = ReadDiscoveryFile(FsPath(OpenVRPathsFile())).value_or("");
   std::error_code ec;
   for (const auto& dir : JsonStringList(text, "runtime"))
     if (std::filesystem::exists(FsPath(dir) / "drivers/lighthouse", ec)) return dir;
@@ -208,8 +208,7 @@ inline std::string SteamVRFromLibraryFoldersText(const std::string& text) {
   return {};
 }
 inline std::string SteamVRFromLibraryFolders() {
-  std::ifstream in(SteamRoot() + "/steamapps/libraryfolders.vdf", std::ios::binary);
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const auto text = ReadDiscoveryFile(FsPath(SteamRoot()) / "steamapps/libraryfolders.vdf").value_or("");
   return SteamVRFromLibraryFoldersText(text);
 }
 inline std::string SteamVRDirectory() {
@@ -225,7 +224,8 @@ inline std::string SteamVRDirectory() {
     if (n && n < std::size(buffer)) {
       auto dir = std::filesystem::path(buffer).parent_path();
       for (int i = 0; i < 4; ++i) dir = dir.parent_path();
-      if (std::filesystem::exists(dir / "drivers/indexcontroller/resources")) return PathUtf8(dir);
+      std::error_code ec;
+      if (std::filesystem::exists(dir / "drivers/indexcontroller/resources", ec)) return PathUtf8(dir);
     }
   }
 #endif
