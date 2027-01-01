@@ -98,6 +98,8 @@ int main(int argc, char** argv) {
         "the driver is still loaded after Cleanup and FreeLibrary");
 #endif
 
+  // Other captures exercise the telemetry protocol without the fixture-specific controller assertions.
+  if (argc > 4 && std::string(argv[4]) == "--telemetry") return failures ? 1 : 0;
   std::lock_guard lock(g.mutex);
   std::printf("devices accepted %zu, declined %d\n", g.devices.size(), g.declined);
   const Recorded::Dev* controller = nullptr;

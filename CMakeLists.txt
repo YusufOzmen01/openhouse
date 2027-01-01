@@ -628,6 +628,11 @@ if(LH_BUILD_TESTS)
     add_dependencies(lh_openvr_host_test driver_lighthouse)
     add_test(NAME openvr_driver COMMAND lh_openvr_host_test $<TARGET_FILE:driver_lighthouse>
       ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw 14)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+      add_test(NAME openvr_replay_reports COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/replay_reports.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:driver_lighthouse>)
+      set_tests_properties(openvr_replay_reports PROPERTIES TIMEOUT 30)
+    endif()
   endif()
   add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp)
   target_include_directories(lh_runtime_tests PRIVATE src tests)
