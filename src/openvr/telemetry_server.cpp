@@ -64,7 +64,8 @@ bool TelemetryServer::Start(int port, std::string host, std::string* error) {
   if (thread_.joinable() || port <= 0) return false;
   listener_ = net::ListenLoopback(port, error);
   if (listener_ == net::kInvalid) return false;
-  host_ = std::move(host);
+  hello_ = json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "openhouse"},
+                {"version", lh::kVersion}, {"host", host}, {"pid", int(LH_GETPID())}}.dump() + "\n";
   stop_ = false;
   thread_ = std::thread([this] { Main(); });
   return true;
@@ -77,6 +78,10 @@ void TelemetryServer::Stop() {
   std::lock_guard lock(mutex_);
   for (auto& c : clients_) net::Close(c.socket);
   clients_.clear();
+  commands_.clear();
+  backlog_.clear();
+  backlogBytes_ = 0;
+  settings_ = "{}";
   net::Close(listener_);
   listener_ = net::kInvalid;
 }
@@ -90,20 +95,25 @@ void TelemetryServer::Broadcast(const std::string& line) {
 }
 
 void TelemetryServer::Log(double time, LogLevel level, const std::string& serial, const std::string& text) {
-  if (!thread_.joinable()) return;
+  if (stop_) return;
   const std::string line =
       json{{"type", "log"}, {"t", time}, {"level", LogLevelName(level)}, {"serial", serial}, {"text", text}}.dump(
           -1, ' ', false, json::error_handler_t::replace) + "\n";
   std::lock_guard lock(mutex_);
+  if (stop_) return;
   backlog_.push_back(line);
-  while (backlog_.size() > kBacklog) backlog_.pop_front();
+  backlogBytes_ += line.size();
+  while (!backlog_.empty() && (backlog_.size() > kBacklog || hello_.size() + backlogBytes_ > kMaxQueued)) {
+    backlogBytes_ -= backlog_.front().size();
+    backlog_.pop_front();
+  }
   Broadcast(line);
 }
 
 void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                                    const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
                                    const std::vector<DoormanRepeaterStatus>& doormanDongles) {
-  if (!thread_.joinable()) return;
+  if (stop_) return;
   {
     std::lock_guard lock(mutex_);
     if (clients_.empty()) return;  // nobody watching: skip the work
@@ -231,8 +241,7 @@ void TelemetryServer::Main() {
     {
       std::unique_lock lock(mutex_);
       for (net::Socket s; (s = net::Accept(listener_)) != net::kInvalid;) {
-        Client c{s, json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "openhouse"}, {"version", lh::kVersion}, {"host", host_},
-                         {"pid", int(LH_GETPID())}}.dump() + "\n"};
+        Client c{s, hello_};
         for (const auto& line : backlog_) c.out += line;
         c.id = nextClient_++;
         clients_.push_back(std::move(c));
@@ -254,8 +263,11 @@ void TelemetryServer::Main() {
           it->in.append(chunk, size_t(n));
         }
         size_t start = 0;
-        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1)
-          if (commands_.size() < kMaxPending) commands_.push_back({it->id, it->in.substr(start, nl - start)});
+        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1) {
+          // A client waiting for a reply must see a disconnect if we cannot accept the command.
+          if (nl - start > kMaxCommand || commands_.size() == kMaxPending) { drop = true; break; }
+          commands_.push_back({it->id, it->in.substr(start, nl - start)});
+        }
         it->in.erase(0, start);
         if (it->in.size() > kMaxCommand) drop = true;
         if (drop) { net::Close(it->socket); it = clients_.erase(it); }
