@@ -1383,8 +1383,7 @@ void DeviceTracker::UpdateOutput() {
         return (slowdown - (slowdown - 1.) * gap / blend) * smoothPosition_;
       };
       const double length = offsetP_.norm();
-      const double blend = std::min(width, transferP_);
-      const double tauP = positionTau(length, blend);
+      const double tauP = positionTau(length, std::min(width, transferP_));
       const double tauQ = smoothRotation_;
       // The glide runs on output time: dt is filter time, and across a reacquire it
       // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
@@ -1396,8 +1395,8 @@ void DeviceTracker::UpdateOutput() {
       offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
       const double glideP = std::exp(-step / std::max(kHandoverGlide, positionTau(pending, width)));
       const double glideQ = std::exp(-step / std::max(kHandoverGlide, tauQ));
-      // Retire the allowance once the residual reaches ordinary smoothing.
-      if (large - length * keepP >= std::min(blend, pending * glideP)) transferP_ = 0;
+      // At large / slowdown this cap equals the widest blend. Below it, fade with the offset.
+      transferP_ = std::min(transferP_, (slowdown - 1.) * length * keepP);
       glidedP_ += (1. - glideP) * pending;
       if (handoverQ_.vec().squaredNorm() > 0) glidedQ_ += (1. - glideQ) * Eigen::AngleAxisd(handoverQ_).angle();
       handoverP_ *= glideP;
