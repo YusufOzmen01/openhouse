@@ -2058,6 +2058,65 @@ TEST_F(SupportedPoseRecovery, RotatedIndependentCorrectionsWithSmoothing) {
   CheckIndependentCorrections(.04, .06, Eigen::Vector3d(1, 0, -1).normalized(), Eigen::Vector3d(1, 0, 1).normalized());
 }
 
+TEST_F(SupportedPoseRecovery, LateMixedCorrectionIsContinuous) {
+  using V = Eigen::Vector3d;
+  for (bool rotated : {false, true}) for (bool smooth : {false, true}) {
+    const V axis = rotated ? V(2, 3, -5).normalized() : V(1, 0, 0);
+    const V lateral = rotated ? V(1, 1, 1).normalized() : V(0, 1, 0);
+    for (double edge : {-2., -1., 1., 2.}) {
+      V previousP = V::Zero(), previousQ = V::Zero();
+      for (double delta : {-.0001, 0., .0001}) {
+        const double k = edge + delta;
+        SCOPED_TRACE(testing::Message() << "rotated=" << rotated << " smooth=" << smooth << " k=" << k);
+        tracker = std::make_unique<DeviceTracker>("synthetic", model, &room);
+        Seed();
+        tracker->SetSmoothing(smooth ? .04 : 0., smooth ? .06 : 0.);
+        DeviceTrackerTestAccess::UpdateOutput(*tracker);
+        ExpectRecovery();
+        DeviceTrackerTestAccess::UpdateOutput(*tracker);
+        const auto held = tracker->Output().worldFromImu;
+        LighthouseDirect::Seed seed;
+        seed.base = 3;
+        seed.calibrated = true;
+        auto update = [&](int ms) {
+          seed.time = 10.204 + .001 * ms;
+          ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+          DeviceTrackerTestAccess::Now(*tracker, seed.time);
+          DeviceTrackerTestAccess::UpdateOutput(*tracker);
+          ASSERT_TRUE(tracker->Output().valid);
+          ASSERT_EQ(tracker->Output().primary, 3u);
+        };
+        // Start the correction late so more is pending than shown at 500 ms.
+        seed.baseFromImu = held;
+        update(0);
+        update(200);
+        update(396);
+        seed.baseFromImu.translation() += .018 * axis;
+        seed.baseFromImu.linear() = Eigen::AngleAxisd(.018, axis) * held.linear();
+        update(400);
+        update(500);
+        const auto before = tracker->Output().worldFromImu;
+        seed.baseFromImu.translation() += .018 * lateral + k * 1e-5 * axis;
+        const V jump = .018 * lateral + k * 5e-6 * axis;
+        seed.baseFromImu.linear() = Eigen::AngleAxisd(jump.norm(), jump.normalized()) * seed.baseFromImu.linear();
+        update(504);
+        const auto& out = tracker->Output().worldFromImu;
+        const V p = out.translation() - before.translation();
+        const Eigen::AngleAxisd turn(out.linear() * before.linear().transpose());
+        const V q = turn.angle() * turn.axis();
+        if (delta >= 0) {
+          EXPECT_NEAR(axis.dot(p - previousP), 0., 1e-7);
+          EXPECT_NEAR(axis.dot(q - previousQ), 0., 1e-7);
+          EXPECT_NEAR(lateral.dot(p - previousP), 0., 1e-5);
+          EXPECT_NEAR(lateral.dot(q - previousQ), 0., 1e-5);
+        }
+        previousP = p;
+        previousQ = q;
+      }
+    }
+  }
+}
+
 TEST_F(SupportedPoseRecovery, ZeroSmoothingGlidesOnlyTheHandover) {
   tracker->SetSmoothing(0, 0);
   DeviceTrackerTestAccess::UpdateOutput(*tracker);

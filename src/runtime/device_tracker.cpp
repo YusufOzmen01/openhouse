@@ -1338,16 +1338,18 @@ void DeviceTracker::UpdateOutput() {
       if (correctP) dp -= jumpP;
       if (correctQ) dq = dq * jumpQ.conjugate();
       // Cancel only the opposing projection along the glide, in metres or rotation vectors.
-      const auto remaining = [](Eigen::Vector3d glide, const Eigen::Vector3d& ordinary,
-                                double shown, double resolution) {
+      const auto remaining = [&ramp](Eigen::Vector3d glide, const Eigen::Vector3d& ordinary,
+                                     double shown, double resolution) {
         const double length = glide.norm();
         const double along = glide.dot(ordinary) / length;
-        if (std::abs(along) <= resolution) return glide;
+        // A barely resolved projection must not switch the entire lateral correction.
+        const double weight = ramp(std::abs(along), resolution, 2 * resolution);
+        if (weight == 0) return glide;
         // A late jump can leave more pending than shown. For an oblique turn, limit
         // the fast lateral share to the same shown/pending ratio to avoid overshoot.
         const Eigen::Vector3d lateral = ordinary - (along / length) * glide;
-        glide *= std::clamp(1. + along / length, 0., 1.);
-        glide += std::max(0., 1. - shown / length) * lateral;
+        glide *= 1. + weight * std::clamp(along / length, -1., 0.);
+        glide += weight * std::max(0., 1. - shown / length) * lateral;
         return glide;
       };
       if (!switching && correctP && handoverP_.squaredNorm() > 0) {
