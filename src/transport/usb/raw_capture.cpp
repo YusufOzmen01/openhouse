@@ -1,17 +1,18 @@
 #include "raw_capture.hpp"
+#include "common/raw_capture_format.hpp"
+#include "platform/platform.hpp"
 
 #include <zlib.h>
 
 #include <algorithm>
-#include <cmath>
-#include <cstring>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 
 namespace lh::usb {
 namespace {
-constexpr char kMagic[8] = {'L', 'H', 'R', 'A', 'W', '0', '0', '1'};
+using raw::kMagic;
 
 gzFile OpenGz(const std::string& path, const char* mode) {
 #ifdef _WIN32
@@ -28,13 +29,8 @@ void AppendString(std::string& out, const std::string& s) {
   out += s;
 }
 
-template <typename T>
-bool R(gzFile f, T& v) { return gzread(f, &v, sizeof v) == int(sizeof v); }
-bool RS(gzFile f, std::string& s) {
-  uint32_t n;
-  if (!R(f, n) || n > (64u << 20)) return false;
-  s.resize(n);
-  return n == 0 || gzread(f, s.data(), n) == int(n);
+auto ReadBytes(gzFile f) {
+  return [f](void* data, unsigned n) { return gzread(f, data, n) == int(n); };
 }
 
 std::string EndpointRecord(const EndpointInfo& e) {
@@ -71,8 +67,9 @@ struct RawCaptureWriter::Segment {
       z.avail_out = uInt(room);
       const int r = deflate(&z, flush);
       out.resize(at + room - z.avail_out);
-      if (r == Z_STREAM_ERROR) { deflateEnd(&z); ok = false; return; }
-      if (flush == Z_FINISH ? r == Z_STREAM_END : z.avail_out != 0) break;
+      if (r == Z_STREAM_END) break;
+      if (r != Z_OK) { deflateEnd(&z); ok = false; return; }
+      if (flush == Z_NO_FLUSH && !z.avail_in) break;
     } while (true);
   }
   void Put(const void* data, size_t n) { Deflate(data, n, Z_NO_FLUSH); }
@@ -120,18 +117,31 @@ void RawCaptureWriter::Run() {
   }
 }
 
-void RawCaptureWriter::Drain() {
+bool RawCaptureWriter::Drain(double timeout) {
   std::unique_lock l(queueMutex_);
-  drainedCv_.wait(l, [&, until = queued_] { return written_ >= until; });
+  const auto done = [this, until = queued_] { return written_ >= until; };
+  if (timeout >= 0) return drainedCv_.wait_for(l, std::chrono::duration<double>(timeout), done);
+  drainedCv_.wait(l, done);
+  return true;
 }
 
 void RawCaptureWriter::Apply(Item& item) {
-  if (item.request) {
+  if (item.kind == Item::Request) {
     CloseFile();
-    if (!item.path.empty() && !OpenFile(item.path)) openFailed_ = true;
+    if (item.path.empty()) return;
+    if (!OpenFile(item.path)) { openFailed_ = true; return; }
+    // As for a recent segment, include earlier USB and Doorman attachments in queue order.
+    for (const auto& [ep, e] : endpoints_) {
+      const auto record = EndpointRecord(e);
+      Put(*main_, record.data(), record.size());
+    }
     return;
   }
-  if (item.endpoint) {
+  if (item.kind == Item::Detach) {
+    endpoints_.erase(item.e.ep);
+    return;
+  }
+  if (item.kind == Item::Attach) {
     endpoints_[item.e.ep] = item.e;
     const std::string r = EndpointRecord(item.e);
     if (main_) Put(*main_, r.data(), r.size());
@@ -140,7 +150,13 @@ void RawCaptureWriter::Apply(Item& item) {
   }
   if (!main_ && recentSeconds_ <= 0) return;
   const double t = item.hostTime;
-  if (recentSeconds_ > 0 && (!recent_ || t - recentStart_ >= recentSeconds_ || t < recentStart_)) Rotate(t);
+  // Sensors in one batch carry different latency corrections. Only a larger rewind starts a new clock epoch.
+  if (recentSeconds_ > 0 && (!recent_ || t - recentStart_ >= recentSeconds_ || t < recentStart_ - 0.1)) Rotate(t);
+  if (item.kind == Item::Gap) {
+    if (main_) failed_ = true;
+    if (recent_) incompleteSegments_ = recentKeep_;
+    return;
+  }
   if (main_) Put(*main_, item.record.data(), item.record.size());
   if (recent_) recent_->Put(item.record.data(), item.record.size());
 }
@@ -158,7 +174,9 @@ void RawCaptureWriter::Put(File& f, const void* data, size_t n) {
 bool RawCaptureWriter::Open(const std::string& path) {
   Close();
   std::lock_guard lock(mutex_);
-  return OpenFile(path);
+  const bool ok = OpenFile(path);
+  recording_ = ok;
+  return ok;
 }
 
 bool RawCaptureWriter::OpenFile(const std::string& path) {
@@ -170,7 +188,6 @@ bool RawCaptureWriter::OpenFile(const std::string& path) {
   Put(*f, kMagic, 8);
   if (failed_) return false;
   main_ = std::move(f);
-  active_ = true;
   return true;
 }
 
@@ -178,32 +195,32 @@ void RawCaptureWriter::Close() {
   Drain();
   std::lock_guard lock(mutex_);
   CloseFile();
+  recording_ = false;
 }
 
 void RawCaptureWriter::CloseFile() {
   if (main_ && main_->gz && gzclose(gzFile(main_->gz)) != Z_OK) failed_ = true;
   if (main_) main_->gz = nullptr;
   main_.reset();
-  active_ = recentSeconds_ > 0;
 }
 
 void RawCaptureWriter::Request(const std::string& path) {
   Item item;
-  item.request = true;
+  item.kind = Item::Request;
   item.path = path;
   {
     std::lock_guard l(queueMutex_);
     queue_.push_back(std::move(item));
     ++queued_;
+    recording_ = !path.empty();
   }
-  if (!path.empty()) active_ = true;   // what comes until the file is open is for it
   queueCv_.notify_one();
 }
 
 // Endpoints are always queued (kept for the recent segments and a file opened later), never dropped.
 void RawCaptureWriter::WriteEndpoint(const EndpointInfo& e) {
   Item item;
-  item.endpoint = true;
+  item.kind = Item::Attach;
   item.e = e;
   {
     std::lock_guard l(queueMutex_);
@@ -213,8 +230,21 @@ void RawCaptureWriter::WriteEndpoint(const EndpointInfo& e) {
   queueCv_.notify_one();
 }
 
+void RawCaptureWriter::RemoveEndpoints(std::initializer_list<uint16_t> eps) {
+  {
+    std::lock_guard l(queueMutex_);
+    for (auto ep : eps) {
+      auto& item = queue_.emplace_back();
+      item.kind = Item::Detach;
+      item.e.ep = ep;
+      ++queued_;
+    }
+  }
+  queueCv_.notify_one();
+}
+
 void RawCaptureWriter::WriteReport(double hostTime, uint16_t ep, bool last, const uint8_t* data, size_t len) {
-  if (!active_) return;
+  if (!recording_ && !keepRecent_) return;
   if (len > std::numeric_limits<uint16_t>::max()) { failed_ = true; return; }
   Item item;
   item.hostTime = hostTime;
@@ -225,9 +255,16 @@ void RawCaptureWriter::WriteReport(double hostTime, uint16_t ep, bool last, cons
   r.append(reinterpret_cast<const char*>(data), len);
   {
     std::lock_guard l(queueMutex_);
-    if (queuedBytes_ + r.size() > kMaxQueued) return;  // the writer is that far behind: a hole, not a stall
-    queuedBytes_ += r.size();
-    queue_.push_back(std::move(item));
+    if (queuedBytes_ + r.size() > kMaxQueued) {
+      // Mark the hole in order, so even a delayed open or stop attributes it to the right file.
+      if (queue_.back().kind == Item::Gap) return;
+      auto& gap = queue_.emplace_back();
+      gap.kind = Item::Gap;
+      gap.hostTime = hostTime;
+    } else {
+      queuedBytes_ += r.size();
+      queue_.push_back(std::move(item));
+    }
     ++queued_;
   }
   queueCv_.notify_one();
@@ -238,7 +275,10 @@ void RawCaptureWriter::EndSegment() {
   if (!recent_) return;
   std::string done = recent_->Finish();
   recent_.reset();
-  if (done.empty()) return;
+  if (done.empty()) {
+    incompleteSegments_ = recentKeep_;  // Rotate counts this missing minute before advancing
+    return;
+  }
   recentDone_.push_back(std::make_shared<const std::string>(std::move(done)));
   while (int(recentDone_.size()) > recentKeep_) recentDone_.pop_front();
 }
@@ -250,6 +290,7 @@ void RawCaptureWriter::Rotate(double hostTime) {
   while (!recentDone_.empty() && int(recentDone_.size()) >= recentKeep_) recentDone_.pop_front();
   recent_ = std::make_unique<Segment>();
   recentStart_ = hostTime;
+  if (incompleteSegments_) --incompleteSegments_;
   recent_->Put(kMagic, 8);
   for (const auto& [ep, e] : endpoints_) { const std::string r = EndpointRecord(e); recent_->Put(r.data(), r.size()); }
 }
@@ -259,10 +300,11 @@ void RawCaptureWriter::SetRecent(double seconds, int keep) {
   std::lock_guard lock(mutex_);
   recent_.reset();
   recentDone_.clear();
+  incompleteSegments_ = 0;
   recentSeconds_ = seconds;
   recentKeep_ = std::max(keep, 2);
   recentStart_ = -1;
-  active_ = main_ != nullptr || seconds > 0;
+  keepRecent_ = seconds > 0;
 }
 
 bool RawCaptureWriter::SaveRecent(const std::string& path, std::string* error) {
@@ -272,19 +314,32 @@ bool RawCaptureWriter::SaveRecent(const std::string& path, std::string* error) {
     std::lock_guard lock(mutex_);
     // The segment being written is finished in a copy and goes on itself: ending it at every save made each one
     // take a place in what's kept, and push the oldest minute out.
+    if (incompleteSegments_) {
+      if (error) *error = "recording incomplete (reports dropped)";
+      return false;
+    }
     segments.assign(recentDone_.begin(), recentDone_.end());
-    if (recent_)
-      if (std::string now = Segment(*recent_).Finish(); !now.empty())
-        segments.push_back(std::make_shared<const std::string>(std::move(now)));
+    if (recent_) {
+      std::string now = Segment(*recent_).Finish();
+      if (now.empty()) {
+        if (error) *error = "couldn't compress recent recording";
+        return false;
+      }
+      segments.push_back(std::make_shared<const std::string>(std::move(now)));
+    }
     if (segments.empty()) {
       if (error) *error = "nothing recorded yet";
       return false;
     }
   }
-  std::ofstream out(std::filesystem::u8path(path), std::ios::binary);
+  const auto file = platform::FsPath(path);
+  std::ofstream out(file, std::ios::binary);
+  const bool opened = out.is_open();
   for (const auto& seg : segments) out.write(seg->data(), std::streamsize(seg->size()));
   out.close();
   if (!out) {
+    std::error_code ec;
+    if (opened && std::filesystem::is_regular_file(file, ec)) std::filesystem::remove(file, ec);
     if (error) *error = "couldn't write " + path;
     return false;
   }
@@ -301,8 +356,7 @@ bool RawCaptureReader::Open(const std::string& path) {
   gz_ = f;
   if (!f) return false;
   gzbuffer(f, 1 << 18);
-  char m[8];
-  if (gzread(f, m, 8) == 8 && std::memcmp(m, kMagic, 8) == 0) return true;
+  if (raw::ReadHeader(ReadBytes(f))) return true;
   gzclose(f);
   gz_ = nullptr;
   return false;
@@ -313,39 +367,14 @@ bool RawCaptureReader::ReadAll(const std::function<void(const EndpointInfo&)>& o
   if (!gz_) return false;
   gzFile f = gzFile(gz_);
   std::map<uint16_t, std::string> seen;  // ep -> its record: a joined file repeats them at every segment
-  uint8_t type;
-  while (R(f, type)) {
-    if (type == uint8_t(kMagic[0])) {  // the next joined file's header
-      char m[7];
-      if (gzread(f, m, 7) != 7 || std::memcmp(m, kMagic + 1, 7) != 0) return false;
-    } else if (type == 1) {
-      EndpointInfo e;
-      uint8_t kind;
-      if (!(R(f, e.ep) && R(f, e.vid) && R(f, e.pid) && R(f, e.iface) && R(f, kind) && RS(f, e.serial) &&
-            R(f, e.gyroRange) && R(f, e.accelRange) && RS(f, e.configJson)))
-        return false;
-      if (kind > uint8_t(EndpointKind::Buttons) || e.gyroRange < -1 || e.gyroRange > 3 ||
-          e.accelRange < -1 || e.accelRange > 3) return false;
-      e.kind = EndpointKind(kind);
-      std::string record = EndpointRecord(e);
-      auto& before = seen[e.ep];
-      if (before == record) continue;  // the same endpoint again
-      before = std::move(record);
-      onEndpoint(e);
-    } else if (type == 2) {
-      RawReport r;
-      uint8_t last;
-      uint16_t len;
-      if (!(R(f, r.hostTime) && R(f, r.ep) && R(f, last) && R(f, len))) return false;
-      if (!std::isfinite(r.hostTime) || last > 1) return false;
-      r.lastInBatch = last != 0;
-      r.data.resize(len);
-      if (len && gzread(f, r.data.data(), len) != int(len)) return false;
-      onReport(r);
-    } else {
-      return false;
-    }
-  }
+  const auto endpoint = [&](const EndpointInfo& e) {
+    std::string record = EndpointRecord(e);
+    auto& before = seen[e.ep];
+    if (before == record) return;
+    before = std::move(record);
+    onEndpoint(e);
+  };
+  if (!raw::ReadRecords(ReadBytes(f), endpoint, onReport)) return false;
   int err = Z_OK;
   gzerror(f, &err);
   return err == Z_OK || err == Z_BUF_ERROR;  // a recording cut short (vrserver killed) ends mid-record

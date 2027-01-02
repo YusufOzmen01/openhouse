@@ -1807,6 +1807,7 @@ void DoormanDongle::ResetSlot(int slot) {
 void DoormanDongle::Detach(int slot, bool handedOver) {
   Slot& s = slots_[slot];
   if (!s.attached) return;
+  capture_->RemoveEndpoints({s.epImu, s.epOpt, s.epBtn});
   decoder_->RemoveEndpoint(s.epImu);
   decoder_->RemoveEndpoint(s.epOpt);
   decoder_->RemoveEndpoint(s.epBtn);

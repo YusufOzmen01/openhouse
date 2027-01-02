@@ -26,6 +26,7 @@
 #include <hidapi/hidapi.h>
 
 #include "usb_transport.hpp"
+#include "lh/session.hpp"
 #include "doorman_dongle.hpp"
 #include "../../doorman/common/doorman_versions.h"
 #include "../../doorman/dongle-fw/src/failsafe.h"
@@ -214,6 +215,7 @@ struct UsbTransportTestAccess {
     endpoint.info.ep = t.nextEp_++;
     endpoint.info.kind = kind;
     endpoint.info.serial = serial;
+    t.capture_.WriteEndpoint(endpoint.info);
     t.decoder_.AddEndpoint(endpoint.info);
     t.open_.push_back(std::move(endpoint));
   }
@@ -414,6 +416,18 @@ class Doorman : public testing::Test {
     for (const auto& r : transport->Receivers())
       if (r.kind == "openhouse") out[r.serial] = r.connected;
     return out;
+  }
+  void CheckRecordingEndpoints() {
+    const auto file = (configs / "current.lhraw").string();
+    transport->SetCapture(file);
+    transport->SetCapture("");
+    ASSERT_TRUE(transport->FinishCapture());
+    std::map<uint16_t, std::string> actual, expected;
+    for (const auto& e : transport->Endpoints()) expected[e.ep] = e.serial;
+    lh::usb::RawCaptureReader reader;
+    ASSERT_TRUE(reader.Open(file));
+    ASSERT_TRUE(reader.ReadAll([&](const auto& e) { actual.emplace(e.ep, e.serial); }, [](const auto&) {}));
+    EXPECT_EQ(actual, expected);
   }
   size_t EndpointsOf(const std::string& device) const {
     const auto eps = transport->Endpoints();
@@ -1057,6 +1071,32 @@ TEST_F(Doorman, HopTuningSentOnFw0034AndWarnsOnceOnOlderFw) {
   EXPECT_EQ(sink.CountContaining("firmware 0x0034+"), 1u);
 }
 
+#ifdef __linux__  // every enumeration in Session::Start uses fake hidapi here
+TEST_F(Doorman, RecoveredSettingsReachRunningTransport) {
+  Plug("A", L"TESTA");
+  lh::SessionOptions options;
+  options.settingsPath = (configs / "settings.json").string();
+  options.steamConfigDir = configs.string();
+  options.preinitDirectory = "-";
+  options.steamDatabasePath = (configs / "lighthousedb.json").string();
+  { std::ofstream(options.steamDatabasePath) << "{}"; }
+  options.roomMapPath = (configs / "room.json").string();
+  options.saveRoomMap = false;
+  { std::ofstream(options.settingsPath) << "{"; }
+  auto session = lh::Session::Create(options);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  for (int i = 0; i < 300 && !Sent("A0", 0x01); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  Queue("A0", Info(0x0032));
+  for (int i = 0; i < 300 && LastHome("A0") < 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  { std::ofstream(options.settingsPath) << R"({"doormanChannels":{"blacklist":[2404]}})"; }
+  for (int i = 0; i < 300 && LastHome("A0") != 0xFFFE; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(LastHome("A0"), 0xFFFE);
+  session->Stop();
+}
+#endif
+
 TEST_F(Doorman, ChannelPolicyAppliesLiveAndSingleDonglePollsChannels) {
   Plug("A", L"TESTA");
   Step();
@@ -1100,6 +1140,7 @@ TEST_F(Doorman, UnplugOneOfTwoKeepsTheOtherAndReplugReopensIt) {
   EXPECT_FALSE(transport->SetPairing("OHDG-TESTA", 5000));
   EXPECT_EQ(EndpointsOf(Serial(kA1)), 0u);
   EXPECT_EQ(EndpointsOf(Serial(kB1)), 3u);
+  CheckRecordingEndpoints();
   // B carries on: its data is read, its device takes commands.
   Queue("B0", Imu(0, 1));
   transport->Haptic(Serial(kB1), 160, 1.0, 0.01);
@@ -1115,6 +1156,20 @@ TEST_F(Doorman, UnplugOneOfTwoKeepsTheOtherAndReplugReopensIt) {
   EXPECT_EQ(sink.Count(Serial(kA1) + ": connected on Doorman Dongle OHDG-TESTA slot 0"), 2u);
   EXPECT_EQ(Slots().at("OHDG-TESTA/0"), Serial(kA1));
   EXPECT_EQ(EndpointsOf(Serial(kA1)), 3u);
+}
+
+TEST_F(Doorman, NewCapturesForgetUnpluggedUsbEndpoints) {
+  fake::plugged.push_back({"watchman-b", L"WATCHMAN-B", 0});
+  Access::AddEndpoint(*transport, "watchman-b", Serial(kB1));
+  for (int i = 0; i < 2; ++i) {
+    fake::plugged.push_back({"watchman-a", L"WATCHMAN-A", 0});
+    Access::AddEndpoint(*transport, "watchman-a", Serial(kA1));
+    CheckRecordingEndpoints();
+    fake::Unplug("watchman-a");
+    Access::Pass(*transport);
+    EXPECT_EQ(EndpointsOf(Serial(kA1)), 0u);
+    CheckRecordingEndpoints();
+  }
 }
 
 TEST_F(Doorman, SameDeviceOnTwoDonglesIsSetUpOnce) {
@@ -1150,6 +1205,7 @@ TEST_F(Doorman, SameDeviceOnTwoDonglesIsSetUpOnce) {
   EXPECT_EQ(EndpointsOf(Serial(kA1)), 3u);
   EXPECT_EQ(sink.CountContaining("no config"), 0u);   // set up on B with the config it waited with
   EXPECT_NE(ImuConfigOf(Serial(kA1)), "");
+  CheckRecordingEndpoints();
   const auto after = transport->Endpoints();
   for (const auto& e : after)
     for (const auto& b : before) EXPECT_NE(e.ep, b.ep);   // new endpoint ids, never reused

@@ -275,6 +275,7 @@ else()
   message(WARNING "third_party/openvr is missing (git submodule update --init); using the system's OpenVR headers")
   find_path(OPENVR_INCLUDE_DIR openvr_driver.h PATH_SUFFIXES openvr)
 endif()
+find_package(Python3 COMPONENTS Interpreter QUIET)
 if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
   # The driver's code, compiled once: the SteamVR driver below and lhsession (the same driver run
   # without SteamVR) are both built from it.
@@ -309,7 +310,6 @@ if(LH_BUILD_OPENVR_DRIVER AND LH_BUILD_USB AND OPENVR_INCLUDE_DIR)
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/openvr/lighthouse/bin/${LH_OPENVR_PLATFORM})
   target_include_directories(driver_lighthouse PRIVATE include src ${OPENVR_INCLUDE_DIR})
   target_link_libraries(driver_lighthouse PRIVATE lh_report lh_tracking lh_usb Ceres::ceres Eigen3::Eigen nlohmann_json::nlohmann_json)
-  find_package(Python3 COMPONENTS Interpreter QUIET)
   find_program(PATCHELF_EXECUTABLE patchelf)
   if(NOT WIN32 AND NOT APPLE AND Python3_Interpreter_FOUND AND PATCHELF_EXECUTABLE)
     add_custom_target(driver_package
@@ -547,6 +547,13 @@ endif()
 if(LH_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+    add_executable(lh_report_probe tests/unit/report_probe.cpp)
+    target_link_libraries(lh_report_probe PRIVATE lh_report)
+    target_link_options(lh_report_probe PRIVATE -Wl,--wrap=fread,--wrap=fseek)
+    add_test(NAME bug_report COMMAND ${Python3_EXECUTABLE} -I
+      ${CMAKE_SOURCE_DIR}/tests/unit/bug_report.py $<TARGET_FILE:lh_report_probe>)
+  endif()
   add_executable(lh_unit_tests
     tests/unit/test_platform.cpp
     tests/unit/test_version.cpp
@@ -588,9 +595,17 @@ if(LH_BUILD_TESTS)
       # Several Doorman Dongles at once. The test defines hidapi's entry points itself (fake
       # dongles); they replace the static transport's device calls, so no real device is opened.
       add_executable(lh_doorman_dongle_tests tests/unit/test_doorman_dongles.cpp)
-      target_link_libraries(lh_doorman_dongle_tests PRIVATE lh_usb GTest::gtest_main)
+      target_link_libraries(lh_doorman_dongle_tests PRIVATE lh_runtime lh_usb GTest::gtest_main)
       add_test(NAME doorman_dongles COMMAND lh_doorman_dongle_tests)
       set_tests_properties(doorman_dongles PROPERTIES TIMEOUT 60)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(lh_capture_failure_tests tests/unit/test_capture_failures.cpp)
+        target_link_libraries(lh_capture_failure_tests PRIVATE lh_usb GTest::gtest_main)
+        target_link_options(lh_capture_failure_tests PRIVATE
+          -Wl,--wrap=gzclose,--wrap=deflateCopy,--wrap=deflateInit2_,--wrap=deflate)
+        add_test(NAME capture_failures COMMAND lh_capture_failure_tests)
+        set_tests_properties(capture_failures PROPERTIES TIMEOUT 60)
+      endif()
     endif()
     add_executable(lh_replay_tests tests/integration/test_replay.cpp)
     target_compile_definitions(lh_replay_tests PRIVATE LH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -623,11 +638,36 @@ if(LH_BUILD_TESTS)
       target_link_libraries(lh_openvr_skeleton_recorder PRIVATE ${OPENVR_API_LIBRARY} Threads::Threads)
     endif()
     add_executable(lh_openvr_host_test tests/openvr/mock_host.cpp)
-    target_include_directories(lh_openvr_host_test PRIVATE ${OPENVR_INCLUDE_DIR})
-    target_link_libraries(lh_openvr_host_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    target_include_directories(lh_openvr_host_test PRIVATE src ${OPENVR_INCLUDE_DIR})
+    target_link_libraries(lh_openvr_host_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads nlohmann_json::nlohmann_json)
     add_dependencies(lh_openvr_host_test driver_lighthouse)
     add_test(NAME openvr_driver COMMAND lh_openvr_host_test $<TARGET_FILE:driver_lighthouse>
       ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw 14)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+      add_test(NAME openvr_recording COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/recording.py $<TARGET_FILE:lh_openvr_host_test> $<TARGET_FILE:lh_capture_fixture>)
+      set_tests_properties(openvr_recording PROPERTIES TIMEOUT 30)
+      add_test(NAME openvr_settings_commands COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:driver_lighthouse> ${CMAKE_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw)
+      add_library(lh_capture_fixture MODULE tests/openvr/capture_session.cpp)
+      target_include_directories(lh_capture_fixture PRIVATE src)
+      target_link_options(lh_capture_fixture PRIVATE -Wl,--wrap=shm_open,--wrap=time,--wrap=gzopen
+        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/openvr/exports.map)
+      target_link_libraries(lh_capture_fixture PRIVATE lh_driver_objs lh lh_usb nlohmann_json::nlohmann_json)
+      set_target_properties(lh_capture_fixture PROPERTIES CXX_VISIBILITY_PRESET hidden)
+      add_library(lh_fake_stock MODULE tests/openvr/fake_stock.cpp)
+      target_include_directories(lh_fake_stock PRIVATE ${OPENVR_INCLUDE_DIR})
+      target_link_libraries(lh_fake_stock PRIVATE PkgConfig::UDEV)
+      add_dependencies(lh_openvr_host_test lh_capture_fixture lh_fake_stock)
+      add_test(NAME openvr_startup COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/startup.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:lh_capture_fixture> $<TARGET_FILE:lh_fake_stock>)
+      set_tests_properties(openvr_startup PROPERTIES TIMEOUT 20)
+      add_test(NAME openvr_live_settings COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:lh_capture_fixture> live)
+    endif()
   endif()
   add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp)
   target_include_directories(lh_runtime_tests PRIVATE src tests)
