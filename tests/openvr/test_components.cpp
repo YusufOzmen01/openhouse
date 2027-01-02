@@ -22,6 +22,8 @@
 #undef SendMessage  // IVRMailbox::SendMessage, below
 #elif defined(__linux__)
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -718,7 +720,7 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   lh::openvr::TelemetryServer server;
   const int port = 36840 + 100 + int(lh::platform::ProcessId() % 500);
   std::string error;
-  ASSERT_TRUE(server.Start(port, "test-host", &error)) << error;
+  ASSERT_TRUE(server.Start(port, "truncated-host\xc3", &error)) << error;
   server.Log(1.0, lh::LogLevel::Warn, "LHR-1", "before the client");
   lh::net::Socket s = lh::net::kInvalid;
   for (int i = 0; i < 50 && s == lh::net::kInvalid; ++i) {
@@ -729,19 +731,19 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   auto readLines = [&](int want) {
     std::vector<nlohmann::json> out;
     std::string buf;
-    for (int i = 0; i < 200 && int(out.size()) < want; ++i) {
-      char chunk[4096];
+    for (int i = 0; i < 1000 && int(out.size()) < want; ++i) {
+      char chunk[65536];
       const long n = lh::net::RecvSome(s, chunk, sizeof chunk);
       if (n > 0) buf.append(chunk, size_t(n));
       for (size_t nl; (nl = buf.find('\n')) != std::string::npos; buf.erase(0, nl + 1)) out.push_back(nlohmann::json::parse(buf.substr(0, nl)));
-      if (int(out.size()) < want) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if (n <= 0 && int(out.size()) < want) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return out;
   };
   auto first = readLines(2);
   ASSERT_GE(first.size(), 2u);
   EXPECT_EQ(first[0]["type"], "hello");
-  EXPECT_EQ(first[0]["host"], "test-host");
+  EXPECT_EQ(first[0]["host"], "truncated-host\xef\xbf\xbd");
   EXPECT_EQ(first[1]["type"], "log");
   EXPECT_EQ(first[1]["level"], "WARN");
   EXPECT_EQ(first[1]["text"], "before the client");
@@ -764,11 +766,13 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   dongles[0].repeaters = {{0, true, 0.1, 60, 55}};
   dongles[1].serial = "OHDG-B"; dongles[1].role = 1; dongles[1].mainBase = 0x21436587; dongles[1].mainSerial = "OHDG-A";
   dongles[1].following = true; dongles[1].heardPerSec[2] = 100; dongles[1].heardRssi[2] = -62;
+  server.SetSettings(R"({"trackerRoles":{"B":"waist"}})");
   server.PublishState(2.0, snapshot, {}, receivers, {false, 3, 0.005}, dongles);
   server.Log(2.1, lh::LogLevel::Debug, "", "[multi] chatter");
   auto next = readLines(2);
   ASSERT_GE(next.size(), 2u);
   EXPECT_EQ(next[0]["type"], "state");
+  EXPECT_EQ(next[0]["settings"]["trackerRoles"]["B"], "waist");
   EXPECT_EQ(next[0]["room"]["epoch"], 3);
   EXPECT_FALSE(next[0]["room"]["settled"].get<bool>());
   EXPECT_NEAR(next[0]["bases"][0]["sigma"].get<double>(), 0.017, 1e-9);
@@ -787,9 +791,89 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   EXPECT_EQ(dj[1]["main"], "OHDG-A");
   EXPECT_EQ(dj[1]["heard"], nlohmann::json::parse(R"([{"slot":2,"perSec":100.0,"rssi":-62}])"));
   EXPECT_EQ(next[1]["level"], "DEBUG");
+
+  // The server reads commands on the same pass that sends this log. Leave the command queued at Stop.
+  const std::string command = "{\"type\":\"command\",\"cmd\":\"detectRoles\"}\n";
+  ASSERT_EQ(lh::net::SendSome(s, command.data(), command.size()), long(command.size()));
+  server.Log(2.2, lh::LogLevel::Info, "", "before restart");
+  ASSERT_EQ(readLines(1).size(), 1u);
+  lh::net::Close(s);
+  s = lh::net::ConnectLoopback(port);
+  ASSERT_NE(s, lh::net::kInvalid);
+  const auto reconnect = readLines(4);
+  ASSERT_EQ(reconnect.size(), 4u);
+  EXPECT_EQ(reconnect.back()["text"], "before restart");
+  lh::net::Close(s);
+  server.Stop();
+
+  ASSERT_TRUE(server.Start(port, "second-host", &error)) << error;
+  EXPECT_TRUE(server.TakeCommands().empty());
+  s = lh::net::ConnectLoopback(port);
+  ASSERT_NE(s, lh::net::kInvalid);
+  server.Log(3, lh::LogLevel::Info, "", "current");
+  const auto again = readLines(2);
+  ASSERT_EQ(again.size(), 2u);
+  EXPECT_EQ(again.front()["type"], "hello");
+  EXPECT_EQ(again.front()["host"], "second-host");
+  EXPECT_EQ(again.back()["text"], "current");
+  server.PublishState(3.0, {}, {}, {}, {}, {});
+  const auto fresh = readLines(1);
+  ASSERT_EQ(fresh.size(), 1u);
+  EXPECT_EQ(fresh.front()["settings"], nlohmann::json::object());
+
+  std::string burst;
+  for (size_t i = 0; i <= server.kMaxPending; ++i) burst += command;
+  ASSERT_EQ(lh::net::SendSome(s, burst.data(), burst.size()), long(burst.size()));
+  char byte;
+  long received = 0;
+  for (int i = 0; i < 100 && received == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    received = lh::net::RecvSome(s, &byte, 1);
+  }
+  EXPECT_LT(received, 0);
+  EXPECT_EQ(server.TakeCommands().size(), server.kMaxPending);
+  lh::net::Close(s);
+
+  for (int i = 0; i < 9; ++i) server.Log(4, lh::LogLevel::Info, "", std::string(1 << 20, 'x'));
+  server.Log(5, lh::LogLevel::Info, "", "newest");
+  s = lh::net::ConnectLoopback(port);
+  ASSERT_NE(s, lh::net::kInvalid);
+  const auto recent = readLines(9);  // hello, seven full lines and the last small line
+  ASSERT_EQ(recent.size(), 9u);
+  EXPECT_EQ(recent.front()["host"], "second-host");
+  EXPECT_EQ(recent.back()["text"], "newest");
+
+  const std::string prefix(60 << 10, 'x'), suffix = std::string(5 << 10, 'y') + "\n";
+  ASSERT_EQ(lh::net::SendSome(s, prefix.data(), prefix.size()), long(prefix.size()));
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  ASSERT_EQ(lh::net::SendSome(s, suffix.data(), suffix.size()), long(suffix.size()));
+  for (int i = 0; i < 100 && lh::net::RecvSome(s, &byte, 1) == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_LT(lh::net::RecvSome(s, &byte, 1), 0);
+  EXPECT_TRUE(server.TakeCommands().empty());
   lh::net::Close(s);
   server.Stop();
 }
+
+#ifdef __linux__
+TEST(Telemetry, HelpersDoNotInheritLoopbackSockets) {
+  const auto listener = lh::net::ListenLoopback(0);
+  ASSERT_NE(listener, lh::net::kInvalid);
+  sockaddr_in address{};
+  socklen_t size = sizeof address;
+  ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size), 0);
+  const auto client = lh::net::ConnectLoopback(ntohs(address.sin_port));
+  ASSERT_NE(client, lh::net::kInvalid);
+  pollfd incoming{int(listener), POLLIN, 0};
+  ASSERT_EQ(poll(&incoming, 1, 1000), 1);
+  const auto peer = lh::net::Accept(listener);
+  ASSERT_NE(peer, lh::net::kInvalid);
+  for (auto socket : {listener, client, peer}) {
+    EXPECT_EQ(fcntl(socket, F_GETFD), FD_CLOEXEC);
+    lh::net::Close(socket);
+  }
+}
+#endif
 
 TEST(LogLevels, ClassifiesAndParses) {
   EXPECT_EQ(lh::ClassifyLog("LHR-1: [multi] multi: base X at relative slot 3"), lh::LogLevel::Debug);
@@ -899,37 +983,8 @@ TEST(Watchdog, APluggedInTrackerOrControllerIsCharging) {
 
 // SteamVR's pairing menu, as its page (pairing.js) talks to the "lighthouse_pairing" mailbox.
 #undef SendMessage  // <windows.h> renames it (IVRMailbox was declared without it)
+#include "fake_mailbox.hpp"
 namespace {
-struct FakeMailbox : lh::openvr::IVRMailbox {
-  std::deque<std::string> inbox;
-  std::vector<nlohmann::json> sent;
-  int RegisterMailbox(const char*, uint64_t* handle, char* address, uint32_t size) override {
-    *handle = 1;
-    std::snprintf(address, size, "lighthouse_pairing/1");
-    return 0;
-  }
-  int UndoRegisterMailbox(uint64_t) override { return 0; }
-  int SendMessage(uint64_t, const char*, const char* message) override {
-    sent.push_back(nlohmann::json::parse(message));
-    return 0;
-  }
-  int ReadMessage(uint64_t, char* buffer, uint32_t size, uint32_t* needed) override {
-    *needed = 0;
-    if (inbox.empty()) return 1;
-    *needed = uint32_t(inbox.front().size() + 1);
-    if (*needed > size) return 1;
-    std::memcpy(buffer, inbox.front().c_str(), *needed);
-    inbox.pop_front();
-    return 0;
-  }
-  std::vector<std::string> Results() const {
-    std::vector<std::string> results;
-    for (const auto& m : sent)
-      if (m.value("type", "") == "pairing_result") results.push_back(m.value("result", ""));
-    return results;
-  }
-};
-
 struct FakeContext : vr::IVRDriverContext {
   lh::openvr::IVRMailbox* mailbox;
   explicit FakeContext(lh::openvr::IVRMailbox* m) : mailbox(m) {}
@@ -1665,6 +1720,24 @@ TEST(SettingsCache, ASlowReadDoesntHoldUpTheReader) {
 
 // The driver can write a file before it first reads it (moving old settings over at start): edits from outside, as
 // the overlay makes them, are still picked up.
+TEST(SettingsCache, UnreadableFirstFileRetriesWithoutEnablingDefaults) {
+  std::atomic<bool> bad{true};
+  lh::openvr::SettingsCache cache([&](const std::string&) -> std::optional<nlohmann::json> {
+    if (bad) return {};
+    return nlohmann::json{{"vrchatCalibration", false}};
+  }, std::chrono::milliseconds(5));
+  bool loaded;
+  EXPECT_TRUE(cache.Get("prefs", &loaded).empty());
+  EXPECT_FALSE(loaded);
+  bad = false;
+  for (int i = 0; i < 400 && !loaded; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    cache.Get("prefs", &loaded);
+  }
+  EXPECT_TRUE(loaded);
+  EXPECT_FALSE(cache.Get("prefs").value("vrchatCalibration", true));
+}
+
 TEST(SettingsCache, AFileWrittenBeforeItsFirstReadIsStillWatched) {
   using namespace std::chrono_literals;
   std::atomic<int> value{1};

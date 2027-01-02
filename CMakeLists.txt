@@ -588,7 +588,7 @@ if(LH_BUILD_TESTS)
       # Several Doorman Dongles at once. The test defines hidapi's entry points itself (fake
       # dongles); they replace the static transport's device calls, so no real device is opened.
       add_executable(lh_doorman_dongle_tests tests/unit/test_doorman_dongles.cpp)
-      target_link_libraries(lh_doorman_dongle_tests PRIVATE lh_usb GTest::gtest_main)
+      target_link_libraries(lh_doorman_dongle_tests PRIVATE lh_runtime lh_usb GTest::gtest_main)
       add_test(NAME doorman_dongles COMMAND lh_doorman_dongle_tests)
       set_tests_properties(doorman_dongles PROPERTIES TIMEOUT 60)
     endif()
@@ -623,11 +623,33 @@ if(LH_BUILD_TESTS)
       target_link_libraries(lh_openvr_skeleton_recorder PRIVATE ${OPENVR_API_LIBRARY} Threads::Threads)
     endif()
     add_executable(lh_openvr_host_test tests/openvr/mock_host.cpp)
-    target_include_directories(lh_openvr_host_test PRIVATE ${OPENVR_INCLUDE_DIR})
-    target_link_libraries(lh_openvr_host_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    target_include_directories(lh_openvr_host_test PRIVATE src ${OPENVR_INCLUDE_DIR})
+    target_link_libraries(lh_openvr_host_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads nlohmann_json::nlohmann_json)
     add_dependencies(lh_openvr_host_test driver_lighthouse)
     add_test(NAME openvr_driver COMMAND lh_openvr_host_test $<TARGET_FILE:driver_lighthouse>
       ${CMAKE_SOURCE_DIR}/tests/data/captures/session-20261016-142931Z-147083/input.lhraw 14)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_Interpreter_FOUND)
+      add_test(NAME openvr_settings_commands COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:driver_lighthouse> ${CMAKE_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw)
+      add_library(lh_capture_fixture MODULE tests/openvr/capture_session.cpp)
+      target_include_directories(lh_capture_fixture PRIVATE src)
+      target_link_options(lh_capture_fixture PRIVATE -Wl,--wrap=shm_open,--wrap=time
+        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/openvr/exports.map)
+      target_link_libraries(lh_capture_fixture PRIVATE lh_driver_objs lh lh_usb nlohmann_json::nlohmann_json)
+      set_target_properties(lh_capture_fixture PROPERTIES CXX_VISIBILITY_PRESET hidden)
+      add_library(lh_fake_stock MODULE tests/openvr/fake_stock.cpp)
+      target_include_directories(lh_fake_stock PRIVATE ${OPENVR_INCLUDE_DIR})
+      target_link_libraries(lh_fake_stock PRIVATE PkgConfig::UDEV)
+      add_dependencies(lh_openvr_host_test lh_capture_fixture lh_fake_stock)
+      add_test(NAME openvr_startup COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/startup.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:lh_capture_fixture> $<TARGET_FILE:lh_fake_stock>)
+      set_tests_properties(openvr_startup PROPERTIES TIMEOUT 20)
+      add_test(NAME openvr_live_settings COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/openvr/settings_commands.py $<TARGET_FILE:lh_openvr_host_test>
+        $<TARGET_FILE:lh_capture_fixture> live)
+    endif()
   endif()
   add_executable(lh_runtime_tests tests/runtime/test_runtime.cpp)
   target_include_directories(lh_runtime_tests PRIVATE src tests)
@@ -638,6 +660,12 @@ if(LH_BUILD_TESTS)
   endif()
   target_link_libraries(lh_runtime_tests PRIVATE lh lh_tracking Eigen3::Eigen nlohmann_json::nlohmann_json GTest::gtest_main)
   add_test(NAME runtime COMMAND lh_runtime_tests)
+  if(TARGET lhtool AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME replay_discovery COMMAND ${CMAKE_COMMAND}
+      -DLHTOOL=$<TARGET_FILE:lhtool>
+      -DCAPTURE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/captures/lh2-five-devices/input.lhraw
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/replay_discovery.cmake)
+  endif()
   # Doorman air codec: every frame of the bundled LH2 capture, batched as the radio does at 8 devices,
   # must come back exactly (doorman/test, ai/doorman/testing.md). Built as C++: the codec headers are
   # plain C that compiles either way.

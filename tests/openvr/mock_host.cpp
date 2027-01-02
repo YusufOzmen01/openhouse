@@ -4,6 +4,38 @@
 // Runs the driver on a replayed capture (LH_REPLAY) and checks what a host sees.
 #include "../../apps/lhsession/headless_host.hpp"
 
+#include <fstream>
+#include <filesystem>
+
+#ifdef __linux__
+#include "fake_mailbox.hpp"
+#include <cerrno>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
+// Keep a detached waiter visible across Cleanup even when the helper exits immediately.
+static std::atomic<pid_t> reaped{0};
+extern "C" pid_t waitpid(pid_t pid, int* status, int options) {
+  int unused;
+  if (!status) status = &unused;
+  const auto child = reinterpret_cast<decltype(&waitpid)>(dlsym(RTLD_NEXT, "waitpid"))(pid, status, options);
+  if (child > 0 && WIFSIGNALED(*status) && std::getenv("LH_TEST_STARTS")) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    reaped = child;
+  }
+  return child;
+}
+
+// Count only starts on the thread calling Init, independent of work in the new threads.
+static thread_local int starts, failAt;
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*run)(void*), void* arg) noexcept {
+  if (++starts == failAt) return EAGAIN;
+  return reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, run, arg);
+}
+#endif
+
 namespace {
 
 int failures = 0;
@@ -16,6 +48,49 @@ int failures = 0;
       std::printf("\n");                                       \
     }                                                          \
   } while (0)
+
+#ifdef __linux__
+struct StartupHost : Host {
+  FakeMailbox mailbox;
+  std::atomic<int> inputs{0}, displayPoses{0}, attached{0}, staleEvents{0};
+  Host publicInput;
+  bool fallback = false;
+
+  void* GetGenericInterface(const char* version, EVRInitError* error) override {
+    if (!std::strcmp(version, lh::openvr::kMailboxVersion)) {
+      if (error) *error = VRInitError_None;
+      return &mailbox;
+    }
+    // Count calls only on the preferred interface, or on _004 if _005 is absent.
+    if (!fallback && !std::strcmp(version, IVRDriverInput_Version)) return publicInput.GetGenericInterface(version, error);
+    if (fallback && !std::strcmp(version, "IVRDriverInput_005")) {
+      if (error) *error = VRInitError_Init_InterfaceNotFound;
+      return nullptr;
+    }
+    return Host::GetGenericInterface(version, error);
+  }
+  EVRInputError CreateBooleanComponent(PropertyContainerHandle_t c, const char* n, VRInputComponentHandle_t* h) override {
+    ++inputs;
+    return Host::CreateBooleanComponent(c, n, h);
+  }
+  void TrackedDevicePoseUpdated(uint32_t id, const DriverPose_t& pose, uint32_t size) override {
+    if (pose.willDriftInYaw) ++displayPoses;
+    Host::TrackedDevicePoseUpdated(id, pose, size);
+  }
+  void Log(const char* text) override {
+    if (std::strstr(text, "head-mounted display early: pose from our tracking")) ++attached;
+    if (std::strstr(text, "stale display event")) ++staleEvents;
+    Host::Log(text);
+  }
+};
+
+// startup.py waits for real telemetry replies before letting the host clean up.
+void Record() {
+  std::puts("record");
+  std::fflush(stdout);
+  CHECK(std::getchar() == '\n', "record command");
+}
+#endif
 
 }  // namespace
 
@@ -73,10 +148,106 @@ int main(int argc, char** argv) {
   if (!provider) { std::printf("FAIL: factory returned null (%d)\n", err); return 1; }
   Host host;
   g.initTime = std::chrono::steady_clock::now();
+#ifdef __linux__
+  if (argc > 4 && std::string(argv[4]) == "--startup") {
+    const auto value = std::getenv("LH_TELEMETRY_PORT");
+    const int port = value ? std::atoi(value) : 0;
+    if (port <= 0 || port > 65535) { std::printf("FAIL: supply LH_TELEMETRY_PORT\n"); return 1; }
+    const auto listening = [port] {
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      addr.sin_port = htons(port);
+      const int fd = socket(AF_INET, SOCK_STREAM, 0);
+      const bool connected = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+      close(fd);
+      return connected;
+    };
+    const auto stopped = [&] {
+      CHECK(!listening(), "telemetry listener still open");
+      const auto workers = [] { return ++std::filesystem::directory_iterator("/proc/self/task") != std::filesystem::directory_iterator{}; };
+      for (int i = 0; i < 100 && workers(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      CHECK(!workers(), "driver left worker threads behind");
+      g.devices.clear();
+      g.components.clear();
+    };
+    const bool fixture = std::getenv("LH_TEST_STARTS");
+    const auto cleanup = [&] {
+      provider->Cleanup();
+      if (fixture) {
+        pid_t helper = 0;
+        std::ifstream(std::string(std::getenv("LH_TEST_STARTS")) + ".pid") >> helper;
+        CHECK(helper > 0 && reaped.exchange(0) == helper, "headpose wait must finish before Cleanup returns");
+      }
+    };
+    StartupHost first, second, failed, retry;
+    starts = 0;
+    CHECK(provider->Init(&first) == VRInitError_None && listening(), "baseline Init");
+    const int last = starts;
+    if (fixture) {
+      first.mailbox.inbox.emplace_back(R"({"type":"start_pairing","serial":"receiver","returnAddress":"old","sendStatusUpdates":true})");
+      provider->RunFrame();
+      CHECK(first.mailbox.sent.size() == 1 && first.mailbox.sent.front().at("isPairing") == true, "start pairing");
+      Record();
+    }
+    cleanup();
+    ITrackedDeviceServerDriver* oldHeadset = nullptr;
+    for (const auto& device : g.devices)
+      if (device.cls == TrackedDeviceClass_HMD) oldHeadset = device.driver;
+    stopped();
+    const int initialInputs = first.inputs;
+    if (fixture) {
+      CHECK(initialInputs > 0 && first.attached == 1 && first.displayPoses == 1, "first host activated tracker and headset");
+      second.fallback = true;
+      CHECK(provider->Init(&second) == VRInitError_None && listening(), "new live context");
+      second.mailbox.inbox.emplace_back(R"({"type":"discover_dongles","returnAddress":"new"})");
+      second.mailbox.inbox.emplace_back(R"({"type":"stop_pairing","serial":"receiver"})");
+      provider->RunFrame();
+      CHECK(second.mailbox.sent.size() == 1 && second.mailbox.sent.front().at("isPairing") == false, "fresh pairing state");
+      Record();
+      cleanup();
+      stopped();
+      CHECK(first.inputs == initialInputs && second.inputs == initialInputs, "tracker inputs on new host");
+      CHECK(second.displayPoses == 1 && !second.staleEvents, "fresh display events and pose ownership");
+      CHECK(oldHeadset && !oldHeadset->GetPose().deviceIsConnected, "old proxy closed but still callable");
+    }
+    failAt = starts + last;
+    const auto result = provider->Init(&failed);
+    CHECK(result == VRInitError_Init_HmdNotFound && starts == failAt, "last thread start should fail Init");
+    if (result == VRInitError_None) provider->Cleanup();
+    stopped();  // no Cleanup after failure
+    if (fixture) {
+      CHECK(failed.displayPoses == 1 && !failed.staleEvents, "synchronous headset before rollback");
+      unsetenv("LH_STOCK_HMD");
+      setenv("LH_REPLAY", "synthetic", 1);
+    }
+    CHECK(provider->Init(&retry) == VRInitError_None && listening(), "retry on the same port");
+    if (fixture) {
+      for (int i = 0; i < 200 && !retry.displayPoses; ++i) {
+        provider->RunFrame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+    cleanup();
+    CHECK(dlclose(lib) == 0, "unload");
+    if (fixture) {
+      for (const auto& device : g.devices) CHECK(device.serial != "early", "previous headset still allowed");
+      CHECK(retry.inputs == initialInputs && !failed.inputs, "tracker inputs on retry");
+      CHECK(retry.displayPoses == 1 && !retry.staleEvents, "late headset loaded without old events");
+      CHECK(!retry.attached, "activation left over from failed Init");
+      CHECK(!failed.mailbox.reads && !retry.mailbox.reads, "replay polled a mailbox");
+    }
+    stopped();
+    return failures ? 1 : 0;
+  }
+#endif
   if (provider->Init(&host) != VRInitError_None) { std::printf("FAIL: Init\n"); return 1; }
   // Discovery window like Monado's LH_DISCOVER_WAIT_MS (real time, replay runs in real time).
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+  std::ofstream poseCounts;
+  if (const auto path = std::getenv("LH_TEST_POSE_COUNTS")) poseCounts.open(path);
+  double nextCount = 0;
   bool standbyTested = false;
   while (elapsed() < seconds) {
     if (!live && elapsed() > 8.0 && !standbyTested) {
@@ -87,6 +258,16 @@ int main(int argc, char** argv) {
     }
     if (elapsed() > 6.0) g.discovering = false;
     provider->RunFrame();
+    if (poseCounts.is_open() && elapsed() >= nextCount) {
+      int count = 0;
+      {
+        std::lock_guard lock(g.mutex);
+        for (const auto& d : g.devices)
+          if (d.cls == TrackedDeviceClass_GenericTracker) count += d.poses;
+      }
+      poseCounts << count << std::endl;
+      nextCount = elapsed() + 0.05;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(11));
   }
   provider->Cleanup();
@@ -98,6 +279,8 @@ int main(int argc, char** argv) {
         "the driver is still loaded after Cleanup and FreeLibrary");
 #endif
 
+  // Other captures exercise the telemetry protocol without the fixture-specific controller assertions.
+  if (argc > 4 && std::string(argv[4]) == "--telemetry") return failures ? 1 : 0;
   std::lock_guard lock(g.mutex);
   std::printf("devices accepted %zu, declined %d\n", g.devices.size(), g.declined);
   const Recorded::Dev* controller = nullptr;

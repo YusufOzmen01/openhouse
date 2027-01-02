@@ -1,6 +1,6 @@
 // lh::Session implementation: transport -> per-device trackers + shared room map.
-#include "lh/session.hpp"
-#include "platform/platform.hpp"
+#include "runtime/driver_session.hpp"
+#include "platform/settings_file.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 #include "common/doorman_channel_settings.hpp"
 #include "device_role.hpp"
@@ -96,10 +97,7 @@ std::string FirstExisting(const std::vector<std::string>& paths) {
 }
 
 std::string ReadFile(const std::string& path) {
-  std::ifstream in(platform::FsPath(path));
-  std::stringstream s;
-  s << in.rdbuf();
-  return s.str();
+  return platform::ReadDiscoveryFile(platform::FsPath(path), nullptr, std::string::npos).value_or("");
 }
 
 Pose ToPose(const Eigen::Isometry3d& t) {
@@ -198,13 +196,14 @@ ControllerType ControllerTypeFromConfig(const std::string& configJson) {
   return IsMappedInput(j) ? ControllerType::Mapped : ControllerType::Index;
 }
 
-class SessionImpl final : public Session, public InputSinkBase {
+class SessionImpl final : public DriverSession, public InputSinkBase {
  public:
   void OnTransportLog(LogLevel level, const std::string& text) override {
     std::lock_guard lock(mutex_);
     Emit(SessionEventType::Log, "", text, level);
   }
-  explicit SessionImpl(SessionOptions options) : options_(std::move(options)) {
+  explicit SessionImpl(SessionOptions options, SettingsReader reader = {})
+      : options_(std::move(options)), settingsReader_(std::move(reader)) {
     air_ = AirExperiment::FromEnv({
         [this](const DeviceId& id, const ImuSample& s) { airForward_ = true; OnImu(id, s); airForward_ = false; },
         [this](const DeviceId& id, const Lh2BeamWord& w) { airForward_ = true; OnLh2BeamWord(id, w); airForward_ = false; },
@@ -340,10 +339,11 @@ class SessionImpl final : public Session, public InputSinkBase {
 
   // IInputSink (transport thread)
   void OnDeviceAttached(const DeviceId&, const std::string& configJson) override;
+  void ConfigureAttached(const DeviceId& id, const std::string& configJson, bool wasAttached = false);
   // Device JSON -> tracker, role, input. False (and logged) if the config is unusable.
   bool SetUpDevice(const DeviceId& id, const std::string& config);
   // preinit/*.json: devices created at start, disconnected until they really connect.
-  void LoadPreinit();
+  std::map<DeviceId, std::string> ReadPreinit();
   void UpdatePreinit(const DeviceId& id, const std::string& config);
   void OnDeviceDetached(const DeviceId&) override;
   void OnClockOffset(const DeviceId&, double offset) override;
@@ -461,7 +461,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   RoomSolveInput SolveInput();
   void ApplySolve(const RoomSolveOutput& out);
   void SolverMain();
-  void LoadSettings();
+  bool LoadSettings();
+  bool WaitForSettings();
+  void ApplySettings(const json& j);
   void LoadLearnedImu(const std::string& path);
   void ApplyLearnedImu(const DeviceId& id, const std::string& config, TrackedObjectModel* model);
   // SteamVR's learned per-unit IMU calibration (lighthousedb.json "known_objects"), by serial:
@@ -470,10 +472,14 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::map<DeviceId, LearnedImu> learnedImu_;
   std::set<DeviceId> learnedImuLogged_;
   // lighthouse_scale.json reference objects, from {lighthouse} and each resource_root seen.
-  void ApplyModelScale(const DeviceId& id, const std::string& resourceRoot, TrackedObjectModel* model);
+  std::mutex scaleMutex_;
+  void LoadScaleReferences(const DeviceId& id, const json& config);
+  void ApplyModelScale(const DeviceId& id, TrackedObjectModel* model);
   std::vector<ScaleReference> scaleRefs_;
   std::set<std::string> scaleRoots_;
-  void SaveSettings();
+  std::mutex deviceSettingsMutex_;  // serialize standalone edits without blocking the pose lock
+  std::atomic<bool> deviceSettingsEdited_{false};
+  bool SaveDeviceSetting(const char* key, const std::string& serial, bool enabled);
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
   void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) override;
   void SetDeviceHoldCovered(const std::string& serial, bool hold) override;
@@ -557,6 +563,9 @@ class SessionImpl final : public Session, public InputSinkBase {
   }
   void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) override {
     std::lock_guard lock(mutex_);
+    ApplyChannelPolicy(policy);
+  }
+  void ApplyChannelPolicy(const DoormanChannelPolicy& policy) {  // mutex_ held
     if (policy == channelPolicy_) return;
     channelPolicy_ = policy;
 #ifdef LH_RUNTIME_USB
@@ -579,6 +588,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   // The room map's file is written, and watched for being deleted, on a thread of its own: with mutex_ held a slow disk
   // stopped every pose and every report for as long as it took.
   void QueueSave();
+  void WakeSaver();
   void SaverMain();
   // Here, waiting for the disk: a reset, the end. unlessDeleted: a file deleted meanwhile stays deleted.
   bool SaveRoomNow(std::string* error, bool unlessDeleted = false);
@@ -588,6 +598,8 @@ class SessionImpl final : public Session, public InputSinkBase {
   double HostTime(const Device& d, double deviceTime) const { return deviceTime + d.clockOffset; }
 
   SessionOptions options_;
+  SettingsReader settingsReader_;
+  bool settingsReady_ = true;  // direct input sinks need no file until Start requests one
   mutable std::mutex mutex_;
   std::map<DeviceId, Device> devices_;
   std::map<uint32_t, SessionBase> bases_;
@@ -597,10 +609,11 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::map<std::string, std::string> preinitFiles_;
   uint64_t roomResets_ = 0;
   std::thread saver_;
-  // Held while the file is touched, by either thread. The saver never takes mutex_, so waiting for this under it is safe.
+  // Never take mutex_ while holding the room file or saver lock.
   std::mutex fileMutex_;
   bool roomFileSeen_ = false;                   // fileMutex_
-  std::mutex saverMutex_;                       // the four below; never held while waiting for anything
+  std::mutex saverMutex_;
+  std::map<DeviceId, std::string> pendingPreinit_;
   std::condition_variable saverWake_;
   std::optional<std::string> pendingSave_;      // the map's text, the newest one
   bool saverStop_ = false, roomFileDeleted_ = false;
@@ -611,6 +624,8 @@ class SessionImpl final : public Session, public InputSinkBase {
   std::set<std::string> disableImuDevices_;
   double smoothPosition_ = DeviceTracker::kDefaultSmoothing, smoothRotation_ = DeviceTracker::kDefaultSmoothing;
   bool reportAcceleration_ = true;
+  void ConfigureHold(bool trackers, bool controllers, double seconds, bool body, bool arms);
+  bool explicitHold_ = false;
   bool holdCoveredTrackers_ = false, holdCoveredControllers_ = false;  // SetHoldCovered
   std::set<std::string> holdCoveredExcept_;  // settings.json: these aren't (SetDeviceHoldCovered)
   double holdCoveredSeconds_ = 120;
@@ -692,13 +707,18 @@ bool SessionImpl::Start(std::string* error) {
   if (!roomPath_.empty() && !room_.Load(roomPath_, &err)) Emit(SessionEventType::Log, "", err);
   room_.SetFrozen(std::getenv("LH_EVALUATE_ROOM") != nullptr);
   settingsPath_ = options_.settingsPath.empty() && !replay ? DefaultSettingsPath() : options_.settingsPath;
-  LoadSettings();  // settings.json "mixedLight" into mixed_
-  if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
-  for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
-  for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
   preinitDir_ = options_.preinitDirectory == "-" ? "" : options_.preinitDirectory.empty() && !replay ? DefaultPreinitDirectory()
                                                                                                     : options_.preinitDirectory;
-  LoadPreinit();
+  stop_ = false;
+  settingsReady_ = false;
+  if (!LoadSettings()) {
+    const auto why = "cannot read settings " + settingsPath_ + " (unreadable or invalid JSON)";
+    if (replay && !options_.replayRealtime) {
+      if (error) *error = why;
+      return false;
+    }
+    Emit(SessionEventType::Log, "", why + "; waiting for a valid file", LogLevel::Warn);
+  }
   std::string steamDb = options_.steamDatabasePath;
   if (steamDb.empty()) {
     std::vector<std::string> candidates;
@@ -729,7 +749,6 @@ bool SessionImpl::Start(std::string* error) {
     for (auto& text : room_.TakeLogs()) Emit(SessionEventType::Log, "", text);
     UpdateMixedRoom();
   }
-  stop_ = false;
   finished_ = false;
   syncSolve_ = replay && !options_.replayRealtime;
   // The solver thread starts only once Start can't fail any more: a failed Start left it
@@ -859,6 +878,7 @@ void SessionImpl::Stop() {
 
 void SessionImpl::ReplayMain() {
 #ifdef LH_RUNTIME_USB
+  if (!WaitForSettings()) { finished_ = true; return; }
   usb::ReportDecoder decoder(this);
   usb::RawCaptureReader reader;
   if (!reader.Open(options_.replayPath)) {
@@ -935,15 +955,25 @@ void SessionImpl::Emit(SessionEventType type, const std::string& serial, std::st
 }
 
 void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& configJson) {
+  if (!configJson.empty()) LoadScaleReferences(id, json::parse(configJson, nullptr, false));
   std::lock_guard lock(mutex_);
   Tick();
   auto& d = devices_[id];
   const bool wasAttached = d.attached;
-  const std::string config = configJson.empty() ? d.info.configJson : configJson;
   d.attached = true;
   d.preinitConnected = false;
   d.info.serial = id;
   d.lastData = now_;
+  if (!settingsReady_) {
+    if (!configJson.empty()) d.info.configJson = configJson;
+    return;
+  }
+  ConfigureAttached(id, configJson, wasAttached);
+}
+
+void SessionImpl::ConfigureAttached(const DeviceId& id, const std::string& configJson, bool wasAttached) {
+  auto& d = devices_.at(id);
+  const auto& config = configJson.empty() ? d.info.configJson : configJson;
   // A device that (re)connects starts in its default light mode: the mode is chosen and sent again, here and
   // not only with its first IMU sample. A Shiftall FlipVR on a Doorman Dongle sends nothing, IMU included,
   // until the host's mode and verbosity reach it (as on a cable), so it waited for us and we for its IMU.
@@ -958,7 +988,13 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
   // A radio reconnect is a new timestamp/protocol epoch, even when the device
   // JSON is identical; never take the duplicate-attach shortcut above for it.
   Emit(SessionEventType::Log, id, id + (wasAttached ? ": reattached with a new radio epoch" : ": attached"));
-  if (SetUpDevice(id, config) && !configJson.empty()) UpdatePreinit(id, configJson);
+  if (SetUpDevice(id, config) && !configJson.empty() && preinitFiles_.count(id)) {
+    {
+      std::lock_guard lock(saverMutex_);
+      pendingPreinit_[id] = configJson;
+    }
+    WakeSaver();
+  }
   if (d.tracker) UpdateLightMode(id, d);
 }
 
@@ -969,7 +1005,7 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
     TrackedObjectModel model;
     std::string err;
     if (!TrackedObjectModel::FromJson(config, &model, &err)) throw std::runtime_error(err);
-    ApplyModelScale(id, j.value("resource_root", ""), &model);
+    ApplyModelScale(id, &model);
     ApplyLearnedImu(id, config, &model);
     // A radio reconnect is a new timestamp/protocol epoch, not a duplicate attach.
     d.haveClock = false;
@@ -1070,15 +1106,17 @@ bool SessionImpl::SetUpDevice(const DeviceId& id, const std::string& config) {
   }
 }
 
-void SessionImpl::LoadPreinit() {
-  if (preinitDir_.empty()) return;
+std::map<DeviceId, std::string> SessionImpl::ReadPreinit() {
+  std::map<DeviceId, std::string> configs;
+  if (preinitDir_.empty()) return configs;
   std::error_code ec;
   std::vector<std::filesystem::path> files;
   for (const auto& e : std::filesystem::directory_iterator(platform::FsPath(preinitDir_), ec))
     if (e.path().extension() == ".json") files.push_back(e.path());
   std::sort(files.begin(), files.end());
-  std::lock_guard lock(mutex_);
+  if (onPreinitForTest) onPreinitForTest();
   for (const auto& file : files) {
+    if (stop_) break;
     const std::string config = ReadFile(platform::PathUtf8(file));
     // The serial: a file named like one (LHR-0704E07A.json, as `lhtool configs` saves
     // them), else the config's own (wired headsets' configs say "LHR-XXXXXXXX").
@@ -1087,42 +1125,39 @@ void SessionImpl::LoadPreinit() {
     try {
       const json j = json::parse(config);
       if (id.rfind("LHR-", 0) != 0) id = j.value("device_serial_number", "");
+      if (!id.empty()) LoadScaleReferences(id, j);
     } catch (const std::exception& e) {
+      std::lock_guard lock(mutex_);
       Emit(SessionEventType::Log, "", "preinit " + platform::PathUtf8(file) + ": " + e.what(), LogLevel::Warn);
       continue;
     }
     if (id.empty()) {
+      std::lock_guard lock(mutex_);
       Emit(SessionEventType::Log, "", "preinit " + platform::PathUtf8(file) + ": no serial (name the file <serial>.json)", LogLevel::Warn);
       continue;
     }
-    if (devices_.count(id)) continue;
-    preinitFiles_[id] = platform::PathUtf8(file);
-    auto& d = devices_[id];
-    d.info.serial = id;
-    if (SetUpDevice(id, config)) {  // created, not attached: connected but uninitialized until it connects
-      // Not a headset: a "connected" one would start the stock driver's display for nothing.
-      d.preinitConnected = d.info.role != DeviceRole::Hmd;
-      Emit(SessionEventType::Log, id, id + ": preinitialized from " + platform::PathUtf8(file.filename()) + " (uninitialized)");
-    }
+    if (configs.emplace(id, config).second) preinitFiles_[id] = platform::PathUtf8(file);
   }
+  return configs;
 }
 
 void SessionImpl::UpdatePreinit(const DeviceId& id, const std::string& config) {
   const auto file = preinitFiles_.find(id);
   if (file == preinitFiles_.end()) return;
   try {
-    // Same JSON (formatting aside): keep the file as it is.
-    if (json::parse(ReadFile(file->second)) == json::parse(config)) return;
-    const std::string temp = file->second + ".tmp";
-    {
-      std::ofstream out(platform::FsPath(temp), std::ios::binary | std::ios::trunc);
-      out << config;
-      out.close();  // a write error can show only when the buffer goes out
-      if (!out) throw std::runtime_error("cannot write " + temp);
-    }
-    platform::ReplaceFile(temp, file->second);  // rename doesn't replace a file on Windows
-    Emit(SessionEventType::Log, id, id + ": device config differs from preinit; using the device's and updating " + file->second);
+    bool changed = false;
+    platform::EditSettingsFile(file->second, [&](json& saved) {
+      if (!std::filesystem::exists(platform::FsPath(file->second))) return false;  // deleted while queued
+      auto live = json::parse(config);
+      if (saved == live) return false;
+      saved = std::move(live);
+      changed = true;
+      return true;
+    });
+    std::lock_guard lock(mutex_);
+    if (changed) Emit(SessionEventType::Log, id, id + ": device config differs from preinit; using the device's and updating " + file->second);
   } catch (const std::exception& e) {
+    std::lock_guard lock(mutex_);
     Emit(SessionEventType::Log, id, id + ": updating preinit " + file->second + ": " + e.what(), LogLevel::Warn);
   }
 }
@@ -2237,6 +2272,7 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
 }
 
 void SessionImpl::SolverMain() {
+  if (options_.replayPath.empty() && !WaitForSettings()) return;
   std::unique_lock lock(mutex_);
   while (!stop_) {
     solverWake_.wait_for(lock, std::chrono::milliseconds(100));
@@ -2367,6 +2403,10 @@ void SessionImpl::QueueSave() {
     std::lock_guard lock(saverMutex_);
     pendingSave_ = std::move(text);
   }
+  WakeSaver();
+}
+
+void SessionImpl::WakeSaver() {
   if (!saver_.joinable()) saver_ = std::thread([this] { SaverMain(); });
   saverWake_.notify_all();
 }
@@ -2387,10 +2427,19 @@ bool SessionImpl::SaveRoomNow(std::string* error, bool unlessDeleted) {
 
 void SessionImpl::SaverMain() {
   std::unique_lock lock(saverMutex_);
-  while (!saverStop_) {
-    saverWake_.wait_for(lock, std::chrono::seconds(1), [&] { return saverStop_ || (pendingSave_ && !roomFileDeleted_); });
+  for (;;) {
+    saverWake_.wait_for(lock, std::chrono::seconds(1), [&] {
+      return saverStop_ || !pendingPreinit_.empty() || (pendingSave_ && !roomFileDeleted_);
+    });
+    if (!pendingPreinit_.empty()) {
+      auto configs = std::exchange(pendingPreinit_, {});
+      lock.unlock();
+      for (const auto& [id, config] : configs) UpdatePreinit(id, config);
+      lock.lock();
+      if (!pendingPreinit_.empty()) continue;  // another attach during the write, even when stopping
+    }
     if (saverStop_) return;
-    if (roomFileDeleted_) continue;   // the session resets the room first
+    if (!persist_ || roomFileDeleted_) continue;
     lock.unlock();
     {
       std::lock_guard file(fileMutex_);
@@ -2548,10 +2597,10 @@ std::vector<SessionEvent> SessionImpl::PollEvents() {
 }
 
 void SessionImpl::LoadLearnedImu(const std::string& path) {
-  std::ifstream in(platform::FsPath(path));
+  auto in = platform::OpenExternalFile(platform::FsPath(path));
   if (!in) return;
   try {
-    const json j = json::parse(in);
+    const json j = json::parse(in.get());
     if (!j.contains("known_objects") || !j.at("known_objects").is_array()) return;
     auto vec = [](const json& o, const char* key, std::array<double, 3>* out) {
       if (!o.contains(key)) return false;
@@ -2580,24 +2629,31 @@ void SessionImpl::LoadLearnedImu(const std::string& path) {
   }
 }
 
-// Only where the device's own config has none: its values are its factory calibration.
-void SessionImpl::ApplyModelScale(const DeviceId& id, const std::string& resourceRoot, TrackedObjectModel* model) {
+void SessionImpl::LoadScaleReferences(const DeviceId& id, const json& config) {
+  if (!config.is_object()) return;
+  const auto field = config.find("resource_root");
+  const std::string resourceRoot = field != config.end() && field->is_string() ? field->get<std::string>() : "";
+  std::lock_guard discovery(scaleMutex_);  // Serialize duplicate discoveries without blocking pose readers.
   for (const std::string root : {std::string("lighthouse"), resourceRoot}) {
     if (root.empty() || !scaleRoots_.insert(root).second) continue;
     const std::string dir = DriverResourceDirectory(root);
     if (dir.empty()) continue;
-    std::ifstream in(std::filesystem::u8path(dir) / "lighthouse_scale.json", std::ios::binary);
-    if (!in) continue;
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto text = ReadFile(dir + "/lighthouse_scale.json");
+    if (text.empty()) continue;
     std::vector<ScaleReference> refs;
     std::string err;
-    if (!ParseScaleReferences(text, &refs, &err)) {
+    const bool ok = ParseScaleReferences(text, &refs, &err);
+    std::lock_guard lock(mutex_);
+    if (!ok) {
       Emit(SessionEventType::Log, id, "{" + root + "}/lighthouse_scale.json: " + err, LogLevel::Warn);
       continue;
     }
     Emit(SessionEventType::Log, id, "{" + root + "}/lighthouse_scale.json: " + std::to_string(refs.size()) + " reference objects", LogLevel::Info);
     for (auto& r : refs) scaleRefs_.push_back(std::move(r));
   }
+}
+
+void SessionImpl::ApplyModelScale(const DeviceId& id, TrackedObjectModel* model) {
   const auto match = ApplyScaleReference(scaleRefs_, &model->points);
   for (const auto& name : match.mismatched)
     Emit(SessionEventType::Log, id, id + ": similar CAD but scale mismatch to reference object " + name, LogLevel::Info);
@@ -2628,12 +2684,56 @@ void SessionImpl::ApplyLearnedImu(const DeviceId& id, const std::string& config,
     Emit(SessionEventType::Log, id, id + ": no IMU calibration in its config; using SteamVR's learned" + used, LogLevel::Info);
 }
 
-void SessionImpl::LoadSettings() {
-  if (settingsPath_.empty()) return;
-  std::ifstream in(platform::FsPath(settingsPath_));
-  if (!in) return;
+bool SessionImpl::LoadSettings() {
+  deviceSettingsEdited_ = false;
+  std::optional<json> file;
+  if (!settingsPath_.empty()) {
+    file = settingsReader_ ? settingsReader_(settingsPath_) : platform::ReadSettingsFile(settingsPath_);
+    if (!file) return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    // Retry a stale read before preinit. Edits during preinit then apply on top of the baseline.
+    if (stop_ || deviceSettingsEdited_) return false;
+    if (file) ApplySettings(*file);
+    if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
+    for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
+    for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
+  }
+  const auto saved = ReadPreinit();
+  std::lock_guard lock(mutex_);
+  if (stop_) return false;
+  settingsReady_ = true;
+  // USB can attach while settings are unavailable. Prefer live data, falling back by serial.
+  for (auto& [id, d] : devices_)
+    if (d.attached && !d.tracker && !d.info.configJson.empty()) ConfigureAttached(id, d.info.configJson);
+  for (const auto& [id, config] : saved) {
+    auto& d = devices_[id];
+    if (d.tracker) continue;
+    d.info.serial = id;
+    if (!SetUpDevice(id, config)) continue;
+    if (d.attached) UpdateLightMode(id, d);
+    else {
+      // A "connected" headset would start the stock driver's display for nothing.
+      d.preinitConnected = d.info.role != DeviceRole::Hmd;
+      Emit(SessionEventType::Log, id, id + ": preinitialized from " + preinitFiles_.at(id) + " (uninitialized)");
+    }
+  }
+  return true;
+}
+
+// Retry on the solver (the replay reader for captures), before exposing any devices.
+bool SessionImpl::WaitForSettings() {
+  if (settingsReady_) return true;
+  while (!stop_) {
+    if (LoadSettings()) return true;
+    if (!stop_) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return false;
+}
+
+void SessionImpl::ApplySettings(const json& j) {
   try {
-    const json j = json::parse(in);
     if (j.contains("controllers")) {
       const auto& controllers = j.at("controllers");
       if (!controllers.is_object()) throw std::runtime_error("controllers must be an object");
@@ -2647,7 +2747,6 @@ void SessionImpl::LoadSettings() {
     for (const auto& serial : j.value("disabledDevices", std::vector<std::string>{})) disabled_.insert(serial);
     for (const auto& serial : j.value("disableImuDevices", std::vector<std::string>{})) disableImuDevices_.insert(serial);
     for (const auto& serial : j.value("slideCoveredDevices", std::vector<std::string>{})) slideCoveredDevices_.insert(serial);
-    for (const auto& serial : j.value("holdCoveredExcept", std::vector<std::string>{})) holdCoveredExcept_.insert(serial);
     if (j.contains("mixedLight")) {
       // 1.0 and 2.0 base stations together: true/false, or
       // {"enabled": true, "controllers": true, "trackers": true, "scout": true, "preferLh2": false,
@@ -2674,7 +2773,7 @@ void SessionImpl::LoadSettings() {
       }
       mixed_ = o;
     }
-    channelPolicy_ = doorman_channels::ParsePolicy(j);
+    ApplyChannelPolicy(doorman_channels::ParsePolicy(j));
     if (j.contains("roles")) {
       // {"LHR-...": "left_hand" | "right_hand" | "generic_tracker"}, per device; the rest
       // follow their config's tracked_controller_role.
@@ -2688,10 +2787,24 @@ void SessionImpl::LoadSettings() {
   } catch (const std::exception& e) {
     Emit(SessionEventType::Log, "", "settings " + settingsPath_ + ": " + e.what());
   }
+  try {
+    for (const auto& serial : j.value("holdCoveredExcept", std::vector<std::string>{})) holdCoveredExcept_.insert(serial);
+    if (!explicitHold_)
+      ConfigureHold(j.value("holdCoveredTrackers", false), j.value("holdCoveredControllers", false),
+                    1e9,  // as the driver: held for as long as they're connected
+                    j.value("moveCoveredBody", j.value("moveCoveredLegs", false)), j.value("moveCoveredArms", false));
+  } catch (const std::exception& e) {
+    Emit(SessionEventType::Log, "", "settings " + settingsPath_ + ": " + e.what());
+  }
 }
 
 void SessionImpl::SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) {
   std::lock_guard lock(mutex_);
+  explicitHold_ = true;
+  ConfigureHold(trackers, controllers, seconds, body, arms);
+}
+
+void SessionImpl::ConfigureHold(bool trackers, bool controllers, double seconds, bool body, bool arms) {
   moveCoveredBody_ = body;
   moveCoveredArms_ = arms;
   holdCoveredTrackers_ = trackers;
@@ -2819,36 +2932,27 @@ void SessionImpl::SetMixedLight(const MixedLightOptions& options) {
     for (auto& [id, d] : devices_) StartMixedLight(d);
 }
 
-void SessionImpl::SaveSettings() {
-  if (settingsPath_.empty()) return;
+bool SessionImpl::SaveDeviceSetting(const char* key, const std::string& serial, bool enabled) {
+  if (settingsPath_.empty()) return true;
   try {
-    json j = json::object();
-    {
-      std::ifstream in(platform::FsPath(settingsPath_));
-      if (in) j = json::parse(in);
+    if (!settingsReader_) {
+      platform::EditSettingsFile(settingsPath_, [&](auto& settings) {
+        return platform::SetDevicePreference(settings, key, serial, enabled);
+      });
     }
-    j["disabledDevices"] = std::vector<std::string>(disabled_.begin(), disabled_.end());
-    if (!disableImuDevices_.empty() || j.contains("disableImuDevices"))
-      j["disableImuDevices"] = std::vector<std::string>(disableImuDevices_.begin(), disableImuDevices_.end());
-    if (!holdCoveredExcept_.empty() || j.contains("holdCoveredExcept"))
-      j["holdCoveredExcept"] = std::vector<std::string>(holdCoveredExcept_.begin(), holdCoveredExcept_.end());
-    const std::filesystem::path target(settingsPath_);
-    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
-    const std::string temp = settingsPath_ + ".tmp";
-    {
-      std::ofstream out(platform::FsPath(temp));
-      out << j.dump(2) << "\n";
-      out.close();
-      // A failed write must not replace the good file: its controllers and roles were lost.
-      if (!out) throw std::runtime_error("cannot write " + temp);
-    }
-    platform::ReplaceFile(temp, target);
+    // The driver has already updated its cache. Even a no-op in memory can supersede a read.
+    deviceSettingsEdited_ = true;
+    return true;
   } catch (const std::exception& e) {
+    std::lock_guard lock(mutex_);
     Emit(SessionEventType::Log, "", "saving settings " + settingsPath_ + ": " + e.what());
+    return false;
   }
 }
 
 void SessionImpl::SetDeviceImuDisabled(const std::string& serial, bool disabled) {
+  std::lock_guard edit(deviceSettingsMutex_);
+  if (!SaveDeviceSetting("disableImuDevices", serial, !disabled)) return;
   std::lock_guard lock(mutex_);
   if ((disableImuDevices_.count(serial) > 0) == disabled) return;
   if (disabled) disableImuDevices_.insert(serial);
@@ -2860,20 +2964,22 @@ void SessionImpl::SetDeviceImuDisabled(const std::string& serial, bool disabled)
     found->second.lastState = TrackingState::Disconnected;
   }
   Emit(SessionEventType::Log, serial, serial + (disabled ? ": IMU disabled (optical-only)" : ": IMU enabled"), LogLevel::Info);
-  SaveSettings();
 }
 
 void SessionImpl::SetDeviceHoldCovered(const std::string& serial, bool hold) {
+  std::lock_guard edit(deviceSettingsMutex_);
+  if (!SaveDeviceSetting("holdCoveredExcept", serial, hold)) return;
   std::lock_guard lock(mutex_);
   if (!holdCoveredExcept_.count(serial) == hold) return;
   if (hold) holdCoveredExcept_.erase(serial);
   else holdCoveredExcept_.insert(serial);
   if (auto found = devices_.find(serial); found != devices_.end() && found->second.tracker) ApplyHold(found->second);
   Emit(SessionEventType::Log, serial, serial + (hold ? ": kept when covered" : ": not kept when covered"), LogLevel::Info);
-  SaveSettings();
 }
 
 void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
+  std::lock_guard edit(deviceSettingsMutex_);
+  if (!SaveDeviceSetting("disabledDevices", serial, enabled)) return;
   std::lock_guard lock(mutex_);
   if (Enabled(serial) == enabled) return;
   if (enabled) disabled_.erase(serial);
@@ -2884,7 +2990,7 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
     auto& d = found->second;
     TrackedObjectModel model;
     if (TrackedObjectModel::FromJson(d.info.configJson, &model)) {
-      ApplyModelScale(serial, d.info.resourceRoot, &model);
+      ApplyModelScale(serial, &model);
       ApplyLearnedImu(serial, d.info.configJson, &model);
       model.serial = serial;
       d.tracker = std::make_unique<DeviceTracker>(serial, model, &room_);
@@ -2907,7 +3013,6 @@ void SessionImpl::SetDeviceEnabled(const std::string& serial, bool enabled) {
     d.lastState = TrackingState::Disconnected;
   }
   Emit(SessionEventType::DeviceEnabledChanged, serial, serial + (enabled ? " enabled" : " disabled"));
-  SaveSettings();
 }
 
 void SessionImpl::ResetRoom() {
@@ -2928,7 +3033,7 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
     if (!d.tracker) continue;
     TrackedObjectModel model;
     if (!TrackedObjectModel::FromJson(d.info.configJson, &model)) continue;
-    ApplyModelScale(id, d.info.resourceRoot, &model);
+    ApplyModelScale(id, &model);
     ApplyLearnedImu(id, d.info.configJson, &model);
     model.serial = id;
     d.tracker = std::make_unique<DeviceTracker>(id, model, &room_);
@@ -2988,6 +3093,10 @@ bool SessionImpl::SaveRoom(std::string* error) {
     return false;
   }
   return SaveRoomNow(error);
+}
+
+std::unique_ptr<DriverSession> DriverSession::Create(const SessionOptions& options, SettingsReader reader) {
+  return std::make_unique<SessionImpl>(options, std::move(reader));
 }
 
 }  // namespace runtime

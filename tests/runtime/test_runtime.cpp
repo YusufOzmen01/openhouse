@@ -8,11 +8,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <map>
 #include "platform/platform.hpp"
+#include "platform/settings_file.hpp"
+#include "runtime/driver_session.hpp"
 #include <random>
 #include <tuple>
 #include <sstream>
@@ -2771,13 +2775,226 @@ TEST(CoveredHold, ExceptListIsReadAndSaved) {
   std::filesystem::remove(path);
 }
 
+TEST(DeviceSettings, WaitsForBaselineBeforeExposingReplayedDevices) {
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  const auto path = std::filesystem::temp_directory_path() / ("lh-baseline-" + std::to_string(lh::platform::ProcessId()));
+  std::filesystem::create_directories(path / "preinit");
+  options.settingsPath = (path / "settings.json").string();
+  options.preinitDirectory = (path / "preinit").string();
+  std::ofstream(path / "preinit/LHR-SAVED.json") << kTestTrackerConfig;
+  options.disabledDevices = {"LHR-69965007"};
+  { std::ofstream(options.settingsPath) << "{"; }
+  std::string error;
+  options.replayRealtime = false;
+  EXPECT_FALSE(Session::Create(options)->Start(&error));
+  EXPECT_NE(error.find(options.settingsPath), std::string::npos);
+  options.replayRealtime = true;
+  auto session = Session::Create(options);
+  ASSERT_TRUE(session->Start(&error)) << error;
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const auto events = session->PollEvents();
+  EXPECT_EQ(std::count_if(events.begin(), events.end(), [&](const auto& e) {
+    return e.text.find(options.settingsPath) != std::string::npos;
+  }), 1);
+  auto* input = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(input, nullptr);
+  input->OnDeviceAttached(kTestTracker, kTestTrackerConfig);
+  EXPECT_TRUE(session->Snapshot().devices.empty());
+  EXPECT_EQ(input->CoveredHoldSeconds(), 0);
+  std::ofstream(options.settingsPath) << R"({"controllers":{"left":"LHR-69965007"},
+                                            "disabledDevices":["LHR-002169E6","LHR-SAVED","LHR-TEST-SOB"],
+                                            "disableImuDevices":["LHR-002169E6"],"holdCoveredExcept":["LHR-002169E6"],
+                                            "mixedLight":1,"holdCoveredTrackers":true})";
+  std::map<std::string, DeviceInfo> devices;
+  for (int i = 0; i < 100 && !(devices.count("LHR-69965007") && devices.count("LHR-002169E6")); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    for (const auto& d : session->Snapshot().devices) devices[d.info.serial] = d.info;
+  }
+  EXPECT_FALSE(session->MixedLight().enabled);
+  EXPECT_EQ(input->CoveredHoldSeconds(), 1e9);
+  session->Stop();
+  std::filesystem::remove_all(path);
+  for (const auto* id : {"LHR-69965007", "LHR-002169E6", "LHR-SAVED", kTestTracker}) {
+    ASSERT_TRUE(devices.count(id)) << id;
+    EXPECT_FALSE(devices.at(id).enabled) << id;
+  }
+  EXPECT_EQ(devices.at("LHR-69965007").controllerRole, "left_hand");
+  EXPECT_TRUE(devices.at("LHR-002169E6").imuDisabled);
+  EXPECT_FALSE(devices.at("LHR-002169E6").holdCovered);
+}
+
+TEST(DeviceSettings, DriverEditsInvalidateAnInFlightSettingsRead) {
+  using namespace std::chrono_literals;
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  options.replayRealtime = true;
+  options.replayTo = 0.15;
+  options.settingsPath = (std::filesystem::temp_directory_path() / ("lh-driver-" + std::to_string(lh::platform::ProcessId()))).string();
+  const std::string id = "LHR-002169E6";
+  std::promise<void> reading, resume;
+  int reads = 0;
+  auto session = DriverSession::Create(options, [&](const auto&) -> std::optional<nlohmann::json> {
+    if (++reads == 1) return {};  // Retry on the replay thread.
+    if (reads == 2) {
+      reading.set_value();
+      EXPECT_EQ(resume.get_future().wait_for(8s), std::future_status::ready);
+      return nlohmann::json{{"disabledDevices", {id}}, {"disableImuDevices", {id}}, {"holdCoveredExcept", {id}}};
+    }
+    return nlohmann::json::object();  // Updated driver cache.
+  });
+  ASSERT_TRUE(session->Start());
+  EXPECT_EQ(reading.get_future().wait_for(3s), std::future_status::ready);
+  // The driver has committed the edits, even though they match the current defaults.
+  auto edit = std::async(std::launch::async, [&] {
+    session->SetDeviceEnabled(id, true);
+    session->SetDeviceImuDisabled(id, false);
+    session->SetDeviceHoldCovered(id, true);
+    return session->Snapshot().devices.empty();
+  });
+  EXPECT_EQ(edit.wait_for(3s), std::future_status::ready);
+  resume.set_value();
+  EXPECT_TRUE(edit.get());
+  for (int i = 0; i < 500 && !session->Finished(); ++i) std::this_thread::sleep_for(10ms);
+  session->Stop();
+  EXPECT_EQ(reads, 3);
+  const auto devices = session->Snapshot().devices;
+  const auto tracker = std::find_if(devices.begin(), devices.end(), [&](const auto& d) { return d.info.serial == id; });
+  ASSERT_NE(tracker, devices.end());
+  EXPECT_TRUE(tracker->info.enabled);
+  EXPECT_FALSE(tracker->info.imuDisabled);
+  EXPECT_TRUE(tracker->info.holdCovered);
+}
+
+TEST(DeviceSettings, AttachmentsMergeWithPreinitRegardlessOfBaselineTiming) {
+  SessionOptions options;
+  options.replayPath = TestCapture("lh2-five-devices/input.lhraw");
+  if (!std::filesystem::exists(options.replayPath)) GTEST_SKIP();
+  const auto root = std::filesystem::temp_directory_path() / ("lh-preinit-" + std::to_string(lh::platform::ProcessId()));
+  std::filesystem::create_directories(root / "preinit");
+  options.settingsPath = (root / "settings.json").string();
+  options.preinitDirectory = (root / "preinit").string();
+  options.replayRealtime = true;
+  const auto saved = nlohmann::json::parse(kTestTrackerConfig);
+  auto live = saved;
+  live["model_number"] = "live";
+  for (const auto* id : {"LHR-EMPTY", "LHR-LIVE", "LHR-LATE", "LHR-SAVED", "LHR-BAD"})
+    std::ofstream(root / "preinit" / (std::string(id) + ".json")) << saved;
+  { std::ofstream(options.settingsPath) << "{"; }
+  using namespace std::chrono_literals;
+  std::promise<void> loading, resume;
+  auto session = DriverSession::Create(options, {});  // No driver reader: use standalone file edits.
+  session->onPreinitForTest = [&] {
+    loading.set_value();
+    EXPECT_EQ(resume.get_future().wait_for(6s), std::future_status::ready);
+  };
+  auto* sink = dynamic_cast<IInputSink*>(session.get());
+  ASSERT_NE(sink, nullptr);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  sink->OnDeviceAttached("LHR-EMPTY", "");
+  sink->OnDeviceAttached("LHR-LIVE", live.dump());
+  sink->OnDeviceAttached("LHR-BAD", "{");
+  std::ofstream(options.settingsPath) << R"({"disabledDevices":["LHR-SAVED"],"disableImuDevices":["LHR-SAVED"],
+                                            "holdCoveredExcept":["LHR-SAVED"],"holdCoveredTrackers":true})";
+  // Complete all three writes after applying settings but before publishing the cached tracker.
+  EXPECT_EQ(loading.get_future().wait_for(3s), std::future_status::ready);
+  EXPECT_EQ(sink->CoveredHoldSeconds(), 1e9);
+  session->SetDeviceEnabled("LHR-SAVED", true);
+  session->SetDeviceImuDisabled("LHR-SAVED", false);
+  session->SetDeviceHoldCovered("LHR-SAVED", true);
+  EXPECT_TRUE(session->Snapshot().devices.empty());
+  resume.set_value();
+  std::map<std::string, DeviceInfo> devices;
+  for (int i = 0; i < 2000 && !devices.count("LHR-SAVED"); ++i) {
+    std::this_thread::sleep_for(1ms);
+    for (const auto& d : session->Snapshot().devices) devices[d.info.serial] = d.info;
+  }
+  ASSERT_TRUE(devices.count("LHR-SAVED"));
+  const auto settings = nlohmann::json::parse(std::ifstream(options.settingsPath));
+  for (const auto* key : {"disabledDevices", "disableImuDevices", "holdCoveredExcept"}) EXPECT_TRUE(settings.at(key).empty());
+  EXPECT_TRUE(devices["LHR-SAVED"].connected);
+  EXPECT_TRUE(devices["LHR-SAVED"].enabled);
+  EXPECT_FALSE(devices["LHR-SAVED"].imuDisabled);
+  EXPECT_TRUE(devices["LHR-SAVED"].holdCovered);
+  for (const auto* id : {"LHR-EMPTY", "LHR-BAD", "LHR-LATE"}) EXPECT_EQ(devices[id].configJson, saved.dump());
+  EXPECT_EQ(devices["LHR-LIVE"].model, "live");
+  // Wait for a real pose before delaying storage. Timestamps during bootstrap only track clock offsets.
+  const auto poseTime = [&] {
+    for (const auto& u : session->Updates())
+      if (u.serial == "LHR-002169E6" && u.pose.valid) return u.pose.hostTime;
+    return 0.0;
+  };
+  double first = 0;
+  for (int i = 0; !first && i < 500; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    first = poseTime();
+  }
+  ASSERT_GT(first, 0);
+  lh::platform::SettingsLock storage;
+  ASSERT_TRUE(storage.Acquire(std::chrono::milliseconds(0), nullptr, root / "preinit"));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+  sink->OnDeviceAttached("LHR-LATE", live.dump());
+  double latest = 0;
+  while (latest < first + 0.05 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    latest = poseTime();
+  }
+  EXPECT_GE(latest, first + 0.05);
+  sink->OnDeviceAttached("LHR-EMPTY", live.dump());  // queued while the previous refresh is blocked
+  EXPECT_LT(std::chrono::steady_clock::now(), deadline);
+  EXPECT_TRUE(std::filesystem::remove(root / "preinit/LHR-LATE.json"));
+  storage.Release();
+  session->Stop();
+  EXPECT_FALSE(std::filesystem::exists(root / "preinit/LHR-LATE.json"));
+  for (const auto* file : {"LHR-LIVE.json", "LHR-EMPTY.json"})
+    EXPECT_EQ(nlohmann::json::parse(std::ifstream(root / "preinit" / file)), live);
+  std::filesystem::remove_all(root);
+}
+
+TEST(CoveredHold, DeviceEditsPreserveOtherKeysAndRespectHostPersistence) {
+  const auto path = std::filesystem::temp_directory_path() / ("lh-device-" + std::to_string(lh::platform::ProcessId()) + ".json");
+  SessionOptions options;
+  options.replayPath = "no-such-capture.lhraw";
+  options.settingsPath = path.string();
+  for (bool standalone : {false, true}) {
+    { std::ofstream(path) << "{}"; }
+    auto session = standalone ? Session::Create(options) : lh::runtime::DriverSession::Create(
+        options, [](const auto& file) { return lh::platform::ReadSettingsFile(file); });
+    std::string error;
+    session->Start(&error);
+    auto* input = dynamic_cast<IInputSink*>(session.get());
+    ASSERT_NE(input, nullptr);
+    input->OnDeviceAttached("A", kTestTrackerConfig);
+    // A second editor added B after startup.
+    std::ofstream(path) << R"({"vrchatCalibration":false,"disabledDevices":["B"],"disableImuDevices":["B"],"holdCoveredExcept":["B"]})";
+    session->SetDeviceEnabled("A", false);
+    session->SetDeviceImuDisabled("A", true);
+    session->SetDeviceHoldCovered("A", false);
+    const auto settings = nlohmann::json::parse(std::ifstream(path));
+    EXPECT_EQ(settings.at("vrchatCalibration"), false);
+    for (const auto* key : {"disabledDevices", "disableImuDevices", "holdCoveredExcept"})
+      EXPECT_EQ(settings.at(key), standalone ? nlohmann::json({"A", "B"}) : nlohmann::json({"B"}));
+    { std::ofstream(path) << "{"; }
+    session->SetDeviceEnabled("A", true);
+    const auto snapshot = session->Snapshot();
+    ASSERT_EQ(snapshot.devices.size(), 1u);
+    EXPECT_EQ(snapshot.devices.front().info.enabled, !standalone);
+    EXPECT_EQ(std::filesystem::file_size(path), 1u);
+    session->Stop();
+  }
+  std::filesystem::remove(path);
+}
+
 // A listed tracker is never held: covered (its light hidden in a replay), it's lost; another one is held.
 TEST(CoveredHold, ListedDeviceIsNeverHeld) {
   const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
   if (!std::filesystem::exists(capture)) GTEST_SKIP();
   const auto path = (std::filesystem::temp_directory_path() /
                      ("lh-test-hold-listed-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
-  { std::ofstream(path) << R"({"holdCoveredExcept": ["LHR-002169E6"]})"; }
+  { std::ofstream(path) << R"({"controllers":1,"holdCoveredTrackers":false,"holdCoveredExcept":["LHR-002169E6"]})"; }
   SessionOptions options;
   options.replayPath = capture;
   options.replayRealtime = false;

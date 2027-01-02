@@ -7,14 +7,14 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "lh/session.hpp"
-#include "platform/platform.hpp"
+#include "platform/settings_file.hpp"
 
 namespace lh::doorman_channels {
 
@@ -140,43 +140,23 @@ inline std::filesystem::path DriverSettingsPath() {
   return platform::FsPath(platform::ConfigDirectory() + "/settings.json");
 }
 
-inline DoormanChannelPolicy LoadPolicyFromSettings() {
-  std::ifstream in(DriverSettingsPath());
-  if (!in) return {};
-  const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
-  return ParsePolicy(j);
+inline std::optional<DoormanChannelPolicy> LoadPolicyFromSettings() {
+  auto settings = platform::ReadSettingsFile(platform::PathUtf8(DriverSettingsPath()));
+  if (!settings) return std::nullopt;
+  try {
+    return ParsePolicy(*settings);
+  } catch (const nlohmann::json::exception&) {
+    return std::nullopt;
+  }
 }
 
 // Atomically updates "doormanChannels" inside settings.json without touching unrelated settings.
 inline bool SavePolicyToSettings(const DoormanChannelPolicy& policy, std::string* error = nullptr) {
   try {
-    const auto path = DriverSettingsPath();
-    nlohmann::json j = nlohmann::json::object();
-    {
-      std::ifstream in(path);
-      if (in) {
-        j = nlohmann::json::parse(in, nullptr, false);
-        if (!j.is_object()) {
-          if (error) *error = "settings.json isn't valid JSON";
-          return false;
-        }
-      }
-    }
-    WritePolicy(j, policy);
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    auto temp = path;
-    temp += ".tmp";
-    {
-      std::ofstream out(temp);
-      out << j.dump(2) << "\n";
-      out.close();
-      if (!out) {
-        if (error) *error = "couldn't write settings.json.tmp";
-        return false;
-      }
-    }
-    platform::ReplaceFile(temp, path);
+    platform::EditSettingsFile(platform::PathUtf8(DriverSettingsPath()), [&](nlohmann::json& settings) {
+      WritePolicy(settings, policy);
+      return true;
+    });
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();
