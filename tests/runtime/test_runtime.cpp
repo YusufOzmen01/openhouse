@@ -2060,17 +2060,17 @@ TEST_F(SupportedPoseRecovery, RotatedIndependentCorrectionsWithSmoothing) {
 
 TEST_F(SupportedPoseRecovery, LateMixedCorrectionIsContinuous) {
   using V = Eigen::Vector3d;
-  for (bool rotated : {false, true}) for (bool smooth : {false, true}) {
+  for (bool rotated : {false, true}) {
     const V axis = rotated ? V(2, 3, -5).normalized() : V(1, 0, 0);
     const V lateral = rotated ? V(1, 1, 1).normalized() : V(0, 1, 0);
-    for (double edge : {-2., -1., 1., 2.}) {
-      V previousP = V::Zero(), previousQ = V::Zero();
+    auto check = [&](double edge, double side, double tau) {
+      V previousP = V::Zero(), previousQ = V::Zero(), previousNext = V::Zero();
       for (double delta : {-.0001, 0., .0001}) {
         const double k = edge + delta;
-        SCOPED_TRACE(testing::Message() << "rotated=" << rotated << " smooth=" << smooth << " k=" << k);
+        SCOPED_TRACE(testing::Message() << "rotated=" << rotated << " tau=" << tau << " k=" << k << " side=" << side);
         tracker = std::make_unique<DeviceTracker>("synthetic", model, &room);
         Seed();
-        tracker->SetSmoothing(smooth ? .04 : 0., smooth ? .06 : 0.);
+        tracker->SetSmoothing(tau, tau > 0 ? .06 : 0.);
         DeviceTrackerTestAccess::UpdateOutput(*tracker);
         ExpectRecovery();
         DeviceTrackerTestAccess::UpdateOutput(*tracker);
@@ -2096,7 +2096,7 @@ TEST_F(SupportedPoseRecovery, LateMixedCorrectionIsContinuous) {
         update(400);
         update(500);
         const auto before = tracker->Output().worldFromImu;
-        seed.baseFromImu.translation() += .018 * lateral + k * 1e-5 * axis;
+        seed.baseFromImu.translation() += side * lateral + k * 1e-5 * axis;
         const V jump = .018 * lateral + k * 5e-6 * axis;
         seed.baseFromImu.linear() = Eigen::AngleAxisd(jump.norm(), jump.normalized()) * seed.baseFromImu.linear();
         update(504);
@@ -2104,15 +2104,30 @@ TEST_F(SupportedPoseRecovery, LateMixedCorrectionIsContinuous) {
         const V p = out.translation() - before.translation();
         const Eigen::AngleAxisd turn(out.linear() * before.linear().transpose());
         const V q = turn.angle() * turn.axis();
+        update(508);
+        const V next = tracker->Output().worldFromImu.translation();
         if (delta >= 0) {
           EXPECT_NEAR(axis.dot(p - previousP), 0., 1e-7);
           EXPECT_NEAR(axis.dot(q - previousQ), 0., 1e-7);
           EXPECT_NEAR(lateral.dot(p - previousP), 0., 1e-5);
           EXPECT_NEAR(lateral.dot(q - previousQ), 0., 1e-5);
+          EXPECT_LT((next - previousNext).norm(), 1e-5);
         }
         previousP = p;
         previousQ = q;
+        previousNext = next;
       }
+    };
+    for (double edge : {-2., -1., 0., 1., 2.}) {
+      check(edge, .018, 0.);
+      check(edge, .018, .04);
+    }
+    // Halfway through the blend, put either share at 100 mm now or one frame later.
+    const double pending = .018 * std::exp(-.104 / .25);
+    const double share = .5 * (1. - (.018 - pending) / pending);
+    for (double edge : {.5, 1.5}) for (double limit : {.1, .1 * std::exp(.004 / .375)}) {
+      check(edge, limit / (1. - share), .15);
+      check(edge, std::sqrt(limit * limit - pending * pending) / share, .15);
     }
   }
 }
@@ -2214,6 +2229,9 @@ TEST_F(SupportedPoseRecovery, LongHoldReleasesOnlyTheRemainingDisplacement) {
 
 TEST_F(SupportedPoseRecovery, ResidualGlideAcrossImuGap) { CheckLateRelease(0, 1, .0082, true); }
 TEST_F(SupportedPoseRecovery, MirroredResidualGlideAcrossImuGap) { CheckLateRelease(0, -1, .0082, true); }
+TEST_F(SupportedPoseRecovery, ShallowAcuteReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .008015); }
+TEST_F(SupportedPoseRecovery, ShallowObtuseReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .007985); }
+TEST_F(SupportedPoseRecovery, MirroredShallowReversalAcrossImuGap) { CheckLateRelease(0, -1, .008015, true); }
 TEST_F(SupportedPoseRecovery, AcuteReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .0082); }
 TEST_F(SupportedPoseRecovery, MirroredAcuteReversalDoesNotOvershoot) { CheckLateRelease(0, -1, .0082); }
 TEST_F(SupportedPoseRecovery, ObtuseReversalDoesNotOvershoot) { CheckLateRelease(0, 1, .0078); }
