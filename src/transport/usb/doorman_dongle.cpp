@@ -59,6 +59,15 @@ std::string ConfigSerial(const std::string& json) {
   return json.substr(a + 1, b - a - 1);
 }
 
+// A serial for a slot whose config's device_serial_number is not its own. Tundra Trackers all ship
+// the same "device_serial_number" (LHR-A6B3A15B), so two of them on one dongle collide; the pairing
+// id is the radio's FICR DEVICEID, unique per device and the same on every run.
+std::string PairSerial(const std::array<uint8_t, 8>& id) {
+  char serial[16];
+  std::snprintf(serial, sizeof serial, "LHR-%08X", unsigned(Rd32(id.data()) * 2654435761u ^ Rd32(id.data() + 4)));
+  return serial;
+}
+
 void AddSensorType(std::string* json, int type) {
   const size_t brace = json->find('{');
   if (brace == std::string::npos || json->find("\"sensor_type\"") != std::string::npos) return;
@@ -712,6 +721,7 @@ void DoormanDongle::Pump(double now) {
       s.workerDone = false;
       if (s.serial.empty() && !s.fetchedSerial.empty()) {
         s.serial = s.fetchedSerial;
+        s.serialFromConfig = true;
         s.gyro = s.fetchedGyro;
         s.accel = s.fetchedAccel;
       }
@@ -1458,6 +1468,7 @@ void DoormanDongle::OnIdent(int slot, const uint8_t* f, int n) {
   s.waiting = false;
   s.waitConfig.clear();
   s.serial = serial;
+  s.serialFromConfig = false;
   s.gyro = int8_t(f[6]);
   s.accel = int8_t(f[7]);
   const uint32_t hw = Rd32(f + 8);
@@ -1573,7 +1584,19 @@ int DoormanDongle::FeatureRead(int slot, uint8_t* data, size_t size) {
 void DoormanDongle::Attach(int slot, const std::string& configIn) {
   Slot& s = slots_[slot];
   if (carriers_) {
-    if (const auto other = carriers_->Take(s.serial, serial_, slot)) {
+    auto other = carriers_->Take(s.serial, serial_, slot);
+    if (other && other->dongle == serial_ && s.serialFromConfig && s.havePairId) {
+      // Another slot of this dongle claims the same serial. A dongle doesn't carry one device twice, so
+      // these are two devices whose configs name one serial (every Tundra Tracker's says
+      // "device_serial_number": "LHR-A6B3A15B"). Give this slot a serial of its own from its pairing id.
+      const std::string shared = s.serial;
+      s.serial = PairSerial(s.pairId);
+      s.serialFromConfig = false;
+      log_(LogLevel::Info, shared + ": slot " + std::to_string(slot) + " reads the same serial as another slot of this " +
+                               "dongle; using " + s.serial + " from its pairing id");
+      other = carriers_->Take(s.serial, serial_, slot);
+    }
+    if (other) {
       if (!s.waiting) {  // once per episode: it waits until the other lets go or this slot goes quiet
         if (other->slot < 0)
           log_(LogLevel::Info, s.serial + ": plugged in by USB; Doorman Dongle " + serial_ + " slot " +
@@ -1797,6 +1820,7 @@ void DoormanDongle::ResetSlot(int slot) {
   s.silentStage = 0;
   if (s.attached) Detach(slot);
   s.serial.clear();
+  s.serialFromConfig = false;
   s.noIdent = false;
   s.identTries = 0;
   s.identAskT = 0;

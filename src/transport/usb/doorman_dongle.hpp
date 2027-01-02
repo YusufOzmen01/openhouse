@@ -220,6 +220,7 @@ class DoormanDongle {
     bool waiting = false;
     std::string waitConfig;
     DeviceId serial;
+    bool serialFromConfig = false;   // serial is the config's device_serial_number (no 'H' identity)
     int8_t gyro = -1, accel = -1;
     int sensorType = -1;
     uint16_t epImu = 0, epOpt = 0, epBtn = 0;

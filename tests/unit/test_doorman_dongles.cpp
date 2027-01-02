@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <zlib.h>
 #include <hidapi/hidapi.h>
 
 #include "usb_transport.hpp"
@@ -3094,4 +3095,90 @@ TEST(UsbFailsafe, ReplugsSleepAndUnusedDonglesDontCount) {
   FailsafeRun idle;   // nothing opened it
   for (int i = 0; i < 8; ++i) { ++idle.resets; idle.Run(2000, true, false, false); }
   EXPECT_EQ(idle.why, 0);
+}
+
+// Every Tundra Tracker's config names the same device_serial_number (LHR-A6B3A15B). A Doorman slot with no
+// 'H' identity takes its serial from the config, so several Tundras on one dongle claimed one serial: the
+// first attached, the rest waited ("also on ...; kept on ...") for good. A slot whose config serial is
+// already held by another slot of the same dongle now takes a serial of its own from its pairing id (the
+// FICR DEVICEID in the 0x25 slot table).
+TEST_F(Doorman, ASharedConfigSerialOnASecondSlotGetsASerialFromItsPairingId) {
+  const std::string shared = "LHR-A6B3A15B";
+  const std::vector<uint8_t> pair0 = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87};
+  const std::vector<uint8_t> pair1 = {0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28};
+  const auto pairSerial = [](const std::vector<uint8_t>& id) {
+    uint32_t a, b;
+    std::memcpy(&a, id.data(), 4);
+    std::memcpy(&b, id.data() + 4, 4);
+    char s[16];
+    std::snprintf(s, sizeof s, "LHR-%08X", unsigned(a * 2654435761u ^ b));
+    return std::string(s);
+  };
+  // The Tundra's config over the radio: one zlib stream (features 0x10/0x11), its IMU ranges (0x01) and hw id (0x05).
+  const std::string json = R"({"device_serial_number":"LHR-A6B3A15B"})";
+  std::vector<uint8_t> z(compressBound(static_cast<uLong>(json.size())));
+  uLongf zn = static_cast<uLongf>(z.size());
+  ASSERT_EQ(compress(z.data(), &zn, reinterpret_cast<const Bytef*>(json.data()), static_cast<uLong>(json.size())), Z_OK);
+  z.resize(zn);
+  size_t off[2] = {0, 0};
+  fake::onWrite = [&](fake::Handle& h, const std::vector<uint8_t>& w) {
+    if (h.path != "A0" || w.size() < 8 || w[1] != 0x21) return;
+    const int slot = w[3];
+    if (slot < 0 || slot > 1) return;
+    const std::vector<uint8_t> f(w.begin() + 5, w.begin() + 5 + w[4]);
+    if (f.size() < 3 || f[0] != 0xC5) return;   // a feature request: [0xC5][tag][id]
+    const uint8_t tag = f[1], id = f[2];
+    std::vector<uint8_t> d;   // after [0xC4][tag]: the feature reply's bytes from the second on
+    if (id == 0x10) {
+      d = {uint8_t(z.size() >> 8), uint8_t(z.size())};
+      off[slot] = 0;
+    } else if (id == 0x11) {
+      const size_t n = std::min<size_t>(16, z.size() - off[slot]);
+      d.push_back(uint8_t(n));
+      d.insert(d.end(), z.begin() + off[slot], z.begin() + off[slot] + n);
+      off[slot] += n;
+    } else if (id == 0x01) {
+      d = {3, 2};   // IMU ranges: gyro 3, accel 2
+    } else if (id == 0x05) {
+      d.assign(44, 0);
+      d[0] = 1;     // build
+      d[40] = 9;    // hw id low byte: sensor type 9
+    } else {
+      return;
+    }
+    std::vector<uint8_t> frame = {0xC4, tag};
+    frame.insert(frame.end(), d.begin(), d.end());
+    if (fake::Handle* sh = fake::Open("A" + std::to_string(slot % 4))) sh->input.push_back(Stream(slot, frame));
+  };
+
+  Plug("A", L"TESTA");
+  Step();
+  std::vector<uint8_t> slots(63, 0);
+  slots[0] = 0x25;
+  slots[3] = 1;   // slot 0 paired
+  std::memcpy(&slots[5], pair0.data(), 8);
+  slots[13] = 1;  // slot 1 paired
+  std::memcpy(&slots[15], pair1.data(), 8);
+  Queue("A0", slots);
+  Step();
+
+  // Slot 0 alone: no 'H' identity comes, so it reads its config over the radio and takes the config serial.
+  Queue("A0", Live(0b01));
+  for (int i = 0; i < 200 && sink.attached.empty(); ++i) {
+    Step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_EQ(sink.attached, (std::vector<std::string>{shared}));
+
+  // Slot 1 has the same config serial: instead of waiting for slot 0 to let go, it gets a serial from
+  // its own pairing id.
+  Queue("A0", Live(0b11));
+  for (int i = 0; i < 200 && sink.attached.size() < 2; ++i) {
+    Step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sink.attached, (std::vector<std::string>{shared, pairSerial(pair1)}));
+  EXPECT_EQ(sink.CountContaining(pairSerial(pair1) + ": connected on Doorman Dongle OHDG-TESTA slot 1"), 1u);
+  EXPECT_EQ(sink.CountContaining(shared + ": slot 1 reads the same serial as another slot of this dongle; using " +
+                                 pairSerial(pair1) + " from its pairing id"), 1u);
 }
