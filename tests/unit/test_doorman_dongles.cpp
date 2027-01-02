@@ -1064,7 +1064,9 @@ TEST_F(Doorman, RecoveredSettingsReachRunningTransport) {
   lh::SessionOptions options;
   options.settingsPath = (configs / "settings.json").string();
   options.steamConfigDir = configs.string();
-  options.steamDatabasePath = options.preinitDirectory = "-";
+  options.preinitDirectory = "-";
+  options.steamDatabasePath = (configs / "lighthousedb.json").string();
+  { std::ofstream(options.steamDatabasePath) << "{}"; }
   options.roomMapPath = (configs / "room.json").string();
   options.saveRoomMap = false;
   { std::ofstream(options.settingsPath) << "{"; }
