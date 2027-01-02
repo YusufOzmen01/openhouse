@@ -293,6 +293,7 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
     fs::path poses = recording;
     poses.replace_extension(".driver.jsonl.gz");
     if (fs::exists(poses, ec)) files.push_back({"recording/" + PathUtf8(poses.filename()), poses});
+    if (ec) return fail("cannot inspect " + PathUtf8(poses) + ": " + ec.message());
   }
   const fs::path logs = platform::FsPath(platform::SteamRoot()) / "logs";
   for (const char* name : {"vrserver.txt", "vrserver.previous.txt"})
@@ -328,7 +329,7 @@ std::string SaveBugReportOnce(const BugReportOptions& options, std::string* erro
   for (const auto& [name, source] : files) {
     auto in = platform::OpenExternalFile(source);
     if (in) ok = writer.AddFile(name, in.get(), source == recording);
-    else if (source == recording) ok = false;
+    else if (name.starts_with("recording/")) ok = false;
     else info << "missing: " << PathUtf8(source) << "\n";
     if (!ok) {
       writer.Close();
