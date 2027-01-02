@@ -2133,6 +2133,42 @@ TEST_F(SupportedPoseRecovery, LateMixedCorrectionIsContinuous) {
   }
 }
 
+TEST_F(SupportedPoseRecovery, TinyCorrectionsKeepTheExistingLateralDecay) {
+  // At 528 ms the earlier glide has caught up for the first start time only.
+  for (int start : {352, 400}) {
+    double previous = 0;
+    for (double dx : {9.9e-6, 10.1e-6}) {
+      tracker = std::make_unique<DeviceTracker>("synthetic", model, &room);
+      Seed();
+      tracker->SetSmoothing(.06, .06);
+      DeviceTrackerTestAccess::UpdateOutput(*tracker);
+      ExpectRecovery();
+      DeviceTrackerTestAccess::UpdateOutput(*tracker);
+      LighthouseDirect::Seed seed;
+      seed.base = 3;
+      seed.calibrated = true;
+      seed.baseFromImu = tracker->Output().worldFromImu;
+      for (int ms = 0; ms <= 528; ms += 4) {
+        seed.time = 10.204 + .001 * ms;
+        if (ms == start) seed.baseFromImu.translation().x() += .054;
+        if (ms == 504) seed.baseFromImu.translation().y() += .110;
+        if (ms == 528) seed.baseFromImu.translation().x() += dx;
+        const double before = tracker->Output().worldFromImu.translation().y();
+        ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
+        DeviceTrackerTestAccess::Now(*tracker, seed.time);
+        DeviceTrackerTestAccess::UpdateOutput(*tracker);
+        const auto out = tracker->Output();
+        ASSERT_TRUE(out.valid);
+        ASSERT_EQ(out.primary, 3u);
+        if (ms != 528) continue;
+        const double step = out.worldFromImu.translation().y() - before;
+        if (dx > 1e-5) EXPECT_NEAR(step, previous, 1e-5) << start;
+        previous = step;
+      }
+    }
+  }
+}
+
 TEST_F(SupportedPoseRecovery, ZeroSmoothingGlidesOnlyTheHandover) {
   tracker->SetSmoothing(0, 0);
   DeviceTrackerTestAccess::UpdateOutput(*tracker);

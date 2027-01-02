@@ -1232,7 +1232,7 @@ void DeviceTracker::UpdateOutput() {
     handoverHold_ = false;
     offsetP_.setZero();
     offsetQ_.setIdentity();
-    glidedP_ = glidedQ_ = 0;
+    glidedP_ = glidedQ_ = transferP_ = 0;
     handoverP_.setZero();
     handoverQ_.setIdentity();
     return;
@@ -1279,7 +1279,7 @@ void DeviceTracker::UpdateOutput() {
     haveSmooth_ = true;
     offsetP_.setZero();
     offsetQ_.setIdentity();
-    glidedP_ = glidedQ_ = 0;
+    glidedP_ = glidedQ_ = transferP_ = 0;
     handoverP_.setZero();
     handoverQ_.setIdentity();
     if (darkPose_) {  // light back after a covered hold: glide from the held pose as shown
@@ -1296,7 +1296,7 @@ void DeviceTracker::UpdateOutput() {
   } else {
     // A reset after contradictory light can change primary just like a seeded handover.
     if (raw.primary != lastRaw_.primary) {
-      glidedP_ = glidedQ_ = 0;
+      glidedP_ = glidedQ_ = transferP_ = 0;
       handedOverAt_ = Now();
       handoverP_ += offsetP_;
       handoverQ_ = offsetQ_ * handoverQ_;
@@ -1354,10 +1354,10 @@ void DeviceTracker::UpdateOutput() {
         return glide;
       };
       if (!switching && correctP && handoverP_.squaredNorm() > 0) {
-        // Keep the blend through decay even if the shown amount later catches up.
-        transferP_ = lateralShare(glidedP_, handoverP_.norm()) * offsetP_.norm();
+        // Split only the new jump. A tiny correction must not restart another axis's decay.
+        transferP_ = std::max(transferP_, lateralShare(glidedP_, handoverP_.norm()) * jumpP.norm());
         const Eigen::Vector3d total = handoverP_ + offsetP_;
-        handoverP_ = remaining(handoverP_, offsetP_, glidedP_, kMicroJumpP);
+        handoverP_ = remaining(handoverP_, -jumpP, glidedP_, kMicroJumpP);
         offsetP_ = total - handoverP_;
       }
       if (!switching && correctQ && handoverQ_.vec().squaredNorm() > 0) {
@@ -1382,7 +1382,9 @@ void DeviceTracker::UpdateOutput() {
         if (gap < 0) return slowdown * smoothPosition_;
         return (slowdown - (slowdown - 1.) * gap / blend) * smoothPosition_;
       };
-      const double tauP = positionTau(offsetP_.norm(), std::min(width, transferP_));
+      const double length = offsetP_.norm();
+      const double blend = std::min(width, transferP_);
+      const double tauP = positionTau(length, blend);
       const double tauQ = smoothRotation_;
       // The glide runs on output time: dt is filter time, and across a reacquire it
       // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
@@ -1394,6 +1396,8 @@ void DeviceTracker::UpdateOutput() {
       offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
       const double glideP = std::exp(-step / std::max(kHandoverGlide, positionTau(pending, width)));
       const double glideQ = std::exp(-step / std::max(kHandoverGlide, tauQ));
+      // Retire the allowance once the residual reaches ordinary smoothing.
+      if (large - length * keepP >= std::min(blend, pending * glideP)) transferP_ = 0;
       glidedP_ += (1. - glideP) * pending;
       if (handoverQ_.vec().squaredNorm() > 0) glidedQ_ += (1. - glideQ) * Eigen::AngleAxisd(handoverQ_).angle();
       handoverP_ *= glideP;
@@ -1401,7 +1405,7 @@ void DeviceTracker::UpdateOutput() {
     } else if (dt >= 0.25 || dt < -0.25) {
       offsetP_.setZero();
       offsetQ_.setIdentity();
-      glidedP_ = glidedQ_ = 0;
+      glidedP_ = glidedQ_ = transferP_ = 0;
       handoverP_.setZero();
       handoverQ_.setIdentity();
     }
@@ -1416,6 +1420,7 @@ void DeviceTracker::UpdateOutput() {
   handoverHold_ = false;
   const auto holdPosition = [&](const Eigen::Vector3d& shown) {
     handoverHold_ = switching;
+    transferP_ = 0;
     if (switching) {
       glidedP_ = 0;
       handoverP_ = shown - p;
