@@ -1,4 +1,5 @@
 #include "self_update.hpp"
+#include "update_folder.hpp"
 
 #include <lh/github.hpp>
 
@@ -106,9 +107,7 @@ void Download(const std::string& url, const fs::path& to, const std::function<vo
 fs::path DownloadLatestPackage(const std::function<void(float, const std::string&)>& status, std::string* tag) {
   std::error_code ec;
   // In openhouse's own folder, not the temp folder: /tmp can be mounted noexec.
-  const fs::path dir = DataDirectory() / "update";
-  fs::remove_all(dir, ec);
-  fs::create_directories(dir, ec);
+  const fs::path dir = NewUpdateFolder(DataDirectory() / "update", ec);
   if (ec) throw std::runtime_error("Couldn't make a temporary folder: " + ec.message());
   const fs::path archive = dir / (std::string("package") + kSuffix);
   const fs::path unpacked = dir / "package";
