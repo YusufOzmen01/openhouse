@@ -1757,7 +1757,7 @@ class SupportedPoseRecovery : public testing::Test {
       Feed(2, 10.02 + i * 0.02, sensors);
     }
   }
-  void CheckIndependentCorrections(double positionTau, double rotationTau,
+  void CheckIndependentCorrections(double positionTau, double rotationTau, double distance,
                                    const Eigen::Vector3d& primary = Eigen::Vector3d::UnitX(),
                                    const Eigen::Vector3d& ordinary = Eigen::Vector3d::UnitY()) {
     tracker->SetSmoothing(positionTau, rotationTau);
@@ -1772,7 +1772,7 @@ class SupportedPoseRecovery : public testing::Test {
       // 512 ms into the glide, an ordinary correction arrives on a perpendicular axis.
       seed.time = 10.216 + i * .016;
       seed.baseFromImu = held;
-      seed.baseFromImu.translation() += .2 * primary + (i >= 32 ? .018 : 0.) * ordinary;
+      seed.baseFromImu.translation() += .2 * primary + (i >= 32 ? distance : 0.) * ordinary;
       seed.baseFromImu.linear() = Eigen::AngleAxisd(i >= 32 ? .02 : 0., ordinary) *
                                 Eigen::AngleAxisd(.1, primary) * held.linear();
       ASSERT_TRUE(DeviceTrackerTestAccess::Core(*tracker).SeedPose(seed));
@@ -1789,7 +1789,7 @@ class SupportedPoseRecovery : public testing::Test {
       };
       const Eigen::Vector3d correction = pose.translation() - held.translation();
       EXPECT_NEAR(correction.dot(primary), .2 * glide, 1e-6) << i;
-      EXPECT_NEAR(correction.dot(ordinary), .018 * shown(positionTau), 1e-6) << i;
+      EXPECT_NEAR(correction.dot(ordinary), distance * shown(positionTau), 1e-6) << i;
       const Eigen::Matrix3d expected = Eigen::AngleAxisd(.02 * shown(rotationTau), ordinary) *
                                        Eigen::AngleAxisd(.1 * glide, primary) * held.linear();
       EXPECT_LT(Eigen::AngleAxisd(pose.linear() * expected.transpose()).angle(), 1e-6) << i;
@@ -2047,15 +2047,16 @@ TEST_F(SupportedPoseRecovery, EqualTimeReturnAndSubsequentOrdinaryCorrections) {
   }
 }
 
-TEST_F(SupportedPoseRecovery, IndependentCorrectionsAtZero) { CheckIndependentCorrections(0, 0); }
-TEST_F(SupportedPoseRecovery, IndependentCorrectionsWithSmoothing) { CheckIndependentCorrections(.04, .06); }
+TEST_F(SupportedPoseRecovery, IndependentCorrectionsAtZero) { CheckIndependentCorrections(0, 0, .018); }
+TEST_F(SupportedPoseRecovery, IndependentCorrectionsWithSmoothing) { CheckIndependentCorrections(.04, .06, .018); }
+TEST_F(SupportedPoseRecovery, LargeIndependentCorrectionsWithSmoothing) { CheckIndependentCorrections(.04, .06, .09); }
 
 TEST_F(SupportedPoseRecovery, RotatedIndependentCorrectionsAtZero) {
-  CheckIndependentCorrections(0, 0, Eigen::Vector3d(1, 0, -1).normalized(), Eigen::Vector3d(1, 0, 1).normalized());
+  CheckIndependentCorrections(0, 0, .018, Eigen::Vector3d(1, 0, -1).normalized(), Eigen::Vector3d(1, 0, 1).normalized());
 }
 
 TEST_F(SupportedPoseRecovery, RotatedIndependentCorrectionsWithSmoothing) {
-  CheckIndependentCorrections(.04, .06, Eigen::Vector3d(1, 0, -1).normalized(), Eigen::Vector3d(1, 0, 1).normalized());
+  CheckIndependentCorrections(.04, .06, .018, Eigen::Vector3d(1, 0, -1).normalized(), Eigen::Vector3d(1, 0, 1).normalized());
 }
 
 TEST_F(SupportedPoseRecovery, LateMixedCorrectionIsContinuous) {

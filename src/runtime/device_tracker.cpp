@@ -1337,9 +1337,10 @@ void DeviceTracker::UpdateOutput() {
       const bool correctQ = Eigen::AngleAxisd(jumpQ).angle() > threshQ;
       if (correctP) dp -= jumpP;
       if (correctQ) dq = dq * jumpQ.conjugate();
+      const auto lateralShare = [](double shown, double pending) { return std::max(0., 1. - shown / pending); };
       // Cancel only the opposing projection along the glide, in metres or rotation vectors.
-      const auto remaining = [&ramp](Eigen::Vector3d glide, const Eigen::Vector3d& ordinary,
-                                     double shown, double resolution) {
+      const auto remaining = [&](Eigen::Vector3d glide, const Eigen::Vector3d& ordinary,
+                                 double shown, double resolution) {
         const double length = glide.norm();
         const double along = glide.dot(ordinary) / length;
         // Leave perpendicular motion independent, but fully limit a resolved reversal.
@@ -1349,10 +1350,12 @@ void DeviceTracker::UpdateOutput() {
         // the fast lateral share to the same shown/pending ratio to avoid overshoot.
         const Eigen::Vector3d lateral = ordinary - (along / length) * glide;
         glide *= 1. + weight * std::clamp(along / length, -1., 0.);
-        glide += weight * std::max(0., 1. - shown / length) * lateral;
+        glide += weight * lateralShare(shown, length) * lateral;
         return glide;
       };
       if (!switching && correctP && handoverP_.squaredNorm() > 0) {
+        // Keep the blend through decay even if the shown amount later catches up.
+        transferP_ = lateralShare(glidedP_, handoverP_.norm()) * offsetP_.norm();
         const Eigen::Vector3d total = handoverP_ + offsetP_;
         handoverP_ = remaining(handoverP_, offsetP_, glidedP_, kMicroJumpP);
         offsetP_ = total - handoverP_;
@@ -1373,13 +1376,13 @@ void DeviceTracker::UpdateOutput() {
       constexpr double large = .1, slowdown = 2.5;
       const double pending = handoverP_.norm();
       const double width = std::min(pending, large - large / slowdown);
-      const auto positionTau = [&](double length) {
+      const auto positionTau = [&](double length, double blend) {
         const double gap = large - length;
-        if (gap >= width) return smoothPosition_;
+        if (gap >= blend) return smoothPosition_;
         if (gap < 0) return slowdown * smoothPosition_;
-        return (slowdown - (slowdown - 1.) * gap / width) * smoothPosition_;
+        return (slowdown - (slowdown - 1.) * gap / blend) * smoothPosition_;
       };
-      const double tauP = positionTau(offsetP_.norm());
+      const double tauP = positionTau(offsetP_.norm(), std::min(width, transferP_));
       const double tauQ = smoothRotation_;
       // The glide runs on output time: dt is filter time, and across a reacquire it
       // spans the whole dark gap, so a 41 cm correction went 37 % through in one frame
@@ -1389,7 +1392,7 @@ void DeviceTracker::UpdateOutput() {
       const double keepQ = tauQ > 0 ? std::exp(-step / tauQ) : 0.0;
       offsetP_ *= keepP;
       offsetQ_ = Eigen::Quaterniond::Identity().slerp(keepQ, offsetQ_);
-      const double glideP = std::exp(-step / std::max(kHandoverGlide, positionTau(pending)));
+      const double glideP = std::exp(-step / std::max(kHandoverGlide, positionTau(pending, width)));
       const double glideQ = std::exp(-step / std::max(kHandoverGlide, tauQ));
       glidedP_ += (1. - glideP) * pending;
       if (handoverQ_.vec().squaredNorm() > 0) glidedQ_ += (1. - glideQ) * Eigen::AngleAxisd(handoverQ_).angle();

@@ -297,6 +297,7 @@ class DeviceTracker {
   Eigen::Vector3d handoverP_ = Eigen::Vector3d::Zero();
   Eigen::Quaterniond handoverQ_ = Eigen::Quaterniond::Identity();
   double glidedP_ = 0, glidedQ_ = 0;  // metres and radians already shown since the switch or hold
+  double transferP_ = 0;  // metres available for lateral transfer at the last position split
   struct CoastAnchor { Eigen::Vector3d position, velocity; double time; };
   std::optional<CoastAnchor> coastAnchor_;
   // When the filter last took light, in IMU time (Now()). Not the light's own time: LH2
