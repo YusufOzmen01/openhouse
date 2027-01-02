@@ -66,35 +66,54 @@ constexpr const char* kStockFile = "driver_lighthouse.so.stock";
 #endif
 
 #ifndef _WIN32
-// Reap only the short launcher. The desktop app may outlive the host and the driver module.
-// Pass every argument positionally, never as shell source.
+pid_t WaitChild(pid_t pid, int options) {
+  pid_t result;
+  do { result = waitpid(pid, nullptr, options); } while (result < 0 && errno == EINTR);
+  return result;
+}
+
+// Reap only the launcher. Its child closes the pipe on exec, or writes a byte on failure.
 bool StartDetached(const std::string& exe, const std::vector<std::string>& args) {
-  std::vector<std::string> argv{"/bin/sh", "-c", "\"$@\" &", "openhouse", exe};
-  argv.insert(argv.end(), args.begin(), args.end());
-  std::vector<char*> cargv;
-  for (auto& a : argv) cargv.push_back(a.data());
-  cargv.push_back(nullptr);
-  posix_spawn_file_actions_t files;
-  posix_spawn_file_actions_init(&files);
-  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-  pid_t pid = 0;
-  const bool ok = posix_spawn(&pid, cargv[0], &files, &attr, cargv.data(), environ) == 0;
-  posix_spawnattr_destroy(&attr);
-  posix_spawn_file_actions_destroy(&files);
-  if (!ok) return false;
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0)
-    if (errno != EINTR) return errno == ECHILD;  // the host may reap children itself
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  std::vector<char*> argv{const_cast<char*>(exe.c_str())};
+  for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+  argv.push_back(nullptr);
+  int error[2];
+  if (pipe2(error, O_CLOEXEC) != 0) return false;
+  const pid_t launcher = fork();
+  if (launcher == 0) {
+    close(error[0]);
+    const auto fail = [&] {
+      while (write(error[1], "!", 1) < 0 && errno == EINTR) {}
+      _exit(1);
+    };
+    if (setsid() < 0) fail();
+    const pid_t app = fork();
+    if (app < 0) fail();
+    if (app > 0) _exit(0);
+    if (error[1] <= 2) {
+      const int fd = fcntl(error[1], F_DUPFD_CLOEXEC, 3);
+      if (fd < 0) fail();
+      error[1] = fd;
+    }
+    const int null = open("/dev/null", O_RDWR);
+    if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0) fail();
+    if (null > 2) close(null);
+    execv(argv[0], argv.data());
+    fail();
+  }
+  close(error[1]);
+  if (launcher > 0) WaitChild(launcher, 0);  // the host may already have reaped it
+  char byte;
+  ssize_t n;
+  do { n = read(error[0], &byte, 1); } while (n < 0 && errno == EINTR);
+  close(error[0]);
+  return launcher > 0 && n == 0;
 }
 #endif
 
 void DesktopNotify(const std::string& text) {
 #ifndef _WIN32
-  StartDetached("notify-send", {"-a", "openhouse", "openhouse", text});
+  StartDetached("/bin/sh", {"-c", R"(exec notify-send -a openhouse openhouse "$1")", "openhouse", text});
 #else
   (void)text;
 #endif
@@ -119,8 +138,7 @@ bool StartApp(const std::string& name, const std::vector<std::string>& args) {
     }
   return false;
 #else
-  const std::string exe = lh::platform::DataDirectory() + "/" + name;
-  return access(exe.c_str(), X_OK) == 0 && StartDetached(exe, args);
+  return StartDetached(lh::platform::DataDirectory() + "/" + name, args);
 #endif
 }
 bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("openhouse-updater", args); }
@@ -3380,18 +3398,19 @@ class Provider : public IServerTrackedDeviceProvider {
         const std::time_t t = std::time(nullptr);
         char name[64];
         std::strftime(name, sizeof name, "recording-%Y%m%d-%H%M%S.lhraw", std::localtime(&t));
-        const std::string dir = lh::platform::DataDirectory() + "/recordings";
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        if (!ec && session_->SetCapture(dir + "/" + name)) {
-          recording_ = dir + "/" + name;
+        recordWanted_ = false;  // don't retry a failed path lookup on the next settings refresh
+        const auto dir = lh::platform::FsPath(lh::platform::DataDirectory()) / "recordings";
+        std::filesystem::create_directories(dir);
+        const auto path = lh::platform::PathUtf8(lh::platform::UnusedPath(dir / name, {".driver.jsonl.gz"}));
+        if (session_->SetCapture(path)) {
+          recording_ = path;
+          recordWanted_ = true;
           Log("recording to " + recording_);
           // What SteamVR was given alongside (a replay shows what tracking does with the data, this what the user
           // saw); not when LH_CAPTURE already writes it.
           if (!g_recorder.On()) { g_recorder.OpenLater(DriverLogFor(recording_)); recorderForRecording_ = true; }
         } else {
-          Log("cannot record to " + dir);
-          recordWanted_ = false;
+          Log("cannot record to " + path);
         }
       } else {
         session_->SetCapture("");
@@ -3472,12 +3491,17 @@ class Provider : public IServerTrackedDeviceProvider {
   std::optional<Eigen::Isometry3d> appHead_;
   std::map<std::string, Eigen::Isometry3d> appDevices_;
   double appPosesAt_ = -1e300, headposeStarted_ = -1e300;
-  std::shared_ptr<std::atomic<bool>> headposeRunning_ = std::make_shared<std::atomic<bool>>(false);
-  std::atomic<int> headposePid_{0};
+#ifndef _WIN32
+  pid_t headposePid_ = 0;  // the pose thread owns it until Cleanup joins the thread
+#endif
   // the helper goes with the driver, so the runtime can start again cleanly
   void StopHeadpose() {
 #ifndef _WIN32
-    if (const int pid = headposePid_.exchange(0); pid > 0 && *headposeRunning_) kill(pid, SIGKILL);
+    if (headposePid_ > 0 && WaitChild(headposePid_, WNOHANG) == 0) {
+      kill(headposePid_, SIGKILL);
+      WaitChild(headposePid_, 0);
+    }
+    headposePid_ = 0;
 #endif
     appPosesAt_ = lastHostHead_ = rawHmdMoved_ = -1e300;
     lastRawHmd_ = {};
@@ -3488,7 +3512,9 @@ class Provider : public IServerTrackedDeviceProvider {
   }
   void StartHeadpose(double now) {
 #ifndef _WIN32
-    if (*headposeRunning_ || now - headposeStarted_ < 10) return;
+    if (now - headposeStarted_ < 10) return;
+    if (headposePid_ > 0 && WaitChild(headposePid_, WNOHANG) == 0) return;
+    headposePid_ = 0;
     headposeStarted_ = now;
     const std::string exe = lh::platform::DataDirectory() + "/openhouse-headpose";
     if (access(exe.c_str(), X_OK) != 0) return;
@@ -3501,14 +3527,8 @@ class Provider : public IServerTrackedDeviceProvider {
     const bool ok = posix_spawn(&pid, argv[0], &files, nullptr, argv.data(), environ) == 0;
     posix_spawn_file_actions_destroy(&files);
     if (!ok) return;
-    Log(lh::LogLevel::Info, "started openhouse-headpose for the headset's pose");
-    *headposeRunning_ = true;
     headposePid_ = pid;
-    std::thread([pid, running = headposeRunning_] {
-      int status = 0;
-      waitpid(pid, &status, 0);
-      *running = false;
-    }).detach();
+    Log(lh::LogLevel::Info, "started openhouse-headpose for the headset's pose");
 #else
     (void)now;
 #endif
