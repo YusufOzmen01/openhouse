@@ -65,7 +65,8 @@ bool TelemetryServer::Start(int port, std::string host, std::string* error) {
   listener_ = net::ListenLoopback(port, error);
   if (listener_ == net::kInvalid) return false;
   hello_ = json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "openhouse"},
-                {"version", lh::kVersion}, {"host", host}, {"pid", int(LH_GETPID())}}.dump() + "\n";
+                {"version", lh::kVersion}, {"host", host}, {"pid", int(LH_GETPID())}}.dump(
+      -1, ' ', false, json::error_handler_t::replace) + "\n";
   stop_ = false;
   thread_ = std::thread([this] { Main(); });
   return true;

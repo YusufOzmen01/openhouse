@@ -718,7 +718,7 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   lh::openvr::TelemetryServer server;
   const int port = 36840 + 100 + int(lh::platform::ProcessId() % 500);
   std::string error;
-  ASSERT_TRUE(server.Start(port, "test-host", &error)) << error;
+  ASSERT_TRUE(server.Start(port, "truncated-host\xc3", &error)) << error;
   server.Log(1.0, lh::LogLevel::Warn, "LHR-1", "before the client");
   lh::net::Socket s = lh::net::kInvalid;
   for (int i = 0; i < 50 && s == lh::net::kInvalid; ++i) {
@@ -741,7 +741,7 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   auto first = readLines(2);
   ASSERT_GE(first.size(), 2u);
   EXPECT_EQ(first[0]["type"], "hello");
-  EXPECT_EQ(first[0]["host"], "test-host");
+  EXPECT_EQ(first[0]["host"], "truncated-host\xef\xbf\xbd");
   EXPECT_EQ(first[1]["type"], "log");
   EXPECT_EQ(first[1]["level"], "WARN");
   EXPECT_EQ(first[1]["text"], "before the client");
@@ -804,13 +804,14 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
   lh::net::Close(s);
   server.Stop();
 
-  ASSERT_TRUE(server.Start(port + 1, "second-host", &error)) << error;
+  ASSERT_TRUE(server.Start(port, "second-host", &error)) << error;
   EXPECT_TRUE(server.TakeCommands().empty());
-  s = lh::net::ConnectLoopback(port + 1);
+  s = lh::net::ConnectLoopback(port);
   ASSERT_NE(s, lh::net::kInvalid);
   server.Log(3, lh::LogLevel::Info, "", "current");
   const auto again = readLines(2);
   ASSERT_EQ(again.size(), 2u);
+  EXPECT_EQ(again.front()["type"], "hello");
   EXPECT_EQ(again.front()["host"], "second-host");
   EXPECT_EQ(again.back()["text"], "current");
   server.PublishState(3.0, {}, {}, {}, {}, {});
@@ -833,7 +834,7 @@ TEST(Telemetry, ServesHelloBacklogStateAndLogsOnLoopback) {
 
   for (int i = 0; i < 9; ++i) server.Log(4, lh::LogLevel::Info, "", std::string(1 << 20, 'x'));
   server.Log(5, lh::LogLevel::Info, "", "newest");
-  s = lh::net::ConnectLoopback(port + 1);
+  s = lh::net::ConnectLoopback(port);
   ASSERT_NE(s, lh::net::kInvalid);
   const auto recent = readLines(9);  // hello, seven full lines and the last small line
   ASSERT_EQ(recent.size(), 9u);
