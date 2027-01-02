@@ -35,6 +35,8 @@ Shows the details of each device, like its battery, position, speed and which ba
 
 You can also name your trackers with **Rename tracker** (like _Waist_ or _Left foot_). openhouse remembers the name even after you restart it. **Clear name** removes it. The name only shows up on openhouse, SteamVR will still show the serial of the tracker
 
+**Keep when covered** controls the hold for one device. The option is greyed out while its group's **Keep covered** setting is off. A held device shows _Estimated (covered)_ until tracking returns or the device disconnects. See [Configuration](configuration.md#settingsjson).
+
 You can set the body roles on the [Tracker estimation](#tracker-estimation) page
 
 <img src="../images/overlay-devices.png" alt="Devices" width="720">
@@ -44,20 +46,18 @@ Keeps your trackers when they lose tracking (like when you're under a blanket or
 
 <img src="../images/overlay-estimation.png" alt="Tracker estimation" width="720">
 
-There are two ways to set it up
-- **Automatic**: if you're going to use it for VRChat, use this! All you need to do is calibrate in the game! You need to turn on **IK Debug Logging** in VRChat for this (Settings > Tracking & IK > IK Debug Logging). If nothing happens after turning it on, restart VRChat and calibrate again
-- **Manual**: pick the roles and your height yourself
-
 Keep in mind that this is only an estimation, so your trackers will drift more the longer they're covered. They will go back to their correct place once the base stations see them again
 
-- **Trackers** shows your connected trackers. Move a tracker and it will light up on the list so you know which one it is, then pick its role next to it (chest, waist, elbow, hand, knee or foot). Roles are saved for each tracker, so you can swap your trackers without setting them again. Two connected trackers can't have the same role
+- **Trackers** shows each connected tracker's role and [assignment source](configuration.md#tracker-roles). Move a tracker to highlight its row. Pick a role to override any source, **No role** to exclude it, or **Automatic** to remove the override.
+- **Setup** works without VRChat. Check your height, wear your headset and stand still facing forward with your feet apart. Openhouse looks for about a second of stable tracking within five seconds. Keep trackers visible to the base stations. Use **Detect again** for uncertain matches or after swapping trackers. Manual choices survive a retry. If a retry cannot confirm a detected role, the tracker keeps it and the overlay shows that some roles are uncertain. A new match, an override, **No role**, disabling the tracker or disconnecting it clears the old guess.
+- **Measure my legs** resolves missing roles before measuring. Stand straight with your waist and both foot trackers visible. **Roles from VRChat** optionally uses confirmed FBT calibration with IK Debug Logging enabled.
+
 - **Body** shows which parts of your body have a tracker and what's still missing. Trackers light up here when you move them, and turn yellow while they're covered
 - **Move covered body** moves a covered chest, waist, knee or foot tracker with the rest of your body
 - **Move covered arms** does the same for elbow and wrist trackers, and controllers
 - **Keep covered controllers** keeps your controllers when they're covered too
-- **Roles from VRChat** gets your roles, height and leg length from VRChat every time you calibrate
+- **Roles from VRChat** uses your confirmed calibration for roles, height and leg measurement. Enable **Settings > Tracking & IK > IK Debug Logging** in VRChat. If nothing happens, restart VRChat and calibrate again
 - **Your height** is used for estimating your neck, shoulders and arms. It's measured when you stand up straight in VR
-- **Measure my legs** measures your legs so your covered feet move properly. Stand up straight and still for a moment after clicking it
 - **Run the setup again** starts the setup from the beginning
 
 To read about how each one works, see [Configuration](configuration.md#settingsjson)
@@ -121,6 +121,8 @@ Shows the versions of the overlay and the driver, and checks for updates
 There are also two buttons that are not on the left panel
 - **Open openhouse installer** (at the bottom right) opens the installer so you can flash or update your devices
 - **Copy vrserver logs** (on the Overview page) copies SteamVR's `vrserver.txt` to your clipboard, so you can paste it into a bug report or a message
+
+When you save the last five minutes or stop recording, the report's `info.txt` captures **Tracker assignments** at that moment. It lists each connected, enabled tracker by serial number, including covered trackers, and shows the role, source and detection status. **Unassigned** means no role was found, **No role** means you excluded it, and **Conflict** names the tracker that won a duplicate role. The standalone viewer uses the latest driver data for the same section and flags missing or stale data.
 
 ## Updates and broken installs
 When a new version is out, you'll see a popup when the overlay starts. If you don't update, it stays at the top left with **Update** and **Ignore** buttons. **Update** opens the changelog and installs the new version (SteamVR gets closed while it installs)

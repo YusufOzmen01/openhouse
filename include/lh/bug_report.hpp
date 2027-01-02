@@ -12,7 +12,7 @@ struct BugReportOptions {
   std::string summary;
   // Optional log text (the viewer's received driver log), saved as openhouse-log.txt.
   std::string log;
-  // The recording to include; empty = the newest one in the recordings folder.
+  // A required recording, or empty to include the newest available one if any.
   std::string recording;
 };
 

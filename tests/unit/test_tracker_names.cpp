@@ -7,12 +7,12 @@ using lh::openvr::SetTrackerName;
 using lh::openvr::ValidateTrackerRename;
 using nlohmann::json;
 
-std::vector<lh::DeviceState> Devices() {
-  std::vector<lh::DeviceState> devices(2);
-  devices[0].info.serial = "LHR-tracker";
-  devices[0].info.role = lh::DeviceRole::Tracker;
-  devices[1].info.serial = "LHR-controller";
-  devices[1].info.role = lh::DeviceRole::Controller;
+std::vector<lh::DeviceUpdate> Devices() {
+  std::vector<lh::DeviceUpdate> devices(2);
+  devices[0].serial = "LHR-tracker";
+  devices[0].role = lh::DeviceRole::Tracker;
+  devices[1].serial = "LHR-controller";
+  devices[1].role = lh::DeviceRole::Controller;
   return devices;
 }
 
@@ -30,6 +30,16 @@ TEST(TrackerNames, ChecksTheByteLimitAndControlCharacters) {
   EXPECT_FALSE(ValidateTrackerRename(Devices(), "LHR-tracker", "Line\nBreak", &error));
   EXPECT_FALSE(ValidateTrackerRename(Devices(), "LHR-tracker", "\x7f", &error));
   EXPECT_FALSE(ValidateTrackerRename(Devices(), "LHR-tracker", nullptr, &error));
+}
+
+TEST(TrackerNames, RenameUsesCurrentMembershipBeforeRegistrationAndAfterDeparture) {
+  std::string error;
+  auto devices = Devices();
+  devices.push_back(devices.front());
+  devices.back().serial = "new";
+  EXPECT_EQ(ValidateTrackerRename(devices, "new", "Left", &error), "Left");
+  devices.pop_back();
+  EXPECT_FALSE(ValidateTrackerRename(devices, "new", "Left", &error));
 }
 
 TEST(TrackerNames, RequiresAKnownTracker) {

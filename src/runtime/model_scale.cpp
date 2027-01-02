@@ -2,7 +2,6 @@
 
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <nlohmann/json.hpp>
 
 #include "platform/platform.hpp"
@@ -15,17 +14,6 @@ using json = nlohmann::json;
 // reference object %s"): RMS point distance, and the ratio of summed point radii.
 constexpr double kMaxRms = 0.001;  // m
 constexpr double kMaxRatio = 1.002;
-
-std::string ReadFile(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-}
-
-std::string Utf8(const std::filesystem::path& path) {
-  const auto s = path.u8string();
-  return std::string(s.begin(), s.end());
-}
 }  // namespace
 
 bool ParseScaleReferences(const std::string& text, std::vector<ScaleReference>* out, std::string* error) {
@@ -83,21 +71,25 @@ ScaleMatch ApplyScaleReference(const std::vector<ScaleReference>& references, st
   return match;
 }
 
-std::string DriverResourceDirectory(const std::string& driverName) {
+std::string DriverResourceDirectory(const std::string& driverName, const std::atomic<bool>* cancel) {
   namespace fs = std::filesystem;
-  if (driverName.empty()) return {};
+  if (driverName.empty() || (cancel && *cancel)) return {};
   std::error_code ec;
-  const std::string steamvr = platform::SteamVRDirectory();
+  const std::string steamvr = platform::SteamVRDirectory(cancel);
   if (!steamvr.empty()) {
-    const fs::path dir = fs::u8path(steamvr) / "drivers" / fs::u8path(driverName) / "resources";
-    if (fs::is_directory(dir, ec)) return Utf8(dir);
+    const fs::path dir = platform::FsPath(steamvr) / "drivers" / platform::FsPath(driverName) / "resources";
+    if (fs::is_directory(dir, ec)) return platform::PathUtf8(dir);
   }
-  const std::string paths = ReadFile(fs::u8path(platform::OpenVRPathsFile()));
+  const auto read = [cancel](const fs::path& path) {
+    return platform::ReadDiscoveryFile(path, cancel, 4u << 20, false).value_or("");
+  };
+  const std::string paths = read(platform::FsPath(platform::OpenVRPathsFile()));
   for (const auto& external : platform::JsonStringList(paths, "external_drivers")) {
-    const fs::path root = fs::u8path(external);
+    if (cancel && *cancel) return {};
+    const fs::path root = platform::FsPath(external);
     try {
-      const json manifest = json::parse(ReadFile(root / "driver.vrdrivermanifest"), nullptr, true, true);
-      if (manifest.is_object() && manifest.value("name", "") == driverName) return Utf8(root / "resources");
+      const json manifest = json::parse(read(root / "driver.vrdrivermanifest"), nullptr, true, true);
+      if (manifest.is_object() && manifest.value("name", "") == driverName) return platform::PathUtf8(root / "resources");
     } catch (const std::exception&) {
     }
   }

@@ -10,6 +10,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,6 @@ ScaleMatch ApplyScaleReference(const std::vector<ScaleReference>& references, st
 
 // Where a driver's resources are: SteamVR's drivers/<name>/resources, or an external driver
 // (openvrpaths.vrpath "external_drivers") whose driver.vrdrivermanifest has that "name".
-std::string DriverResourceDirectory(const std::string& driverName);
+std::string DriverResourceDirectory(const std::string& driverName, const std::atomic<bool>* cancel = nullptr);
 
 }  // namespace lh::runtime

@@ -194,7 +194,7 @@ int Usage() {
           "        measure it, off the sorted hits (it's on by default)\n"
           "      --mixed-switch: flip that switch at S capture seconds, as it was live\n"
           "      --hide-light: drop that device's light from FROM to TO capture seconds, as if covered; the hold keys\n"
-          "        (holdCoveredTrackers/Controllers/Seconds, moveCoveredBody/Arms) come from --settings, roles from --role\n"
+          "        (holdCoveredTrackers/Controllers, moveCoveredBody/Arms) come from --settings, roles from --role\n"
           "        (Waist, Chest, Left/RightKnee, Foot, Ankle, Elbow, Wrist), body height (1.2-2.2 m, from the driver log's 'body height' line)\n"
           "        from --body-height\n"
           "      liblh session: shared room map, roles from device JSON, Index input; JSON Lines\n"
@@ -486,14 +486,6 @@ int SessionCommand(int argc, char** argv) {
   }
   auto session = lh::Session::Create(options);
   // Before Start: a file replay processes samples as soon as it starts.
-  if (!options.settingsPath.empty()) {  // the covered-hold keys the driver reads from SteamVR's settings
-    std::ifstream in(options.settingsPath);
-    const auto j = nlohmann::json::parse(in, nullptr, false);
-    if (j.is_object())
-      session->SetHoldCovered(j.value("holdCoveredTrackers", false), j.value("holdCoveredControllers", false),
-                              1e9,   // as the driver: held for as long as they're connected
-                              j.value("moveCoveredBody", j.value("moveCoveredLegs", false)), j.value("moveCoveredArms", false));
-  }
   session->SetBodyRoles(roles);
   session->SetBodyHeight(bodyHeight);
   std::string error;

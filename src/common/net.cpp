@@ -15,6 +15,13 @@
 
 namespace lh::net {
 namespace {
+#ifdef __linux__
+// A helper can outlive the driver and keep its telemetry port bound.
+constexpr int kStream = SOCK_STREAM | SOCK_CLOEXEC;
+#else
+constexpr int kStream = SOCK_STREAM;
+#endif
+
 #ifdef _WIN32
 bool Started() {
   static const bool ok = [] {
@@ -47,7 +54,7 @@ void NoDelay(Socket s) {
 
 Socket ListenLoopback(int port, std::string* error) {
   if (!Started()) { if (error) *error = "sockets unavailable"; return kInvalid; }
-  const Socket s = Socket(socket(AF_INET, SOCK_STREAM, 0));
+  const Socket s = Socket(socket(AF_INET, kStream, 0));
   if (s == kInvalid) { if (error) *error = "socket() failed"; return kInvalid; }
 #ifndef _WIN32
   int on = 1;
@@ -64,7 +71,11 @@ Socket ListenLoopback(int port, std::string* error) {
 }
 
 Socket Accept(Socket listener) {
+#ifdef __linux__
+  const Socket s = Socket(accept4(listener, nullptr, nullptr, SOCK_CLOEXEC));
+#else
   const Socket s = Socket(accept(listener, nullptr, nullptr));
+#endif
   if (s == kInvalid) return kInvalid;
   NonBlocking(s);
   NoDelay(s);
@@ -73,7 +84,7 @@ Socket Accept(Socket listener) {
 
 Socket ConnectLoopback(int port) {
   if (!Started()) return kInvalid;
-  const Socket s = Socket(socket(AF_INET, SOCK_STREAM, 0));
+  const Socket s = Socket(socket(AF_INET, kStream, 0));
   if (s == kInvalid) return kInvalid;
   NonBlocking(s);
   NoDelay(s);

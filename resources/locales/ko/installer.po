@@ -1111,6 +1111,12 @@ msgstr "유선"
 msgid "Plug the device in with a USB cable"
 msgstr "USB 케이블로 기기를 연결하세요"
 
+#: apps/openhouse-installer/ui.cpp:2461
+#: apps/openhouse-installer/ui.cpp:2483
+#: apps/openhouse-installer/ui.cpp:3108
+msgid "Recommended"
+msgstr "권장"
+
 #: apps/openhouse-installer/ui.cpp:2463
 msgid "Next, flash your trackers and controllers"
 msgstr "이제 트래커와 컨트롤러를 플래시하세요"

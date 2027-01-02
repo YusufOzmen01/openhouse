@@ -1,5 +1,6 @@
 // Platform services shared by transport, runtime and the OpenVR wrapper.
 #pragma once
+#include "external_file.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -25,6 +26,20 @@
 #endif
 
 namespace lh::platform {
+
+// Timestamped files can share a second. Number siblings before the extension.
+inline std::filesystem::path UnusedPath(const std::filesystem::path& path,
+                                       std::initializer_list<const char*> companions = {}) {
+  auto candidate = path;
+  for (unsigned n = 2;; ++n) {
+    bool used = std::filesystem::exists(candidate);
+    for (const auto* ext : companions) used = used || std::filesystem::exists(std::filesystem::path(candidate).replace_extension(ext));
+    if (!used) return candidate;
+    candidate = path.parent_path() / path.stem();
+    candidate += "-" + std::to_string(n);
+    candidate += path.extension();
+  }
+}
 #ifdef _WIN32
 // UTF-16 <-> UTF-8: every path openhouse keeps as a std::string is UTF-8.
 inline std::string ToUtf8(const std::wstring& wide) {
@@ -104,7 +119,8 @@ inline std::string SteamRoot() {
   return (dir.empty() ? "C:/Program Files (x86)" : dir) + "/Steam";
 #else
   const auto modern = Home() + "/.local/share/Steam";
-  if (std::filesystem::exists(FsPath(modern))) return modern;
+  std::error_code ec;
+  if (std::filesystem::exists(FsPath(modern), ec)) return modern;
   return Home() + "/.steam/steam";
 #endif
 }
@@ -154,12 +170,13 @@ inline std::vector<std::string> JsonStringList(const std::string& text, const st
   }
   return out;
 }
-inline std::string SteamVRFromOpenVRPaths() {
-  std::ifstream in(FsPath(OpenVRPathsFile()), std::ios::binary);
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+inline std::string SteamVRFromOpenVRPaths(const std::atomic<bool>* cancel) {
+  const auto text = ReadDiscoveryFile(FsPath(OpenVRPathsFile()), cancel, 4u << 20, false).value_or("");
   std::error_code ec;
-  for (const auto& dir : JsonStringList(text, "runtime"))
+  for (const auto& dir : JsonStringList(text, "runtime")) {
+    if (cancel && *cancel) return {};
     if (std::filesystem::exists(FsPath(dir) / "drivers/lighthouse", ec)) return dir;
+  }
   return {};
 }
 // The values of every "key" "value" pair named `key` in Valve's KeyValues text (Steam's
@@ -198,22 +215,23 @@ inline std::vector<std::string> VdfValuesOfKey(const std::string& text, const st
 }
 // SteamVR in any Steam library of a libraryfolders.vdf: each library's "path" is asked directly
 // whether it holds SteamVR, rather than trusting the file's "apps" list (stale after moves).
-inline std::string SteamVRFromLibraryFoldersText(const std::string& text) {
+inline std::string SteamVRFromLibraryFoldersText(const std::string& text, const std::atomic<bool>* cancel = nullptr) {
   std::error_code ec;
   for (const auto& library : VdfValuesOfKey(text, "path")) {
+    if (cancel && *cancel) return {};
     const auto dir = FsPath(library) / "steamapps/common/SteamVR";
     if (std::filesystem::exists(dir / "drivers/lighthouse", ec)) return PathUtf8(dir);
   }
   return {};
 }
-inline std::string SteamVRFromLibraryFolders() {
-  std::ifstream in(SteamRoot() + "/steamapps/libraryfolders.vdf", std::ios::binary);
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  return SteamVRFromLibraryFoldersText(text);
+inline std::string SteamVRFromLibraryFolders(const std::atomic<bool>* cancel) {
+  const auto text = ReadDiscoveryFile(FsPath(SteamRoot()) / "steamapps/libraryfolders.vdf", cancel, 4u << 20, false).value_or("");
+  return SteamVRFromLibraryFoldersText(text, cancel);
 }
-inline std::string SteamVRDirectory() {
+inline std::string SteamVRDirectory(const std::atomic<bool>* cancel = nullptr) {
   if (auto dir = Env("STEAMVR_PATH"); !dir.empty()) return dir;
-  if (auto dir = SteamVRFromOpenVRPaths(); !dir.empty()) return dir;
+  if (auto dir = SteamVRFromOpenVRPaths(cancel); !dir.empty()) return dir;
+  if (cancel && *cancel) return {};
 #ifdef _WIN32
   // Installed module path also handles SteamVR in another Steam library.
   HMODULE module = nullptr;
@@ -224,11 +242,13 @@ inline std::string SteamVRDirectory() {
     if (n && n < std::size(buffer)) {
       auto dir = std::filesystem::path(buffer).parent_path();
       for (int i = 0; i < 4; ++i) dir = dir.parent_path();
-      if (std::filesystem::exists(dir / "drivers/indexcontroller/resources")) return PathUtf8(dir);
+      std::error_code ec;
+      if (std::filesystem::exists(dir / "drivers/indexcontroller/resources", ec)) return PathUtf8(dir);
     }
   }
 #endif
-  if (auto dir = SteamVRFromLibraryFolders(); !dir.empty()) return dir;
+  if (auto dir = SteamVRFromLibraryFolders(cancel); !dir.empty()) return dir;
+  if (cancel && *cancel) return {};
   return SteamRoot() + "/steamapps/common/SteamVR";  // last-resort guess: the default library
 }
 // Whether a file is openhouse's own driver: it carries the line it logs on start (the installers
@@ -312,30 +332,42 @@ inline bool VrserverRunning() {
 // The Watchman dongles' device-info requests (ff 83: a set, then gets) from two processes at
 // once wedge the dongles: SteamVR's watchdog (in Steam) and the driver starting in vrserver each
 // take this lock around them. Per user session. Held by this object until destroyed or Release().
-class DongleQueryLock {
+enum class LockTarget { DongleQuery, Settings };
+template<LockTarget Target>
+class ProcessLock {
  public:
-  DongleQueryLock() = default;
-  DongleQueryLock(const DongleQueryLock&) = delete;
-  DongleQueryLock& operator=(const DongleQueryLock&) = delete;
-  ~DongleQueryLock() { Release(); }
+  ProcessLock() = default;
+  ProcessLock(const ProcessLock&) = delete;
+  ProcessLock& operator=(const ProcessLock&) = delete;
+  ~ProcessLock() { Release(); }
   // Waits up to `timeout`; false when the other side still holds it (it's then not taken).
-  bool Acquire(std::chrono::milliseconds timeout) {
+  bool Acquire(std::chrono::milliseconds timeout, const std::atomic<bool>* cancel = nullptr,
+               const std::filesystem::path& directory = {}) {
     Release();
+    constexpr bool settings = Target == LockTarget::Settings;
+    const auto until = std::chrono::steady_clock::now() + timeout;
 #ifdef _WIN32
-    handle_ = CreateMutexW(nullptr, FALSE, L"Local\\openhouse-dongle-query");
+    handle_ = CreateMutexW(nullptr, FALSE, settings ? L"Local\\openhouse-settings" : L"Local\\openhouse-dongle-query");
     if (!handle_) return false;
-    const DWORD r = WaitForSingleObject(handle_, static_cast<DWORD>(timeout.count()));
-    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) { held_ = true; return true; }
+    do {
+      const DWORD r = WaitForSingleObject(handle_, cancel ? 20 : static_cast<DWORD>(timeout.count()));
+      if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) { held_ = true; return true; }
+      if (r != WAIT_TIMEOUT) break;
+    } while (cancel && !*cancel && std::chrono::steady_clock::now() < until);
     CloseHandle(handle_);
     handle_ = nullptr;
     return false;
 #else
-    std::string dir = Env("XDG_RUNTIME_DIR");
-    if (dir.empty()) dir = "/tmp";
-    fd_ = ::open((dir + "/openhouse-dongle-query.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if constexpr (settings) {
+      // Replacing the file changes its inode. The parent survives across cooperating edits.
+      fd_ = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {
+      std::string dir = Env("XDG_RUNTIME_DIR");
+      if (dir.empty()) dir = "/tmp";
+      fd_ = ::open((dir + "/openhouse-dongle-query.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    }
     if (fd_ < 0) return false;
-    const auto until = std::chrono::steady_clock::now() + timeout;
-    for (;;) {
+    while (!cancel || !*cancel) {
       if (flock(fd_, LOCK_EX | LOCK_NB) == 0) { held_ = true; return true; }
       if (std::chrono::steady_clock::now() >= until) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -369,4 +401,6 @@ class DongleQueryLock {
   int fd_ = -1;
 #endif
 };
+using DongleQueryLock = ProcessLock<LockTarget::DongleQuery>;
+using SettingsLock = ProcessLock<LockTarget::Settings>;
 }

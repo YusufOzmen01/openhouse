@@ -138,6 +138,8 @@ class DeviceTracker {
   void Process();
 
   TrackerOutput Output() const;
+  // Borrow while holding the session lock. Only the public result code is adjusted by Output().
+  const TrackerOutput& StoredOutput() const { return output_; }
   // TDM/disambiguator counters for diagnostics (no effect on tracking).
   const lh::tdm::TdmStats& SourceStats() const { return source_.Stats(); }
   uint64_t FramesHandled() const { return framesHandled_; }

@@ -14,11 +14,13 @@
 #include <vector>
 
 #include <imgui.h>
+#include <nlohmann/json_fwd.hpp>
 
 #include "base_channels.hpp"
 #include "log_view.hpp"
 #include "telemetry_client.hpp"
 #include "views.hpp"
+#include "ui_roles.hpp"
 #include "update_check.hpp"
 
 namespace openhouse::overlay {
@@ -55,23 +57,27 @@ class Ui {
   void Devices();
   // Tracker estimation: covered trackers kept and moved with the body (holdCovered*, moveCovered*, body roles)
   void Estimation();
-  void EstimationIntro();
-  void EstimationSetup();
+  bool VrchatToggle(const nlohmann::json& st, const char* label);
+  uint64_t vrchatPending_ = 0;
+  bool vrchatWanted_ = false;
+  struct TrackerList;
+  void EstimationIntro(bool connected);
+  void EstimationSetup(const nlohmann::json& st, const TrackerList& list, bool connected);
   void UpdateMotion(const viewer::State& s);
-  bool EstimationOn(const viewer::State& s) const;
+  bool EstimationOn(const nlohmann::json& st) const;
   void SetEstimation(bool on);
-  void RoleCombo(const viewer::State& s, const viewer::Device& d, float width);
-  bool TrackerRow(const viewer::State& s, const viewer::Device& d, float width);
-  void BodyFigure(const viewer::State& s, ImVec2 size);
-  void Readiness(const viewer::State& s);
+  bool DetectionControls(const nlohmann::json& st);
+  void RoleCombo(const TrackerList& list, const viewer::Device& d, float width, const RoleMenu& menu);
+  bool TrackerRow(const TrackerList& list, const nlohmann::json& st, const viewer::Device& d, float width, bool supportsDetection);
+  void BodyFigure(const TrackerList& list, ImVec2 size);
+  void Readiness(const TrackerList& list, const nlohmann::json& st);
   struct Motion { std::array<double, 4> q{1, 0, 0, 0}; double t = -1, level = 0; };
   std::map<std::string, Motion> motion_;   // serial -> how much it moves now, 0 to 1
   std::string hoveredTracker_;
   bool estimationIntro_ = false, setupOpen_ = false;
   int setupStep_ = 0;
-  int setupMode_ = -1;        // the setup's first step: 0 from VRChat, 1 by hand
-  double setupWaitFrom_ = 0;  // unix time a step started waiting for VRChat or the body calibration
-  float setupHeight_ = 175;
+  double setupWaitFrom_ = 0;  // unix time a step started waiting for the body calibration
+  float setupHeight_ = 0;  // Only an edit overrides the driver's height.
   void Bases();
   void BaseChannelControls(const viewer::Base& base);
   void PollBaseChannels();
@@ -112,7 +118,7 @@ class Ui {
   void RoomActions();      // Record / Reset room, in the sidebar
 
   // A command to the driver; `what` is what the status bar says about it.
-  void Send(const std::string& json, const std::string& what);
+  uint64_t Send(const std::string& json, const std::string& what);
   void BaseManagementBar();
   void BasePowerSummary(const std::function<std::string(const std::string&)>& next);
   void BasePowerControls(const viewer::Base& base);

@@ -1100,6 +1100,12 @@ msgstr ""
 msgid "Plug the device in with a USB cable"
 msgstr ""
 
+#: apps/openhouse-installer/ui.cpp:2461
+#: apps/openhouse-installer/ui.cpp:2483
+#: apps/openhouse-installer/ui.cpp:3108
+msgid "Recommended"
+msgstr ""
+
 #: apps/openhouse-installer/ui.cpp:2463
 msgid "Next, flash your trackers and controllers"
 msgstr ""

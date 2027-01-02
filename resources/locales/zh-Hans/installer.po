@@ -1103,6 +1103,12 @@ msgstr "有线"
 msgid "Plug the device in with a USB cable"
 msgstr "用 USB 线连接设备"
 
+#: apps/openhouse-installer/ui.cpp:2461
+#: apps/openhouse-installer/ui.cpp:2483
+#: apps/openhouse-installer/ui.cpp:3108
+msgid "Recommended"
+msgstr "推荐"
+
 #: apps/openhouse-installer/ui.cpp:2463
 msgid "Next, flash your trackers and controllers"
 msgstr "接下来，刷写你的追踪器和控制器"

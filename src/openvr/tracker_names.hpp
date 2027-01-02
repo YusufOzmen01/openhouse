@@ -8,13 +8,16 @@
 
 namespace lh::openvr {
 
-inline std::optional<std::string> ValidateTrackerRename(const std::vector<DeviceState>& devices,
+inline bool HasTracker(const std::vector<DeviceUpdate>& devices, const std::string& serial) {
+  return std::any_of(devices.begin(), devices.end(), [&](const auto& device) {
+    return device.serial == serial && device.role == DeviceRole::Tracker;
+  });
+}
+
+inline std::optional<std::string> ValidateTrackerRename(const std::vector<DeviceUpdate>& devices,
                                                         const std::string& serial, const nlohmann::json& value,
                                                         std::string* error) {
-  const auto tracker = std::find_if(devices.begin(), devices.end(), [&](const DeviceState& device) {
-    return device.info.serial == serial && device.info.role == DeviceRole::Tracker;
-  });
-  if (tracker == devices.end()) {
+  if (!HasTracker(devices, serial)) {
     *error = "unknown tracker " + serial;
     return std::nullopt;
   }

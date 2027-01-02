@@ -1,6 +1,7 @@
 // The viewer's connection to a running driver (lh/telemetry.hpp) and the model it
 // fills: the latest state and every log line received.
 #pragma once
+#include <nlohmann/json.hpp>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -45,7 +46,9 @@ struct Base {
 struct Room { std::string id; bool settled = false; unsigned long long epoch = 0; double settleSigma = 0.005; };
 
 struct State {
-  double time = 0;
+  std::string TrackerAssignments(double now) const;
+  double time = 0, receivedAt = 0;
+  nlohmann::json settings;
   Room room;
   std::vector<Device> devices;
   std::vector<Base> bases;

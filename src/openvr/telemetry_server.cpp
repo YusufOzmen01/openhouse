@@ -64,7 +64,9 @@ bool TelemetryServer::Start(int port, std::string host, std::string* error) {
   if (thread_.joinable() || port <= 0) return false;
   listener_ = net::ListenLoopback(port, error);
   if (listener_ == net::kInvalid) return false;
-  host_ = std::move(host);
+  hello_ = json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "openhouse"},
+                {"version", lh::kVersion}, {"host", host}, {"pid", int(LH_GETPID())}}.dump(
+      -1, ' ', false, json::error_handler_t::replace) + "\n";
   stop_ = false;
   thread_ = std::thread([this] { Main(); });
   return true;
@@ -77,6 +79,10 @@ void TelemetryServer::Stop() {
   std::lock_guard lock(mutex_);
   for (auto& c : clients_) net::Close(c.socket);
   clients_.clear();
+  commands_.clear();
+  backlog_.clear();
+  backlogBytes_ = 0;
+  settings_ = "{}";
   net::Close(listener_);
   listener_ = net::kInvalid;
 }
@@ -90,20 +96,26 @@ void TelemetryServer::Broadcast(const std::string& line) {
 }
 
 void TelemetryServer::Log(double time, LogLevel level, const std::string& serial, const std::string& text) {
-  if (!thread_.joinable()) return;
+  if (stop_) return;
   const std::string line =
       json{{"type", "log"}, {"t", time}, {"level", LogLevelName(level)}, {"serial", serial}, {"text", text}}.dump(
           -1, ' ', false, json::error_handler_t::replace) + "\n";
   std::lock_guard lock(mutex_);
+  if (stop_) return;
   backlog_.push_back(line);
-  while (backlog_.size() > kBacklog) backlog_.pop_front();
+  backlogBytes_ += line.size();
+  while (!backlog_.empty() && (backlog_.size() > kBacklog || hello_.size() + backlogBytes_ > kMaxQueued)) {
+    backlogBytes_ -= backlog_.front().size();
+    backlog_.pop_front();
+  }
   Broadcast(line);
 }
 
 void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot, const std::vector<DeviceUpdate>& updates,
                                    const std::vector<Session::Receiver>& receivers, const RoomStatus& room,
-                                   const std::vector<DoormanRepeaterStatus>& doormanDongles) {
-  if (!thread_.joinable()) return;
+                                   const std::vector<DoormanRepeaterStatus>& doormanDongles,
+                                   const runtime::DriverSession& session) {
+  if (stop_) return;
   {
     std::lock_guard lock(mutex_);
     if (clients_.empty()) return;  // nobody watching: skip the work
@@ -122,11 +134,14 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
   int learned = 0, seenBases = 0;
   for (const auto& b : snapshot.bases) { seenBases += b.seen; learned += b.seen && b.known && b.learned; }
   json devices = json::array();
-  for (const auto& d : snapshot.devices) {
-    if (d.info.role == DeviceRole::BaseStation) continue;
-    const DeviceUpdate* u = nullptr;
-    for (const auto& x : updates) if (x.serial == d.info.serial) u = &x;
-    const DevicePose& pose = u ? u->pose : d.pose;
+  // Membership comes from the current updates. New devices may still await the batched config snapshot.
+  const DeviceInfo defaults;
+  for (const auto& u : updates) {
+    if (u.role == DeviceRole::BaseStation) continue;
+    const DeviceInfo* info = &defaults;
+    for (const auto& d : snapshot.devices) if (d.info.serial == u.serial) info = &d.info;
+    const auto preferences = session.DevicePreferences(u.serial);
+    const DevicePose& pose = u.pose;
     const auto& p = pose.worldFromHead.position;
     const auto& q = pose.worldFromHead.orientation;
     json coverage = json::array();
@@ -137,11 +152,11 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
     }
     json inFilter = json::array();
     for (uint32_t b : pose.bases) inFilter.push_back(BaseName(b));
-    const auto battery = u ? u->batteryPercent : d.info.batteryPercent;
-    devices.push_back({{"serial", d.info.serial}, {"role", RoleName(d.info.role)}, {"model", d.info.model},
-                       {"hand", d.info.controllerRole}, {"connected", u ? u->connected : d.info.connected},
-                       {"enabled", d.info.enabled}, {"imuDisabled", d.info.imuDisabled}, {"holdCovered", d.info.holdCovered}, {"battery", battery ? json(*battery) : json(nullptr)},
-                       {"charging", u ? u->charging : d.info.charging}, {"state", StateName(pose.state)},
+    const auto battery = u.batteryPercent;
+    devices.push_back({{"serial", u.serial}, {"role", RoleName(u.role)}, {"model", info->model},
+                       {"hand", info->controllerRole}, {"connected", u.connected},
+                       {"enabled", u.enabled}, {"imuDisabled", preferences.imuDisabled}, {"holdCovered", preferences.holdCovered}, {"battery", battery ? json(*battery) : json(nullptr)},
+                       {"charging", u.charging}, {"state", StateName(pose.state)},
                        {"valid", pose.valid}, {"p", json::array({p[0], p[1], p[2]})},
                        {"q", json::array({q[0], q[1], q[2], q[3]})}, {"v", Vec(pose.velocity)},
                        {"primary", pose.primaryBase ? BaseName(pose.primaryBase) : ""}, {"bases", inFilter},
@@ -203,11 +218,11 @@ void TelemetryServer::PublishState(double time, const SessionSnapshot& snapshot,
   Broadcast(line.substr(0, line.size() - 1) + ",\"settings\":" + settings_ + "}\n");
 }
 
-void TelemetryServer::SetSettings(std::string text) {
-  const json j = json::parse(text, nullptr, false);
-  if (!j.is_object()) return;
+void TelemetryServer::SetSettings(const json& settings) {
+  if (!settings.is_object()) return;
+  auto text = settings.dump(-1, ' ', false, json::error_handler_t::replace);
   std::lock_guard lock(mutex_);
-  settings_ = j.dump(-1, ' ', false, json::error_handler_t::replace);
+  settings_ = std::move(text);
 }
 
 std::vector<TelemetryServer::Command> TelemetryServer::TakeCommands() {
@@ -231,8 +246,7 @@ void TelemetryServer::Main() {
     {
       std::unique_lock lock(mutex_);
       for (net::Socket s; (s = net::Accept(listener_)) != net::kInvalid;) {
-        Client c{s, json{{"type", "hello"}, {"protocol", telemetry::kProtocolVersion}, {"name", "openhouse"}, {"version", lh::kVersion}, {"host", host_},
-                         {"pid", int(LH_GETPID())}}.dump() + "\n"};
+        Client c{s, hello_};
         for (const auto& line : backlog_) c.out += line;
         c.id = nextClient_++;
         clients_.push_back(std::move(c));
@@ -254,8 +268,11 @@ void TelemetryServer::Main() {
           it->in.append(chunk, size_t(n));
         }
         size_t start = 0;
-        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1)
-          if (commands_.size() < kMaxPending) commands_.push_back({it->id, it->in.substr(start, nl - start)});
+        for (size_t nl; !drop && (nl = it->in.find('\n', start)) != std::string::npos; start = nl + 1) {
+          // A client waiting for a reply must see a disconnect if we cannot accept the command.
+          if (nl - start > kMaxCommand || commands_.size() == kMaxPending) { drop = true; break; }
+          commands_.push_back({it->id, it->in.substr(start, nl - start)});
+        }
         it->in.erase(0, start);
         if (it->in.size() > kMaxCommand) drop = true;
         if (drop) { net::Close(it->socket); it = clients_.erase(it); }

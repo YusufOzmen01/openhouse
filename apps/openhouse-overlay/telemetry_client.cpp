@@ -68,7 +68,7 @@ uint64_t TelemetryClient::SendCommand(const std::string& text) {
 }
 
 void TelemetryClient::Handle(const std::string& line) {
-  const json j = json::parse(line, nullptr, false);
+  json j = json::parse(line, nullptr, false);
   if (j.is_discarded() || !j.is_object()) return;
   const std::string type = j.value("type", "");
   if (type == "hello") {
@@ -89,6 +89,7 @@ void TelemetryClient::Handle(const std::string& line) {
   } else if (type == "state") {
     State s;
     s.time = j.value("t", 0.0);
+    s.receivedAt = lh::telemetry::HostClockSeconds();
     if (const auto r = j.find("room"); r != j.end() && r->is_object()) {
       s.room.id = r->value("id", "");
       s.room.settled = r->value("settled", false);
@@ -180,7 +181,7 @@ void TelemetryClient::Handle(const std::string& line) {
       for (const auto& h : d.value("heard", json::array())) x.heard.push_back({h.value("slot", 0), h.value("perSec", 0.0), h.value("rssi", 0)});
       if (!x.serial.empty()) s.dongles[x.serial] = std::move(x);
     }
-    if (const auto st = j.find("settings"); st != j.end() && st->is_object()) s.settingsJson = st->dump();
+    if (const auto st = j.find("settings"); st != j.end() && st->is_object()) s.settings = std::move(*st);
     state_ = std::move(s);
     haveState_ = true;
   } else if (type == "reply") {

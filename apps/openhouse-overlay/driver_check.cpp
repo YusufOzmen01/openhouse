@@ -437,13 +437,13 @@ void RunFirmwareCheck(bool underSteamVR) {
   std::set<std::string> present;
   constexpr auto kWindow = std::chrono::seconds(60);
   for (;;) {
-    const auto now = Clock::now();
-    client.Poll(std::chrono::duration<double>(now.time_since_epoch()).count());
+    client.Poll(lh::telemetry::HostClockSeconds());
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto now = Clock::now();
     if (client.Connected()) everConnected = true;
     // Monado / WiVRn (--check): done once the driver has gone; nothing to watch if it never came.
     if (!underSteamVR && ((everConnected && !client.Connected()) || (!everConnected && now - start > std::chrono::minutes(10)))) return;
-    if (!client.HaveState() || !client.FreshState(std::chrono::duration<double>(now.time_since_epoch()).count())) {
+    if (!client.FreshState(lh::telemetry::HostClockSeconds())) {
       if (!client.Connected()) present.clear();   // a driver that comes back lists its dongles anew
       continue;
     }
