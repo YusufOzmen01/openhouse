@@ -339,8 +339,8 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
 
   // IInputSink (transport thread)
   void OnDeviceAttached(const DeviceId&, const std::string& configJson) override;
-  // Device JSON -> tracker, role, input. False (and logged) if the config is unusable.
   void ConfigureAttached(const DeviceId& id, const std::string& configJson, bool wasAttached = false);
+  // Device JSON -> tracker, role, input. False (and logged) if the config is unusable.
   bool SetUpDevice(const DeviceId& id, const std::string& config);
   // preinit/*.json: devices created at start, disconnected until they really connect.
   std::map<DeviceId, std::string> ReadPreinit();
@@ -1114,6 +1114,7 @@ std::map<DeviceId, std::string> SessionImpl::ReadPreinit() {
   for (const auto& e : std::filesystem::directory_iterator(platform::FsPath(preinitDir_), ec))
     if (e.path().extension() == ".json") files.push_back(e.path());
   std::sort(files.begin(), files.end());
+  if (onPreinitForTest) onPreinitForTest();
   for (const auto& file : files) {
     if (stop_) break;
     const std::string config = ReadFile(platform::PathUtf8(file));
@@ -1146,6 +1147,7 @@ void SessionImpl::UpdatePreinit(const DeviceId& id, const std::string& config) {
   try {
     bool changed = false;
     platform::EditSettingsFile(file->second, [&](json& saved) {
+      if (!std::filesystem::exists(platform::FsPath(file->second))) return false;  // deleted while queued
       auto live = json::parse(config);
       if (saved == live) return false;
       saved = std::move(live);

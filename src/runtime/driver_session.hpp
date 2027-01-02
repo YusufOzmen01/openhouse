@@ -11,6 +11,7 @@ class DriverSession : public Session {
  public:
   using SettingsReader = std::function<std::optional<nlohmann::json>(const std::string&)>;
   static std::unique_ptr<DriverSession> Create(const SessionOptions&, SettingsReader);
+  std::function<void()> onPreinitForTest;
 };
 
 }  // namespace lh::runtime
