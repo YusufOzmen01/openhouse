@@ -54,6 +54,7 @@ class TelemetryServer {
   std::vector<Command> TakeCommands();
   void Reply(uint64_t client, const std::string& json);
 
+  static constexpr std::size_t kMaxPending = 256;        // commands not taken yet
   static constexpr std::size_t kBacklog = 2000;            // log lines a new client gets
   static constexpr std::size_t kMaxQueued = 8 << 20;       // bytes
 
@@ -65,7 +66,6 @@ class TelemetryServer {
     uint64_t id = 0;
   };
   static constexpr std::size_t kMaxCommand = 64 << 10;  // bytes: longer lines drop the client
-  static constexpr std::size_t kMaxPending = 256;        // commands not taken yet
   void Main();
   void Broadcast(const std::string& line);  // under mutex_
 
@@ -77,9 +77,10 @@ class TelemetryServer {
   std::string settings_ = "{}";
   uint64_t nextClient_ = 1;
   net::Socket listener_ = net::kInvalid;
-  std::string host_;
+  std::string hello_;
+  size_t backlogBytes_ = 0;
   std::thread thread_;
-  std::atomic<bool> stop_{false};
+  std::atomic<bool> stop_{true};
 };
 
 }  // namespace lh::openvr
