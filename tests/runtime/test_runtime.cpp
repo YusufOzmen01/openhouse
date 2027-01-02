@@ -2168,6 +2168,18 @@ TEST(RoomMap, LightDoesNotGoBackToAStaleRoom) {
   std::filesystem::remove(a);
 }
 
+TEST(Session, NoReceiversWithoutATransport) {
+  auto session = Session::Create();
+  EXPECT_TRUE(session->Receivers().empty());
+  EXPECT_TRUE(session->DoormanDongles().empty());
+  EXPECT_FALSE(session->SetReceiverName("missing", "name"));
+  EXPECT_FALSE(session->StartRadioUpdate("missing"));
+  EXPECT_FALSE(session->SetPairing("missing", 1));
+  EXPECT_FALSE(session->HasBluetoothRadio());
+  EXPECT_FALSE(session->SetBluetoothRadio(true));
+  EXPECT_FALSE(session->BluetoothRadioOn().has_value());
+}
+
 struct ReplayResult {
   std::vector<SessionEvent> events;
   std::map<std::string, int> valid, total;
