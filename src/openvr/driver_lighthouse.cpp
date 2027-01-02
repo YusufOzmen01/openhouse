@@ -2082,10 +2082,6 @@ class Provider : public IServerTrackedDeviceProvider {
       if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
         lastTuning_ = now;
         ApplyTuning(false);
-#ifndef _WIN32
-        // The helper can exit after covered movement is turned off.
-        if (headposePid_ && WaitChild(headposePid_, WNOHANG)) headposePid_ = 0;
-#endif
       }
       FollowBodySetup(now);
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
@@ -3497,6 +3493,7 @@ class Provider : public IServerTrackedDeviceProvider {
   double appPosesAt_ = -1e300, headposeStarted_ = -1e300;
 #ifndef _WIN32
   pid_t headposePid_ = 0;  // the pose thread owns it until Cleanup joins the thread
+  double nextHeadposeCheck_ = 0;
 #endif
   // the helper goes with the driver, so the runtime can start again cleanly
   void StopHeadpose() {
@@ -3552,6 +3549,13 @@ class Provider : public IServerTrackedDeviceProvider {
     appPosesAt_ = now;
   }
   void UpdateHostHead(const std::vector<lh::DeviceUpdate>& updates, double now) {
+#ifndef _WIN32
+    // The helper can exit after movement is disabled or the replay clock stops.
+    if (headposePid_ && SteadyNow() >= nextHeadposeCheck_) {
+      if (WaitChild(headposePid_, WNOHANG)) headposePid_ = 0;
+      nextHeadposeCheck_ = SteadyNow() + 1;
+    }
+#endif
     static const bool steamvr = steamvrHostNow();
     if (!moveCovered_) {
       if (hostHeadSent_) session_->SetHostHead(std::nullopt), hostHeadSent_ = false;
