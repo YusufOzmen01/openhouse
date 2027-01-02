@@ -10,12 +10,16 @@
 namespace {
 enum Fault { None, HoldClose, FailClose, Copy, Init, Finish };
 std::atomic<Fault> fault;
-std::atomic<bool> closing;
+std::atomic<bool> closingOrStopped;
+
+void NotifyCloseOrStop() {
+  closingOrStopped = true;
+  closingOrStopped.notify_one();
+}
 
 extern "C" int __real_gzclose(gzFile);
 extern "C" int __wrap_gzclose(gzFile f) {
-  closing = true;
-  closing.notify_one();
+  NotifyCloseOrStop();
   fault.wait(HoldClose);
   const int result = __real_gzclose(f);
   return fault == FailClose ? Z_ERRNO : result;
@@ -48,18 +52,20 @@ TEST_F(CaptureFailure, WaitsForCloseAndReportsItsResult) {
   auto record = [&] {
     transport.SetCapture(path);
     transport.SetCapture("");
-    return transport.FinishCapture();
+    const bool ok = transport.FinishCapture();
+    NotifyCloseOrStop();  // A failed open never reaches gzclose.
+    return ok;
   };
-  closing = false;
+  closingOrStopped = false;
   fault = HoldClose;
   auto stopped = std::async(std::launch::async, record);
-  closing.wait(false);
+  closingOrStopped.wait(false);
   EXPECT_FALSE(transport.FinishCapture(0));
   // Hold past the old ten-second default. Only the explicit wait above may time out.
   EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(10500)), std::future_status::timeout);
   fault = None;
   fault.notify_one();
-  EXPECT_TRUE(stopped.get());
+  ASSERT_TRUE(stopped.get()) << "failed to record " << path;
   fault = FailClose;
   EXPECT_FALSE(record());
   fault = None;
