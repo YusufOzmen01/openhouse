@@ -3715,7 +3715,9 @@ class Provider : public IServerTrackedDeviceProvider {
   std::map<std::string, Eigen::Isometry3d> appDevices_;
   double appPosesAt_ = -1e300, headposeStarted_ = -1e300;
   bool needsDetectionHead_ = false;
-  bool NeedsHostHead() const { return moveCovered_ || (detection_ && needsDetectionHead_); }
+  bool NeedsHostHead() const {
+    return !session_->Finished() && (moveCovered_ || (detection_ && needsDetectionHead_));
+  }
 #ifndef _WIN32
   // The writer owns the child from spawn through reap, and drains before driver unload.
   std::atomic<bool> headposeWanted_{false};
