@@ -15,6 +15,8 @@ with tempfile.TemporaryDirectory() as home:
                LH_STEAM_ROOT=home, LH_STEAM_CONFIG_DIR=home)
     raw = Path(home, "openhouse/recordings/test.lhraw")
     raw.parent.mkdir(parents=True)
+    poses = raw.with_suffix(".driver.jsonl.gz")
+    Path(home, "openhouse/logs/openhouse.txt").mkdir(parents=True)  # Optional even if unreadable.
 
     def save(ok, fault="", newest=False):
         result = subprocess.run([sys.argv[1], "" if newest else raw, fault],
@@ -24,6 +26,8 @@ with tempfile.TemporaryDirectory() as home:
             path = Path(result.stdout.strip())
             with zipfile.ZipFile(path) as archive:
                 assert archive.read("recording/test.lhraw") == raw.read_bytes()
+                if poses.is_file():
+                    assert archive.read("recording/" + poses.name) == poses.read_bytes()
             path.unlink()
         assert not list(Path(home).rglob("*.zip"))
 
@@ -35,11 +39,19 @@ with tempfile.TemporaryDirectory() as home:
     plain = header + endpoint + reports
     member = gzip.compress(plain)
     raw.write_bytes(plain)
-    poses = raw.with_suffix(".driver.jsonl.gz")
-    poses.write_bytes(b"X" + gzip.compress(b"{}\n")[1:])
-    save(False)
-    save(False, newest=True)
-    poses.unlink()
+    log = gzip.compress(b"{}\n")
+    for newest in (False, True):
+        poses.mkdir()  # Discovered, but cannot be opened as a file.
+        save(False, newest=newest)
+        poses.rmdir()
+        poses.symlink_to(poses.name)  # Discovery fails with ELOOP.
+        save(False, newest=newest)
+        poses.unlink()
+        poses.write_bytes(b"X" + log[1:])
+        save(False, newest=newest)
+        poses.write_bytes(log)
+        save(True, newest=newest)
+        poses.unlink()
     for data in (plain, member, member + member):
         raw.write_bytes(data)
         save(True)
