@@ -2131,7 +2131,10 @@ class Provider : public IServerTrackedDeviceProvider {
         ApplyBodyRoles(heightLogged_);
       }
       // No more samples can arrive. Keep the last resolved roles and their completion status.
-      if (detection_ && session_->Finished()) detection_.reset();
+      if (detection_ && session_->Finished()) {
+        detection_.reset();
+        settingsDirty_ = true;
+      }
       HandleCommands(now);
       if (!edit_) FollowVrchat(now);
       // Replay time stops at EOF, but clients still need replies and report completion.
@@ -3255,8 +3258,10 @@ class Provider : public IServerTrackedDeviceProvider {
     vrchatRoles_.clear();
     for (const auto& [serial, slot] : event.slots)
       if (const auto role = lh::openvr::VrchatSlotRole(slot)) vrchatRoles_[serial] = *role;
-    Log("VRChat calibration: confirmed, resolving roles before measuring the body");
-    StartDetection("VRChat");
+    Log("VRChat calibration: confirmed, resolving roles");
+    // A poll started during replay can deliver roles and height after the last sample.
+    if (session_->Finished()) ApplyTuning(false);
+    else StartDetection("VRChat");
   }
   bool updaterStarted_ = false;
   std::unique_ptr<lh::openvr::BaseStationService> baseStations_;
