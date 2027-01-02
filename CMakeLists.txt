@@ -551,7 +551,7 @@ if(LH_BUILD_TESTS)
     add_executable(lh_report_probe tests/unit/report_probe.cpp)
     target_link_libraries(lh_report_probe PRIVATE lh_report)
     target_link_options(lh_report_probe PRIVATE -Wl,--wrap=fread,--wrap=fseek)
-    add_test(NAME bug_report COMMAND ${Python3_EXECUTABLE}
+    add_test(NAME bug_report COMMAND ${Python3_EXECUTABLE} -I
       ${CMAKE_SOURCE_DIR}/tests/unit/bug_report.py $<TARGET_FILE:lh_report_probe>)
   endif()
   add_executable(lh_unit_tests
