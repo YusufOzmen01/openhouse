@@ -131,12 +131,13 @@ MixedLightStep ChooseLightMode(const LightModeView& v) {
   if (v.inMode < kDark) return {};
   if (v.everLh2 && v.sinceLh2Light < kLh2Lit) {
     if (v.mode != 1) return {1, "2.0 stations lit"};
-    return v.dark >= kDark && v.inMode >= kResend ? MixedLightStep{1, "re-send"} : MixedLightStep{};
+    return v.dark >= kDark && v.sinceSent >= kResend ? MixedLightStep{1, "re-send"} : MixedLightStep{};
   }
   if (v.dark < kDark) return {};
   // Once stations of one kind only have been seen, every device stays in that mode (one that sees nothing is
   // occluded); nothing seen yet in a room known to be one kind, the same. The command is sent again now and
-  // then in case it was lost.
+  // then in case it was lost - timed from the last send, not from the last change, so that the 15 s probe
+  // below still goes off between re-sends (#404).
   int want = -1;
   const char* why = nullptr;
   if (v.seenLh1 != v.seenLh2) want = v.seenLh2 ? 1 : 0, why = "room's bases";
@@ -150,7 +151,7 @@ MixedLightStep ChooseLightMode(const LightModeView& v) {
   }
   if (want >= 0) {
     if (want != v.mode) return {want, why};
-    return v.inMode >= kResend ? MixedLightStep{want, "re-send"} : MixedLightStep{};
+    return v.sinceSent >= kResend ? MixedLightStep{want, "re-send"} : MixedLightStep{};
   }
   return {1 - v.mode, "no usable light"};
 }

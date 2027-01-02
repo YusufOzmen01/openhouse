@@ -139,6 +139,7 @@ MixedRoomStep ChooseMixedRoom(const MixedRoomView& view);
 struct LightModeView {
   int mode = -1;                 // 0 = LH1, 1 = LH2, -1 = not sent yet
   double inMode = 0;             // s since this mode was chosen
+  double sinceSent = 0;          // s since the mode was last sent
   double dark = 0;               // s without usable light
   bool knownLh1 = false;         // the room has a 1.0 station (SteamVR's database)
   bool knownLh2 = false;         // ... a 2.0 station

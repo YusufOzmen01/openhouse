@@ -498,6 +498,7 @@ LightModeView InMixedRoom(int mode, double inMode, double dark) {
   LightModeView v;
   v.mode = mode;
   v.inMode = inMode;
+  v.sinceSent = inMode;
   v.dark = dark;
   v.knownLh1 = v.knownLh2 = v.seenLh1 = v.seenLh2 = true;
   return v;
@@ -527,7 +528,7 @@ TEST(LightMode, StaysInLh2While2Point0StationsAreLit) {
   v.everLh2 = true;
   v.sinceLh2Light = 0.5;
   EXPECT_EQ(ChooseLightMode(v).mode, -1);
-  v.inMode = v.dark = 5.0;
+  v.inMode = v.sinceSent = v.dark = 5.0;
   const auto step = ChooseLightMode(v);
   EXPECT_EQ(step.mode, 1);
   EXPECT_EQ(std::string(step.why), "re-send");
@@ -553,8 +554,45 @@ TEST(LightMode, OneKindSeenKeepsThatMode) {
   EXPECT_EQ(ChooseLightMode(v).mode, 0) << "only 1.0 stations seen";
   v.mode = 0;
   EXPECT_EQ(ChooseLightMode(v).mode, -1);
-  v.inMode = 5.0;
+  v.inMode = v.sinceSent = 5.0;
   EXPECT_EQ(ChooseLightMode(v).mode, 0) << "re-sent now and then";
+}
+
+TEST(LightMode, AReSendIsTimedFromTheLastSend) {
+  // #404: only the time since the last send says when to send the mode again. inMode (time since the mode
+  // was chosen) is what the 15 s probe waits on: a re-send must not restart it.
+  LightModeView v = InMixedRoom(0, 2.6, 3.0);
+  v.seenLh2 = false;  // only 1.0 stations seen: stays in LH1
+  v.sinceSent = 4.0;
+  EXPECT_EQ(ChooseLightMode(v).mode, -1) << "sent 4 s ago: not yet";
+  v.sinceSent = 5.0;
+  const auto step = ChooseLightMode(v);
+  EXPECT_EQ(step.mode, 0);
+  EXPECT_EQ(std::string(step.why), "re-send") << "in mode 2.6 s, sent 5 s ago";
+  v.inMode = 2.4;
+  EXPECT_EQ(ChooseLightMode(v).mode, -1) << "still the settle time after a change";
+}
+
+TEST(LightMode, AReSendDoesNotHoldBackTheKnownRoomProbe) {
+  // A room SteamVR's database knows as 1.0 only, the device dark in LH1 mode: the mode is re-sent every
+  // 5 s, and the probe to the other mode waits for 15 s in mode. The re-sends must not restart that.
+  LightModeView v;
+  v.knownLh1 = true;
+  double modeSince = 0, sent = 0;
+  bool probed = false;
+  for (double t = 0; t < 40 && !probed; t += 0.25) {
+    v.inMode = t - modeSince;
+    v.sinceSent = t - sent;
+    v.dark = t;  // no light at all
+    const MixedLightStep step = ChooseLightMode(v);
+    if (step.mode < 0) continue;
+    sent = t;
+    if (step.mode == v.mode) continue;  // a re-send
+    probed = v.mode == 0 && step.mode == 1 && std::string(step.why) == "nothing in the known room's mode";
+    v.mode = step.mode;
+    modeSince = t;
+  }
+  EXPECT_TRUE(probed) << "the 15 s probe must go off while re-sends go on";
 }
 
 TEST(LightMode, KnownRoomIsOnlyAStartingGuess) {

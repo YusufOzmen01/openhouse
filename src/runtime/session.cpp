@@ -1207,16 +1207,20 @@ void SessionImpl::UpdateLightMode(const DeviceId& id, Device& d) {
   }
   view.mode = d.lightMode;
   view.inMode = now_ - d.modeSince;
+  view.sinceSent = now_ - d.modeSent;
   view.dark = now_ - d.lastGoodLight;
   view.everLh2 = d.everLh2;
   view.sinceLh2Light = now_ - lastLh2Light_;
   const runtime::MixedLightStep step = runtime::ChooseLightMode(view);
   if (step.mode < 0) return;
   usb_->SetOpticalSubProtocol(id, step.mode);
-  if (step.mode != d.lightMode)
+  d.modeSent = now_;
+  // A re-send is not a new mode: modeSince (which the 15 s probe waits on) runs from the last change.
+  if (step.mode != d.lightMode) {
     Emit(SessionEventType::Log, id, id + ": light mode " + (step.mode ? "LH2" : "LH1") + " (" + step.why + ")");
-  d.lightMode = step.mode;
-  d.modeSince = now_;
+    d.lightMode = step.mode;
+    d.modeSince = now_;
+  }
 }
 
 // runtime/mixed_light.hpp (Lh1KeyframesUsable): keeps LH1 frames that may hold unsorted 2.0 sweeps out of
