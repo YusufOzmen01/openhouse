@@ -402,7 +402,7 @@ void Ui::RoomActions() {
     Send(R"({"cmd":"saveRecent"})", "Save last 5 minutes");
   Tip(TR("Saves a bug report with the last 5 minutes of tracking data"));
   ImGui::EndDisabled();
-  ImGui::BeginDisabled(!connected || (saving && !recording));
+  ImGui::BeginDisabled(!connected || saving);
   if (recording) {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.16f, 0.14f, 1));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.24f, 0.20f, 1));
