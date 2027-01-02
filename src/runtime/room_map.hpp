@@ -196,7 +196,7 @@ class RoomMap {
   // A solve for a base far outside what the room and the solve allow (a moved base).
   bool FarOff(uint32_t serial, const Eigen::Isometry3d& worldFromBase, double positionVariance,
               double rotationVariance) const;
-  // Bases whose pose was thrown away (moved); keyframes using them are stale.
+  // Bases whose previous keyframes are stale.
   std::vector<uint32_t> TakeRelearned() { std::vector<uint32_t> out; out.swap(relearned_); return out; }
   // Drops all base poses of the active room.
   void ResetActive();
@@ -216,6 +216,7 @@ class RoomMap {
   bool LevelOrigin(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);  // true: room stale
   static void Suspect(RoomBase& base);
   void Loosen(RoomBase& base);
+  void InvalidateKeyframes(uint32_t serial);
   void CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const Eigen::Vector3d* saved = nullptr);
   void Changed() { ++revision_; dirty_ = true; if (auto* r = ActiveRoom()) r->updated = Now(); }
   static double Now();

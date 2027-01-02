@@ -24,6 +24,8 @@ struct TrackedObjectModel {
   int sensorType = 0;
   bool sensorTypeKnown = false;  // from "sensor_type" (device hardware id), not a guess
 
+  bool operator==(const TrackedObjectModel&) const = default;
+
   // Convert optical geometry to the IMU origin and axes used by the filter.
   TrackedObjectModel InImuFrame() const;
 

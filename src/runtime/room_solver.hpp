@@ -103,18 +103,30 @@ class KeyframeStore {
   // Returns true if the keyframe was kept. `worldFromDevice` (if known) is used to
   // skip near-duplicates of keyframes the same device already contributed.
   bool Add(std::shared_ptr<const Keyframe> keyframe, const std::optional<Eigen::Isometry3d>& worldFromDevice);
+  void SetModel(const std::string& device, std::shared_ptr<const TrackedObjectModel> model);
   void DropBase(uint32_t base);
   void Clear() { entries_.clear(); }
-  std::vector<std::shared_ptr<const Keyframe>> All() const;
+  // Insertion order keeps the unsubmitted views at the back, even after removals.
+  bool HasFresh() const { return !entries_.empty() && entries_.back().state == State::Fresh; }
+  RoomSolveInput TakeInput();
+  void RetrySubmitted();
+  bool ModelsCurrent(const RoomSolveInput& input) const;
   size_t Size() const { return entries_.size(); }
 
  private:
+  enum class State { Fresh, Submitted, Old };
   struct Entry {
     std::shared_ptr<const Keyframe> keyframe;
     std::optional<Eigen::Isometry3d> pose;
+    State state = State::Fresh;
   };
   size_t capacity_;
   std::vector<Entry> entries_;
+  decltype(RoomSolveInput::models) models_;
 };
+
+class RoomMap;
+// Session decision after a background solve returns to the same room.
+bool AcceptRoomSolve(RoomMap& room, KeyframeStore& store, uint64_t bumps, const RoomSolveInput& input);
 
 }  // namespace lh::runtime
