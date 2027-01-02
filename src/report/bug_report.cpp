@@ -60,7 +60,10 @@ class ZipWriter {
       out_.write(e.name.data(), std::streamsize(e.name.size()));
     }
     const uint64_t size = Offset() - start;
-    if (start > kMax || size > kMax) return false;
+    if (start > kMax || size > kMax) {
+      out_.close();
+      return false;
+    }
     U32(0x06054b50); U16(0); U16(0); U16(uint16_t(entries_.size())); U16(uint16_t(entries_.size()));
     U32(uint32_t(size)); U32(uint32_t(start)); U16(0);
     out_.close();
