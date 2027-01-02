@@ -2,6 +2,10 @@
 #include "platform/platform.hpp"
 #include <fstream>
 #include <sstream>
+#ifdef __linux__
+#include <sys/wait.h>
+#include "common/doorman_channel_settings.hpp"
+#endif
 
 namespace {
 struct ScopedEnv {
@@ -22,6 +26,83 @@ struct ScopedEnv {
 #endif
   }
 };
+
+#ifdef __linux__
+TEST(Platform, ManagerRetriesAnUnreadablePolicyBeforeEditing) {
+  using namespace lh::doorman_channels;
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() / ("lh-policy-" + std::to_string(getpid()));
+  ScopedEnv config("XDG_CONFIG_HOME", root.string());
+  const auto path = DriverSettingsPath();
+  fs::create_directories(path.parent_path());
+  std::optional<lh::DoormanChannelPolicy> policy = LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  EXPECT_TRUE(IsDefaultPolicy(*policy));
+  std::ofstream(path) << "{";
+  policy = LoadPolicyFromSettings();
+  EXPECT_FALSE(policy);
+  std::ofstream(path) << R"({"doormanChannels":{"blacklist":[2404],"tuning":{"badLossDelta":14}}})";
+  if (!policy) policy = LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  policy->fourWaySplit = true;
+  ASSERT_TRUE(SavePolicyToSettings(*policy));
+  policy = LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  EXPECT_TRUE(policy->fourWaySplit);
+  EXPECT_EQ(policy->globalBlacklist, 1);
+  EXPECT_EQ(policy->tuning.badPct, 14);
+  fs::remove_all(root);
+}
+
+TEST(Platform, ManagerAndDriverSerializeSettingsEdits) {
+  using namespace lh;
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() / ("lh-manager-" + std::to_string(getpid()));
+  ScopedEnv config("XDG_CONFIG_HOME", root.string());
+  const auto path = doorman_channels::DriverSettingsPath();
+  fs::create_directories(path.parent_path());
+  std::ofstream(path) << R"({"keep":42,"vrchatCalibration":false})";
+  std::ofstream(path.string() + ".tmp") << "reserved";
+  fs::permissions(path, fs::perms::none);
+  if (access(path.c_str(), R_OK) != 0) { EXPECT_FALSE(doorman_channels::SavePolicyToSettings({})); }
+  fs::permissions(path, fs::perms::owner_all);
+  // Start the manager while the other process is between read and replace.
+  int start[2];
+  ASSERT_EQ(pipe(start), 0);
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (!child) {
+    close(start[1]);
+    char byte;
+    if (read(start[0], &byte, 1) != 1) _exit(2);
+    DoormanChannelPolicy policy;
+    policy.globalBlacklist = 1;
+    _exit(doorman_channels::SavePolicyToSettings(policy) ? 0 : 1);
+  }
+  close(start[0]);
+  platform::EditSettingsFile(path.string(), [&](auto& j) {
+    EXPECT_EQ(write(start[1], "x", 1), 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    j["holdCoveredTrackers"] = true;
+    return true;
+  });
+  close(start[1]);
+  int status;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_EQ(status, 0);
+  auto saved = nlohmann::json::parse(std::ifstream(path));
+  EXPECT_EQ(saved.at("keep"), 42);
+  EXPECT_EQ(saved.at("vrchatCalibration"), false);
+  EXPECT_EQ(saved.at("holdCoveredTrackers"), true);
+  const auto policy = doorman_channels::LoadPolicyFromSettings();
+  ASSERT_TRUE(policy);
+  EXPECT_EQ(policy->globalBlacklist, 1);
+  std::string temp;
+  std::ifstream(path.string() + ".tmp") >> temp;
+  EXPECT_EQ(temp, "reserved");
+  fs::remove_all(root);
+}
+#endif
 
 TEST(Platform, UsesPlatformConfigurationAndSteamOverrides) {
 #ifdef _WIN32
