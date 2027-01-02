@@ -597,6 +597,7 @@ if(LH_BUILD_TESTS)
         target_link_options(lh_capture_failure_tests PRIVATE
           -Wl,--wrap=gzclose,--wrap=deflateCopy,--wrap=deflateInit2_,--wrap=deflate)
         add_test(NAME capture_failures COMMAND lh_capture_failure_tests)
+        set_tests_properties(capture_failures PROPERTIES TIMEOUT 60)
       endif()
     endif()
     add_executable(lh_replay_tests tests/integration/test_replay.cpp)
