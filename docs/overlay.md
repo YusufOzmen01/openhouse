@@ -96,7 +96,7 @@ If your floor looks tilted, you can use **Level the view** to fix it right away.
 
 <img src="../images/overlay-settings.png" alt="Settings" width="720">
 
-- **Position / Rotation smoothing** smooths out the tracking corrections. It's 60 ms by default. Lowering it reduces the delay, but you might see tiny jumps. 0 turns it off
+- **Position / Rotation smoothing** smooths out the tracking corrections. It's 60 ms by default. Lowering it reduces the delay, but you might see tiny jumps. At 0, ordinary corrections appear immediately. To prevent jumps when the primary station changes, corrections during the first 500 ms still glide with a time constant of at least 250 ms. Any remaining offset continues to fade after that
 - **Acceleration prediction** helps SteamVR guess where your controllers will be when you're moving fast. On by default
 - **Hide lost controllers and trackers** hides a device when it loses tracking. If you turn it off, the device stays where it was last seen. On by default. You can use **Hide after** to wait a bit before hiding it, so it doesn't blink when it loses tracking for a moment
 - **Show repeaters in SteamVR** shows your Doorman repeaters on SteamVR's device list. You need to restart SteamVR after changing it

@@ -54,9 +54,6 @@ struct TrackerOutput {
 class DeviceTracker {
  public:
   static constexpr double kDefaultSmoothing = 0.06;  // s
-  // How long a correction from the light takes to show in the output (glide time
-  // constant, s), for position and rotation; 0 shows it at once (less latency in fast
-  // motion, more visible steps).
   // Whether the output carries the acceleration (hosts predict with it; settings.json
   // "acceleration").
   void SetReportAcceleration(bool on) { reportAcceleration_ = on; }
@@ -248,7 +245,7 @@ class DeviceTracker {
   int backwardPulses_ = 0;  // consecutive pulses timestamped behind the filter
   // Output stage (UpdateOutput)
   bool predictOutput_ = true, smoothOutput_ = true;
-  // Output glide time constants in s (settings.json "smoothing"; 0 = corrections show at once).
+  // Ordinary correction time constants in seconds. Primary handovers have a 0.25 s minimum.
   double smoothPosition_ = kDefaultSmoothing, smoothRotation_ = kDefaultSmoothing;
   bool reportAcceleration_ = true;
   bool imuDisabled_ = false;
@@ -294,9 +291,13 @@ class DeviceTracker {
   double inertialLag_ = 0.12;  // s behind the newest IMU sample the filter may advance without light
   TrackerOutput output_, lastRaw_;
   double lastSmoothAt_ = 0;  // Now() of the last smoothed output
-  bool haveSmooth_ = false;
+  bool haveSmooth_ = false, handoverHold_ = false;
   Eigen::Vector3d offsetP_ = Eigen::Vector3d::Zero();
   Eigen::Quaterniond offsetQ_ = Eigen::Quaterniond::Identity();
+  Eigen::Vector3d handoverP_ = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond handoverQ_ = Eigen::Quaterniond::Identity();
+  double glidedP_ = 0, glidedQ_ = 0;  // metres and radians already shown since the switch or hold
+  double transferP_ = 0;  // lateral transfer allowance in metres while the ordinary offset decays
   struct CoastAnchor { Eigen::Vector3d position, velocity; double time; };
   std::optional<CoastAnchor> coastAnchor_;
   // When the filter last took light, in IMU time (Now()). Not the light's own time: LH2
