@@ -26,6 +26,20 @@
 #endif
 
 namespace lh::platform {
+
+// Timestamped files can share a second. Number siblings before the extension.
+inline std::filesystem::path UnusedPath(const std::filesystem::path& path,
+                                       std::initializer_list<const char*> companions = {}) {
+  auto candidate = path;
+  for (unsigned n = 2;; ++n) {
+    bool used = std::filesystem::exists(candidate);
+    for (const auto* ext : companions) used = used || std::filesystem::exists(std::filesystem::path(candidate).replace_extension(ext));
+    if (!used) return candidate;
+    candidate = path.parent_path() / path.stem();
+    candidate += "-" + std::to_string(n);
+    candidate += path.extension();
+  }
+}
 #ifdef _WIN32
 // UTF-16 <-> UTF-8: every path openhouse keeps as a std::string is UTF-8.
 inline std::string ToUtf8(const std::wstring& wide) {
