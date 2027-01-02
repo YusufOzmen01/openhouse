@@ -2214,6 +2214,7 @@ ReplayResult Replay(const std::string& roomPath, const std::string& capture = kC
   return result;
 }
 
+#ifdef LH_TEST_USB
 // What a host is handed while a controller is waved around and hidden: no frame-to-
 // frame jump (stock: 19.7 cm when light came back) and no inertial fly-away while it
 // is hidden (stock: 23.4 cm). captures/controller-moving-hidden, every pose at 100 Hz.
@@ -2267,6 +2268,7 @@ TEST(OutputStage, NoJumpsAndNoFlyAwayWhenHidden) {
   EXPECT_GT(valid, 1000);
   EXPECT_GT(coasting, 20) << "the capture should hide the controller";
 }
+#endif
 
 bool HasEvent(const ReplayResult& r, const std::string& text) {
   for (const auto& e : r.events)
@@ -2510,6 +2512,7 @@ TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
 
 }  // namespace
 
+#ifdef LH_TEST_USB
 namespace {
 struct MsReplay {
   std::vector<SessionEvent> events;
@@ -2707,6 +2710,7 @@ TEST_P(Lh2Regression, TracksEveryDeviceWithoutJumps) {
   }
 }
 INSTANTIATE_TEST_SUITE_P(Bundled, Lh2Regression, ::testing::Values("lh2-one-controller", "lh2-five-devices"));
+#endif
 
 namespace {
 lh::MixedLightOptions MixedFromSettings(const std::string& text, bool cliOn = false) {
@@ -2783,6 +2787,7 @@ TEST(CoveredHold, ExceptListIsReadAndSaved) {
   std::filesystem::remove(path);
 }
 
+#ifdef LH_TEST_USB
 // A listed tracker is never held: covered (its light hidden in a replay), it's lost; another one is held.
 TEST(CoveredHold, ListedDeviceIsNeverHeld) {
   const std::string capture = TestCapture("lh2-five-devices/input.lhraw");
@@ -2858,6 +2863,7 @@ TEST(CoveredHold, HostHeadCarriesTheChest) {
   EXPECT_NE(without.find("covered: holding"), std::string::npos) << without;
   EXPECT_EQ(without.find("moving with the body"), std::string::npos) << without;
 }
+#endif
 
 // A room learned before device model scales were applied (no "modelScale") keeps its
 // bases, unlocked and less certain, once: the solver refines them in the same room.
