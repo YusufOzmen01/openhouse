@@ -1,11 +1,11 @@
 // The real driver command and report paths, without USB devices.
 #include "runtime/driver_session.hpp"
-#include "transport/usb/raw_capture.hpp"
-
 #include "transport/usb/hid_list.hpp"
+#include "transport/usb/raw_capture.hpp"
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <sys/stat.h>
 
@@ -31,11 +31,22 @@ extern "C" int __wrap_shm_open(const char*, int, mode_t) {
   return -1;
 }
 
+// Both startup recordings must select their names in the same second.
+extern "C" time_t __real_time(time_t*);
+extern "C" time_t __wrap_time(time_t* result) {
+  if (!std::getenv("LH_TEST_STARTS")) return __real_time(result);
+  constexpr time_t fixed = 1798804800;
+  if (result) *result = fixed;
+  return fixed;
+}
+
 namespace lh::runtime {
 namespace {
 class CaptureSession final : public DriverSession {
   static constexpr auto kTracker = "LHR-002169E6";
   usb::RawCaptureWriter writer_;
+  static inline int sessions_ = 0;
+  const int session_ = ++sessions_;
   mutable int snapshots_ = 0;
   int stopped_ = 0;
   bool hold_ = true;
@@ -86,6 +97,13 @@ class CaptureSession final : public DriverSession {
   }
   bool SaveRecentCapture(const std::string& path, std::string* error) override {
     return writer_.SaveRecent(path, error);
+  }
+  std::vector<DoormanRepeaterStatus> DoormanDongles() const override {
+    if (!std::getenv("LH_TEST_STARTS") || session_ > 2) return {};
+    DoormanRepeaterStatus d;
+    d.serial = "OHDG-0000000" + std::to_string(session_);
+    d.usbMode = 2;
+    return {d};
   }
   bool SetCapture(const std::string& path) override {
     if (const auto starts = std::getenv("LH_TEST_STARTS"); starts && !path.empty()) std::ofstream(starts, std::ios::app) << path << '\n';
