@@ -22,7 +22,8 @@ TEST(ViewerReport, RetriesAfterWorkerLaunchFailure) {
   namespace fs = std::filesystem;
   auto home = (fs::temp_directory_path() / "lh-viewer-XXXXXX").string();
   ASSERT_NE(mkdtemp(home.data()), nullptr);
-  for (auto key : {"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}) ASSERT_EQ(setenv(key, home.c_str(), 1), 0);
+  for (auto key : {"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "LH_STEAM_ROOT", "LH_STEAM_CONFIG_DIR"})
+    ASSERT_EQ(setenv(key, home.c_str(), 1), 0);
   openhouse::viewer::TelemetryClient client(0);
   openhouse::viewer::BugReport report;
   failLaunch = true;
