@@ -2098,6 +2098,10 @@ class Provider : public IServerTrackedDeviceProvider {
       if (now - lastTuning_ >= 1.0) {  // settings.json edits apply while playing
         lastTuning_ = now;
         ApplyTuning(false);
+#ifndef _WIN32
+        // The helper can exit after covered movement is turned off.
+        if (headposePid_ && WaitChild(headposePid_, WNOHANG)) headposePid_ = 0;
+#endif
       }
       FollowBodySetup(now);
       if (now - lastTelemetry_ >= 0.05) {  // viewers: ~20 Hz is plenty to watch
@@ -3543,9 +3547,7 @@ class Provider : public IServerTrackedDeviceProvider {
   }
   void StartHeadpose(double now) {
 #ifndef _WIN32
-    if (now - headposeStarted_ < 10) return;
-    if (headposePid_ > 0 && WaitChild(headposePid_, WNOHANG) == 0) return;
-    headposePid_ = 0;
+    if (headposePid_ || now - headposeStarted_ < 10) return;
     headposeStarted_ = now;
     const std::string exe = lh::platform::DataDirectory() + "/openhouse-headpose";
     if (access(exe.c_str(), X_OK) != 0) return;
