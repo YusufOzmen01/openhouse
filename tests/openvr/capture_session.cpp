@@ -1,11 +1,11 @@
 // The real driver command and report paths, with one tracker and no USB session.
 #include "runtime/driver_session.hpp"
-#include "transport/usb/raw_capture.hpp"
-
 #include "transport/usb/hid_list.hpp"
+#include "transport/usb/raw_capture.hpp"
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <sys/stat.h>
 #include <stdexcept>
@@ -38,6 +38,15 @@ extern "C" gzFile __wrap_gzopen(const char* path, const char* mode) {
   return __real_gzopen(path, mode);
 }
 
+// Both startup recordings must select their names in the same second.
+extern "C" time_t __real_time(time_t*);
+extern "C" time_t __wrap_time(time_t* result) {
+  if (!std::getenv("LH_TEST_STARTS")) return __real_time(result);
+  constexpr time_t fixed = 1798804800;
+  if (result) *result = fixed;
+  return fixed;
+}
+
 namespace lh::runtime {
 namespace {
 class CaptureSession final : public DriverSession {
@@ -47,6 +56,8 @@ class CaptureSession final : public DriverSession {
     writer_.WriteReport(1, 0, true, reinterpret_cast<const uint8_t*>(text.data()), text.size());
   }
   int stopped_ = 0;
+  static inline int sessions_ = 0;
+  const int session_ = ++sessions_;
   bool headReported_ = false;
   mutable int snapshots_ = 0;
   bool enabled_ = true, imuDisabled_ = false, hold_ = true;
@@ -134,9 +145,10 @@ class CaptureSession final : public DriverSession {
   void SetOutputTuning(double, double, bool) override {}
   void SetMixedLight(const MixedLightOptions&) override {}
   std::vector<DoormanRepeaterStatus> DoormanDongles() const override {
-    if (!std::getenv("LH_TEST_HELPERS")) return {};
     DoormanRepeaterStatus d;
-    d.serial = "OHDG-TEST";
+    if (std::getenv("LH_TEST_HELPERS")) d.serial = "OHDG-TEST";
+    else if (std::getenv("LH_TEST_STARTS") && session_ <= 2) d.serial = "OHDG-0000000" + std::to_string(session_);
+    else return {};
     d.usbMode = 2;
     return {d};
   }

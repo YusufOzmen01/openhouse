@@ -66,35 +66,54 @@ constexpr const char* kStockFile = "driver_lighthouse.so.stock";
 #endif
 
 #ifndef _WIN32
-// Reap only the short launcher. The desktop app may outlive the host and the driver module.
-// Pass every argument positionally, never as shell source.
+pid_t WaitChild(pid_t pid, int options) {
+  pid_t result;
+  do { result = waitpid(pid, nullptr, options); } while (result < 0 && errno == EINTR);
+  return result;
+}
+
+// Reap only the launcher. Its child closes the pipe on exec, or writes a byte on failure.
 bool StartDetached(const std::string& exe, const std::vector<std::string>& args) {
-  std::vector<std::string> argv{"/bin/sh", "-c", "\"$@\" &", "openhouse", exe};
-  argv.insert(argv.end(), args.begin(), args.end());
-  std::vector<char*> cargv;
-  for (auto& a : argv) cargv.push_back(a.data());
-  cargv.push_back(nullptr);
-  posix_spawn_file_actions_t files;
-  posix_spawn_file_actions_init(&files);
-  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addopen(&files, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-  pid_t pid = 0;
-  const bool ok = posix_spawn(&pid, cargv[0], &files, &attr, cargv.data(), environ) == 0;
-  posix_spawnattr_destroy(&attr);
-  posix_spawn_file_actions_destroy(&files);
-  if (!ok) return false;
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0)
-    if (errno != EINTR) return errno == ECHILD;  // the host may reap children itself
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  std::vector<char*> argv{const_cast<char*>(exe.c_str())};
+  for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+  argv.push_back(nullptr);
+  int error[2];
+  if (pipe2(error, O_CLOEXEC) != 0) return false;
+  const pid_t launcher = fork();
+  if (launcher == 0) {
+    close(error[0]);
+    const auto fail = [&] {
+      while (write(error[1], "!", 1) < 0 && errno == EINTR) {}
+      _exit(1);
+    };
+    if (setsid() < 0) fail();
+    const pid_t app = fork();
+    if (app < 0) fail();
+    if (app > 0) _exit(0);
+    if (error[1] <= 2) {
+      const int fd = fcntl(error[1], F_DUPFD_CLOEXEC, 3);
+      if (fd < 0) fail();
+      error[1] = fd;
+    }
+    const int null = open("/dev/null", O_RDWR);
+    if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0) fail();
+    if (null > 2) close(null);
+    execv(argv[0], argv.data());
+    fail();
+  }
+  close(error[1]);
+  if (launcher > 0) WaitChild(launcher, 0);  // the host may already have reaped it
+  char byte;
+  ssize_t n;
+  do { n = read(error[0], &byte, 1); } while (n < 0 && errno == EINTR);
+  close(error[0]);
+  return launcher > 0 && n == 0;
 }
 #endif
 
 void DesktopNotify(const std::string& text) {
 #ifndef _WIN32
-  StartDetached("notify-send", {"-a", "openhouse", "openhouse", text});
+  StartDetached("/bin/sh", {"-c", R"(exec notify-send -a openhouse openhouse "$1")", "openhouse", text});
 #else
   (void)text;
 #endif
@@ -119,8 +138,7 @@ bool StartApp(const std::string& name, const std::vector<std::string>& args) {
     }
   return false;
 #else
-  const std::string exe = lh::platform::DataDirectory() + "/" + name;
-  return access(exe.c_str(), X_OK) == 0 && StartDetached(exe, args);
+  return StartDetached(lh::platform::DataDirectory() + "/" + name, args);
 #endif
 }
 bool StartUpdaterApp(const std::vector<std::string>& args) { return StartApp("openhouse-updater", args); }
@@ -3704,9 +3722,7 @@ class Provider : public IServerTrackedDeviceProvider {
   pid_t headposePid_ = 0;
   bool HeadposeRunning() {
     if (!headposePid_) return false;
-    pid_t result;
-    do { result = waitpid(headposePid_, nullptr, WNOHANG); } while (result < 0 && errno == EINTR);
-    if (result) headposePid_ = 0;
+    if (WaitChild(headposePid_, WNOHANG)) headposePid_ = 0;
     return headposePid_ != 0;
   }
 #endif
@@ -3715,7 +3731,7 @@ class Provider : public IServerTrackedDeviceProvider {
     if (headposeWanted_.exchange(false)) g_writer.Post([this] {
       if (!HeadposeRunning()) return;
       kill(headposePid_, SIGKILL);
-      while (waitpid(headposePid_, nullptr, 0) < 0 && errno == EINTR) {}
+      WaitChild(headposePid_, 0);
       headposePid_ = 0;
     });
 #endif

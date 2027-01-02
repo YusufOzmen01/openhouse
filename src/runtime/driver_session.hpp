@@ -14,6 +14,7 @@ class DriverSession : public Session {
   virtual Preferences DevicePreferences(const std::string& serial) const = 0;
   virtual bool FinishRecording() = 0;
   static std::unique_ptr<DriverSession> Create(const SessionOptions&, SettingsReader);
+  std::function<void()> onPreinitForTest;
 };
 
 }  // namespace lh::runtime

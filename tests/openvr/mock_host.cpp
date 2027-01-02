@@ -40,6 +40,19 @@ extern "C" ssize_t write(int fd, const void* data, size_t size) {
   return reinterpret_cast<decltype(&write)>(dlsym(RTLD_NEXT, "write"))(fd, data, size);
 }
 
+// Keep a detached waiter visible across Cleanup even when the helper exits immediately.
+static std::atomic<pid_t> reaped{0};
+extern "C" pid_t waitpid(pid_t pid, int* status, int options) {
+  int unused;
+  if (!status) status = &unused;
+  const auto child = reinterpret_cast<decltype(&waitpid)>(dlsym(RTLD_NEXT, "waitpid"))(pid, status, options);
+  if (child > 0 && WIFSIGNALED(*status) && std::getenv("LH_TEST_STARTS")) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    reaped = child;
+  }
+  return child;
+}
+
 // Count only starts on the thread calling Init, independent of work in the new threads.
 static thread_local int starts, failAt;
 extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*run)(void*), void* arg) noexcept {
@@ -230,6 +243,14 @@ int main(int argc, char** argv) {
       g.components.clear();
     };
     const bool fixture = std::getenv("LH_TEST_STARTS");
+    const auto cleanup = [&] {
+      provider->Cleanup();
+      if (fixture) {
+        pid_t helper = 0;
+        std::ifstream(std::string(std::getenv("LH_TEST_STARTS")) + ".pid") >> helper;
+        CHECK(helper > 0 && reaped.exchange(0) == helper, "headpose wait must finish before Cleanup returns");
+      }
+    };
     StartupHost first, second, failed, retry;
     starts = 0;
     CHECK(provider->Init(&first) == VRInitError_None && listening(), "baseline Init");
@@ -240,7 +261,7 @@ int main(int argc, char** argv) {
       CHECK(first.mailbox.sent.size() == 1 && first.mailbox.sent.front().at("isPairing") == true, "start pairing");
       Record();
     }
-    provider->Cleanup();
+    cleanup();
     ITrackedDeviceServerDriver* oldHeadset = nullptr;
     for (const auto& device : g.devices)
       if (device.cls == TrackedDeviceClass_HMD) oldHeadset = device.driver;
@@ -255,7 +276,7 @@ int main(int argc, char** argv) {
       provider->RunFrame();
       CHECK(second.mailbox.sent.size() == 1 && second.mailbox.sent.front().at("isPairing") == false, "fresh pairing state");
       Record();
-      provider->Cleanup();
+      cleanup();
       stopped();
       CHECK(first.inputs == initialInputs && second.inputs == initialInputs, "tracker inputs on new host");
       CHECK(second.displayPoses == 1 && !second.staleEvents, "fresh display events and pose ownership");
@@ -278,7 +299,8 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
     }
-    provider->Cleanup();
+    cleanup();
+    CHECK(dlclose(lib) == 0, "unload");
     if (fixture) {
       for (const auto& device : g.devices) CHECK(device.serial != "early", "previous headset still allowed");
       CHECK(retry.inputs == initialInputs && !failed.inputs, "tracker inputs on retry");
@@ -287,7 +309,6 @@ int main(int argc, char** argv) {
       CHECK(!failed.mailbox.reads && !retry.mailbox.reads, "replay polled a mailbox");
     }
     stopped();
-    CHECK(dlclose(lib) == 0, "unload");
     return failures ? 1 : 0;
   }
 #endif
