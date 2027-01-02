@@ -1650,6 +1650,10 @@ class Provider : public IServerTrackedDeviceProvider {
       else Log(lh::LogLevel::Warn, "viewer telemetry unavailable: " + telemetryError);
     }
     // Base station power and channels over Bluetooth (settings.json "baseStations"), through its helper.
+    // Replay skips TickBaseStations. Start with empty settings and refresh on the first live tick.
+    baseSettings_ = {};
+    baseList_.clear();
+    lastBaseSettingsRead_ = lastKnownBases_ = -1e9;
     baseStations_ = std::make_unique<lh::openvr::BaseStationService>([](int level, const std::string& text) {
       Log(level == 2 ? lh::LogLevel::Error : level == 1 ? lh::LogLevel::Warn : lh::LogLevel::Info, text);
     });
