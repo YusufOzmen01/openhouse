@@ -26,6 +26,7 @@
 #include <hidapi/hidapi.h>
 
 #include "usb_transport.hpp"
+#include "lh/session.hpp"
 #include "doorman_dongle.hpp"
 #include "../../doorman/common/doorman_versions.h"
 #include "../../doorman/dongle-fw/src/failsafe.h"
@@ -1056,6 +1057,30 @@ TEST_F(Doorman, HopTuningSentOnFw0034AndWarnsOnceOnOlderFw) {
   EXPECT_EQ(LastTuning("A0"), (std::vector<uint8_t>{4, 6, 25, 0x83}));
   EXPECT_EQ(sink.CountContaining("firmware 0x0034+"), 1u);
 }
+
+#ifdef __linux__  // every enumeration in Session::Start uses fake hidapi here
+TEST_F(Doorman, RecoveredSettingsReachRunningTransport) {
+  Plug("A", L"TESTA");
+  lh::SessionOptions options;
+  options.settingsPath = (configs / "settings.json").string();
+  options.steamConfigDir = configs.string();
+  options.steamDatabasePath = options.preinitDirectory = "-";
+  options.roomMapPath = (configs / "room.json").string();
+  options.saveRoomMap = false;
+  { std::ofstream(options.settingsPath) << "{"; }
+  auto session = lh::Session::Create(options);
+  std::string error;
+  ASSERT_TRUE(session->Start(&error)) << error;
+  for (int i = 0; i < 300 && !Sent("A0", 0x01); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  Queue("A0", Info(0x0032));
+  for (int i = 0; i < 300 && LastHome("A0") < 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(LastHome("A0"), 0xFFFF);
+  { std::ofstream(options.settingsPath) << R"({"doormanChannels":{"blacklist":[2404]}})"; }
+  for (int i = 0; i < 300 && LastHome("A0") != 0xFFFE; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(LastHome("A0"), 0xFFFE);
+  session->Stop();
+}
+#endif
 
 TEST_F(Doorman, ChannelPolicyAppliesLiveAndSingleDonglePollsChannels) {
   Plug("A", L"TESTA");

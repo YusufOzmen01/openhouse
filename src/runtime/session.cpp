@@ -342,6 +342,7 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
 
   // IInputSink (transport thread)
   void OnDeviceAttached(const DeviceId&, const std::string& configJson) override;
+  void ConfigureAttached(const DeviceId& id, const std::string& configJson, bool wasAttached = false);
   // Device JSON -> tracker, role, input. False (and logged) if the config is unusable.
   bool SetUpDevice(const DeviceId& id, const std::string& config);
   // preinit/*.json: devices created at start, disconnected until they really connect.
@@ -463,7 +464,9 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   RoomSolveInput SolveInput();
   void ApplySolve(const RoomSolveOutput& out);
   void SolverMain();
-  void LoadSettings();
+  bool LoadSettings();
+  bool WaitForSettings();
+  void ApplySettings(const json& j);
   void LoadLearnedImu(const std::string& path);
   void ApplyLearnedImu(const DeviceId& id, const std::string& config, TrackedObjectModel* model);
   // SteamVR's learned per-unit IMU calibration (lighthousedb.json "known_objects"), by serial:
@@ -476,6 +479,7 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   std::vector<ScaleReference> scaleRefs_;
   std::set<std::string> scaleRoots_;
   std::mutex deviceSettingsMutex_;  // serialize standalone edits without blocking the pose lock
+  std::atomic<bool> deviceSettingsEdited_{false};
   bool SaveDeviceSetting(const char* key, const std::string& serial, bool enabled);
   void SetOutputTuning(double positionSmoothing, double rotationSmoothing, bool reportAcceleration) override;
   void SetHoldCovered(bool trackers, bool controllers, double seconds, bool body, bool arms) override;
@@ -560,6 +564,9 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
   }
   void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) override {
     std::lock_guard lock(mutex_);
+    ApplyChannelPolicy(policy);
+  }
+  void ApplyChannelPolicy(const DoormanChannelPolicy& policy) {  // mutex_ held
     if (policy == channelPolicy_) return;
     channelPolicy_ = policy;
 #ifdef LH_RUNTIME_USB
@@ -592,6 +599,7 @@ class SessionImpl final : public DriverSession, public InputSinkBase {
 
   SessionOptions options_;
   SettingsReader settingsReader_;
+  bool settingsReady_ = true;  // direct input sinks need no file until Start requests one
   mutable std::mutex mutex_;
   std::map<DeviceId, Device> devices_;
   std::map<uint32_t, SessionBase> bases_;
@@ -696,13 +704,18 @@ bool SessionImpl::Start(std::string* error) {
   if (!roomPath_.empty() && !room_.Load(roomPath_, &err)) Emit(SessionEventType::Log, "", err);
   room_.SetFrozen(std::getenv("LH_EVALUATE_ROOM") != nullptr);
   settingsPath_ = options_.settingsPath.empty() && !replay ? DefaultSettingsPath() : options_.settingsPath;
-  LoadSettings();  // settings.json "mixedLight" into mixed_
-  if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
-  for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
-  for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
   preinitDir_ = options_.preinitDirectory == "-" ? "" : options_.preinitDirectory.empty() && !replay ? DefaultPreinitDirectory()
                                                                                                     : options_.preinitDirectory;
-  LoadPreinit();
+  stop_ = false;
+  settingsReady_ = false;
+  if (!LoadSettings()) {
+    const auto why = "cannot read settings " + settingsPath_ + " (unreadable or invalid JSON)";
+    if (replay && !options_.replayRealtime) {
+      if (error) *error = why;
+      return false;
+    }
+    Emit(SessionEventType::Log, "", why + "; waiting for a valid file", LogLevel::Warn);
+  }
   std::string steamDb = options_.steamDatabasePath;
   if (steamDb.empty()) {
     std::vector<std::string> candidates;
@@ -733,7 +746,6 @@ bool SessionImpl::Start(std::string* error) {
     for (auto& text : room_.TakeLogs()) Emit(SessionEventType::Log, "", text);
     UpdateMixedRoom();
   }
-  stop_ = false;
   finished_ = false;
   syncSolve_ = replay && !options_.replayRealtime;
   // The solver thread starts only once Start can't fail any more: a failed Start left it
@@ -863,6 +875,7 @@ void SessionImpl::Stop() {
 
 void SessionImpl::ReplayMain() {
 #ifdef LH_RUNTIME_USB
+  if (!WaitForSettings()) { finished_ = true; return; }
   usb::ReportDecoder decoder(this);
   usb::RawCaptureReader reader;
   if (!reader.Open(options_.replayPath)) {
@@ -943,11 +956,20 @@ void SessionImpl::OnDeviceAttached(const DeviceId& id, const std::string& config
   Tick();
   auto& d = devices_[id];
   const bool wasAttached = d.attached;
-  const std::string config = configJson.empty() ? d.info.configJson : configJson;
   d.attached = true;
   d.preinitConnected = false;
   d.info.serial = id;
   d.lastData = now_;
+  if (!settingsReady_) {
+    if (!configJson.empty()) d.info.configJson = configJson;
+    return;
+  }
+  ConfigureAttached(id, configJson, wasAttached);
+}
+
+void SessionImpl::ConfigureAttached(const DeviceId& id, const std::string& configJson, bool wasAttached) {
+  auto& d = devices_.at(id);
+  const auto& config = configJson.empty() ? d.info.configJson : configJson;
   // A device that (re)connects starts in its default light mode: the mode is chosen and sent again, here and
   // not only with its first IMU sample. A Shiftall FlipVR on a Doorman Dongle sends nothing, IMU included,
   // until the host's mode and verbosity reach it (as on a cable), so it waited for us and we for its IMU.
@@ -1081,8 +1103,8 @@ void SessionImpl::LoadPreinit() {
   for (const auto& e : std::filesystem::directory_iterator(platform::FsPath(preinitDir_), ec))
     if (e.path().extension() == ".json") files.push_back(e.path());
   std::sort(files.begin(), files.end());
-  std::lock_guard lock(mutex_);
   for (const auto& file : files) {
+    if (stop_) break;
     const std::string config = ReadFile(platform::PathUtf8(file));
     // The serial: a file named like one (LHR-0704E07A.json, as `lhtool configs` saves
     // them), else the config's own (wired headsets' configs say "LHR-XXXXXXXX").
@@ -1092,9 +1114,12 @@ void SessionImpl::LoadPreinit() {
       const json j = json::parse(config);
       if (id.rfind("LHR-", 0) != 0) id = j.value("device_serial_number", "");
     } catch (const std::exception& e) {
+      std::lock_guard lock(mutex_);
       Emit(SessionEventType::Log, "", "preinit " + platform::PathUtf8(file) + ": " + e.what(), LogLevel::Warn);
       continue;
     }
+    std::lock_guard lock(mutex_);
+    if (stop_) break;
     if (id.empty()) {
       Emit(SessionEventType::Log, "", "preinit " + platform::PathUtf8(file) + ": no serial (name the file <serial>.json)", LogLevel::Warn);
       continue;
@@ -2241,6 +2266,7 @@ bool SessionImpl::LightMovedLockedBase(const RoomSolveOutput& out) {
 }
 
 void SessionImpl::SolverMain() {
+  if (options_.replayPath.empty() && !WaitForSettings()) return;
   std::unique_lock lock(mutex_);
   while (!stop_) {
     solverWake_.wait_for(lock, std::chrono::milliseconds(100));
@@ -2632,15 +2658,42 @@ void SessionImpl::ApplyLearnedImu(const DeviceId& id, const std::string& config,
     Emit(SessionEventType::Log, id, id + ": no IMU calibration in its config; using SteamVR's learned" + used, LogLevel::Info);
 }
 
-void SessionImpl::LoadSettings() {
-  if (settingsPath_.empty()) return;
+bool SessionImpl::LoadSettings() {
+  deviceSettingsEdited_ = false;
+  std::optional<json> file;
+  if (!settingsPath_.empty()) {
+    file = settingsReader_ ? settingsReader_(settingsPath_) : platform::ReadSettingsFile(settingsPath_);
+    if (!file) return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    // Retry a stale read before preinit. Edits during preinit then apply on top of the baseline.
+    if (stop_ || deviceSettingsEdited_) return false;
+    if (file) ApplySettings(*file);
+    if (options_.mixedLight != MixedLightOptions{}) mixed_ = options_.mixedLight;  // lhtool --mixed-light
+    for (const auto& serial : options_.disabledDevices) disabled_.insert(serial);
+    for (const auto& serial : options_.disableImuDevices) disableImuDevices_.insert(serial);
+    settingsReady_ = true;
+    // USB may have announced a device only once while settings were unavailable.
+    for (auto& [id, d] : devices_)
+      if (d.attached && !d.tracker && !d.info.configJson.empty()) ConfigureAttached(id, d.info.configJson);
+  }
+  LoadPreinit();
+  return true;
+}
+
+// Retry on the solver (the replay reader for captures), before exposing any devices.
+bool SessionImpl::WaitForSettings() {
+  if (settingsReady_) return true;
+  while (!stop_) {
+    if (LoadSettings()) return true;
+    if (!stop_) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return false;
+}
+
+void SessionImpl::ApplySettings(const json& j) {
   try {
-    const auto file = settingsReader_ ? settingsReader_(settingsPath_) : platform::ReadSettingsFile(settingsPath_);
-    if (!file) {
-      Emit(SessionEventType::Log, "", "cannot read settings " + settingsPath_, LogLevel::Warn);
-      return;
-    }
-    const auto& j = *file;
     if (j.contains("controllers")) {
       const auto& controllers = j.at("controllers");
       if (!controllers.is_object()) throw std::runtime_error("controllers must be an object");
@@ -2681,7 +2734,7 @@ void SessionImpl::LoadSettings() {
       }
       mixed_ = o;
     }
-    channelPolicy_ = doorman_channels::ParsePolicy(j);
+    ApplyChannelPolicy(doorman_channels::ParsePolicy(j));
     if (j.contains("roles")) {
       // {"LHR-...": "left_hand" | "right_hand" | "generic_tracker"}, per device; the rest
       // follow their config's tracked_controller_role.
@@ -2827,11 +2880,15 @@ void SessionImpl::SetMixedLight(const MixedLightOptions& options) {
 }
 
 bool SessionImpl::SaveDeviceSetting(const char* key, const std::string& serial, bool enabled) {
-  if (settingsReader_ || settingsPath_.empty()) return true;
+  if (settingsPath_.empty()) return true;
   try {
-    platform::EditSettingsFile(settingsPath_, [&](auto& settings) {
-      return platform::SetDevicePreference(settings, key, serial, enabled);
-    });
+    if (!settingsReader_) {
+      platform::EditSettingsFile(settingsPath_, [&](auto& settings) {
+        return platform::SetDevicePreference(settings, key, serial, enabled);
+      });
+    }
+    // The driver has already updated its cache. Even a no-op in memory can supersede a read.
+    deviceSettingsEdited_ = true;
     return true;
   } catch (const std::exception& e) {
     std::lock_guard lock(mutex_);
