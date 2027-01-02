@@ -410,8 +410,10 @@ int HapticsCommand(int argc, char** argv) {
       else if (a == "--amplitude") amplitude = std::stod(v);
       else if (a == "--duration") duration = std::stod(v);
       else if (a == "--pulses") pulses = std::stoi(v);
-      else if (a == "--capture" && !v.empty()) options.capturePath = v;
-      else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+      else if (a == "--capture") {
+        if (v.empty()) { fprintf(stderr, "missing value for %s\n", a.c_str()); return 2; }
+        options.capturePath = v;
+      } else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     } catch (const std::exception&) { fprintf(stderr, "invalid value for %s\n", a.c_str()); return 2; }
   }
   if (frequency < 0 || frequency > 3333 || amplitude <= 0 || amplitude > 1 || duration < 0 || duration > 2 ||

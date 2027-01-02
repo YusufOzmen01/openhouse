@@ -18,9 +18,12 @@ with tempfile.TemporaryDirectory() as directory:
     for command in (["capture"], ["haptics", "TEST", "--pulses", "1", "--duration", "0", "--capture"]):
         args = [sys.argv[1], *command]
         duration = ["0.03"] if command[0] == "capture" else []
-        assert subprocess.run([*args, "", *duration]).returncode == 2
+        result = subprocess.run([*args, "", *duration], stderr=subprocess.PIPE, text=True)
+        if result.returncode != 2 or (command[0] == "haptics" and "missing value for --capture" not in result.stderr):
+            raise AssertionError(result)
         subprocess.run([*args, output, *duration], check=True)
-        assert gzip.decompress(output.read_bytes()) == b"LHRAW001"
+        if gzip.decompress(output.read_bytes()) != b"LHRAW001":
+            raise AssertionError(f"unexpected capture from {command}")
         result = subprocess.run([*args, output, *duration], preexec_fn=limit, stderr=subprocess.PIPE, text=True)
-        assert result.returncode == 1 and str(output) in result.stderr, result
-        assert output.stat().st_size == 1
+        if result.returncode != 1 or str(output) not in result.stderr or output.stat().st_size != 1:
+            raise AssertionError(result)
