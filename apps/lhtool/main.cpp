@@ -388,7 +388,13 @@ int ConfigsCommand(int argc, char** argv) {
   return written ? 0 : 1;
 }
 
-// liblh session front end: one JSON line per device per sample tick, plus events.
+int StopCapture(lh::usb::UsbTransport& transport, const std::string& path) {
+  transport.Stop();
+  if (path.empty() || transport.CaptureHealthy()) return 0;
+  fprintf(stderr, "failed to write capture %s\n", path.c_str());
+  return 1;
+}
+
 int HapticsCommand(int argc, char** argv) {
   if (argc < 3) return Usage();
   lh::InputSinkBase sink;
@@ -404,8 +410,10 @@ int HapticsCommand(int argc, char** argv) {
       else if (a == "--amplitude") amplitude = std::stod(v);
       else if (a == "--duration") duration = std::stod(v);
       else if (a == "--pulses") pulses = std::stoi(v);
-      else if (a == "--capture") options.capturePath = v;
-      else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+      else if (a == "--capture") {
+        if (v.empty()) { fprintf(stderr, "missing value for %s\n", a.c_str()); return 2; }
+        options.capturePath = v;
+      } else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     } catch (const std::exception&) { fprintf(stderr, "invalid value for %s\n", a.c_str()); return 2; }
   }
   if (frequency < 0 || frequency > 3333 || amplitude <= 0 || amplitude > 1 || duration < 0 || duration > 2 ||
@@ -423,10 +431,10 @@ int HapticsCommand(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(int((duration + .05) * 1000)));
     RunFor(.7);
   }
-  transport.Stop();
-  return 0;
+  return StopCapture(transport, options.capturePath);
 }
 
+// liblh session front end: one JSON line per device per sample tick, plus events.
 int SessionCommand(int argc, char** argv) {
   lh::SessionOptions options;
   const bool live = std::string(argv[2]) == "live";
@@ -596,7 +604,7 @@ int main(int argc, char** argv) {
   if (cmd == "haptics" && argc >= 3) return HapticsCommand(argc, argv);
   if (cmd == "configs" && argc >= 3) return ConfigsCommand(argc, argv);
   if (cmd == "stress") return StressCommand(argc, argv);
-  if (cmd == "capture" && argc >= 3) {
+  if (cmd == "capture" && argc >= 3 && *argv[2]) {
     StatsSink stats;
     lh::usb::UsbTransportOptions o;
     o.capturePath = argv[2];
@@ -609,9 +617,9 @@ int main(int argc, char** argv) {
       printf("ep%d %04x:%04x if%d kind=%d %s range g%d a%d config=%zuB\n", e.ep, e.vid, e.pid, e.iface, int(e.kind),
              e.serial.c_str(), e.gyroRange, e.accelRange, e.configJson.size());
     RunFor(argc >= 4 ? atof(argv[3]) : 0);
-    t.Stop();
+    const int result = StopCapture(t, o.capturePath);
     stats.Print();
-    return 0;
+    return result;
   }
   if (cmd == "inputs" && argc >= 3) {
     InputsSink sink;
