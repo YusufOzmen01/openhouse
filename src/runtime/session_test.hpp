@@ -6,8 +6,9 @@
 
 namespace lh::runtime {
 
-// Inject solver results into a stopped session without a transport or a solver thread.
+// Exercise a stopped session without a transport or a solver thread.
 struct SessionRoomTestAccess {
+  static std::optional<double> LastData(Session& session, const DeviceId& id);
   static RoomMap& Map(Session& session);
   static KeyframeStore& Store(Session& session);
   static bool Due(Session& session);

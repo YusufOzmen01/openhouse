@@ -418,33 +418,84 @@ TEST(MappedInput, ReadsTheBitsOfARecord) {
 }
 
 TEST(ModelScale, RejectedReplacementLeavesLastGoodConfigurationForRetry) {
-  auto session = Session::Create();
+  SessionOptions options;
+  options.replayPath = "synthetic";  // Keep host time at zero while feeding reports.
+  auto session = Session::Create(options);
   auto* input = dynamic_cast<IInputSink*>(session.get());
   ASSERT_NE(input, nullptr);
-  input->OnDeviceAttached("a", kTestTrackerConfig);
-  input->OnBattery("a", {1, 75});
-  input->OnDeviceDetached("a");
+  const DeviceId id = kTestTracker;
+  const auto lastData = [&] { return SessionRoomTestAccess::LastData(*session, id); };
+  input->OnClockOffset(id, 1);
+  EXPECT_FALSE(lastData());
+  input->OnDeviceAttached(id, kTestTrackerConfig);
+  input->OnBattery(id, {0, 75});
+  input->OnClockOffset(id, .125);
+  auto& store = SessionRoomTestAccess::Store(*session);
+  auto view = std::make_shared<Keyframe>();
+  view->device = id;
+  ASSERT_TRUE(store.Add(view, std::nullopt));
+  const auto pending = store.TakeInput();
+  input->OnDeviceDetached(id);
   auto replacement = nlohmann::json::parse(kTestTrackerConfig);
   replacement["model_number"] = "replacement";
   replacement["lighthouse_config"]["modelPoints"][0][0] = .012;
   replacement["manufacturer"] = 12;
-  input->OnDeviceAttached("a", replacement.dump());
+  input->OnDeviceAttached(id, replacement.dump());
+
+  // A wireless endpoint continues parsing the packet that announced the reconnect.
+  const auto reports = [&](uint32_t base, bool attached) {
+    input->OnClockOffset(id, .25);
+    input->OnBattery(id, {0, 50});
+    InputReport buttons;
+    buttons.hasButtons = true;
+    buttons.buttons = 1;
+    input->OnInput(id, buttons);
+    input->OnImu(id, {.125});
+    EXPECT_EQ(lastData(), attached ? .375 : 0);
+    input->OnLightPulse(id, {.25, 70e-6, 0});
+    EXPECT_EQ(lastData(), attached ? .5 : 0);
+    input->OnLh2SensorWord(id, {.375, 0, 0});
+    EXPECT_EQ(lastData(), attached ? .625 : 0);
+    FeedSobOotx(*input, base, 0, .5);
+    EXPECT_TRUE(store.ModelsCurrent(pending));
+    EXPECT_EQ(store.Size(), 1u);
+  };
+  reports(1, false);
   auto snap = session->Snapshot();
   ASSERT_EQ(snap.devices.size(), 1u);
+  EXPECT_TRUE(snap.bases.empty());
+  EXPECT_DOUBLE_EQ(snap.devices.front().pose.hostTime, .125);
+  ASSERT_TRUE(snap.devices.front().input);
+  EXPECT_FALSE(snap.devices.front().input->triggerClick);
   EXPECT_EQ(snap.devices.front().info.configJson, kTestTrackerConfig);
   EXPECT_TRUE(snap.devices.front().info.model.empty());
   EXPECT_EQ(snap.devices.front().info.batteryPercent, 75);
   EXPECT_FALSE(snap.devices.front().info.connected);
 
-  input->OnDeviceAttached("a", "");
+  input->OnDeviceAttached(id, "");
   snap = session->Snapshot();
   ASSERT_EQ(snap.devices.size(), 1u);
   EXPECT_TRUE(snap.devices.front().info.connected);
   EXPECT_FALSE(snap.devices.front().info.batteryPercent);
   EXPECT_EQ(snap.devices.front().info.configJson, kTestTrackerConfig);
+  EXPECT_DOUBLE_EQ(snap.devices.front().pose.hostTime, 0);
+  reports(2, true);
+  snap = session->Snapshot();
+  ASSERT_EQ(snap.bases.size(), 1u);
+  EXPECT_EQ(snap.bases.front().id, 2u);
+  EXPECT_EQ(snap.devices.front().info.batteryPercent, 50);
+  ASSERT_TRUE(snap.devices.front().input);
+  EXPECT_TRUE(snap.devices.front().input->triggerClick);
+
+  // A bad second endpoint must not disconnect the working one.
+  input->OnDeviceAttached(id, replacement.dump());
+  input->OnBattery(id, {10, 89});
+  snap = session->Snapshot();
+  EXPECT_TRUE(snap.devices.front().info.connected);
+  EXPECT_EQ(snap.devices.front().info.batteryPercent, 89);
 
   replacement["manufacturer"] = "synthetic";
-  input->OnDeviceAttached("a", replacement.dump());
+  input->OnDeviceAttached(id, replacement.dump());
   snap = session->Snapshot();
   ASSERT_EQ(snap.devices.size(), 1u);
   const auto& info = snap.devices.front().info;

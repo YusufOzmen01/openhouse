@@ -572,6 +572,16 @@ class SessionImpl final : public Session, public InputSinkBase {
     std::lock_guard lock(mutex_);
     return channelPolicy_;
   }
+  // A rejected reconnect leaves the previous tracker available for a later retry.
+  auto FindAttached(const DeviceId& id) {
+    auto found = devices_.find(id);
+    return found != devices_.end() && found->second.attached ? found : devices_.end();
+  }
+  // Air can buffer reports across callbacks and calls back into the session without this lock.
+  bool AttachedForAir(const DeviceId& id) {
+    std::lock_guard lock(mutex_);
+    return FindAttached(id) != devices_.end();
+  }
   bool Enabled(const DeviceId& id) const { return !disabled_.count(id); }
   void CollectLogs(Device* d);
   void MaybeSave();
@@ -1134,7 +1144,9 @@ void SessionImpl::OnDeviceDetached(const DeviceId& id) {
 void SessionImpl::OnClockOffset(const DeviceId& id, double offset) {
   if (!std::isfinite(offset)) return;
   std::lock_guard lock(mutex_);
-  auto& d = devices_[id];
+  auto found = FindAttached(id);
+  if (found == devices_.end()) return;
+  auto& d = found->second;
   d.clockOffset = offset;
   d.haveClock = true;
 }
@@ -1145,13 +1157,16 @@ void SessionImpl::Touch(Device& d, double deviceTime) {
 }
 
 void SessionImpl::OnImu(const DeviceId& id, const ImuSample& sample) {
-  if (air_ && !airForward_) { air_->OnImu(id, sample); return; }
+  if (air_ && !airForward_) {
+    if (AttachedForAir(id)) air_->OnImu(id, sample);
+    return;
+  }
   if (warming_) return;
   std::lock_guard lock(mutex_);
-  Tick();
   if (!Enabled(id)) return;
-  auto found = devices_.find(id);
+  auto found = FindAttached(id);
   if (found == devices_.end() || !found->second.tracker) return;
+  Tick();
   Touch(found->second, sample.time);
   found->second.tracker->OnImu(sample);
   Process(id, found->second);
@@ -1382,10 +1397,10 @@ bool SessionImpl::ScoutCovers(const Device& d) const {
 void SessionImpl::OnLightPulse(const DeviceId& id, const LightPulse& pulse) {
   if (warming_) return;
   std::lock_guard lock(mutex_);
-  Tick();
   if (!Enabled(id)) return;
-  auto found = devices_.find(id);
+  auto found = FindAttached(id);
   if (found == devices_.end() || !found->second.tracker) return;
+  Tick();
   Touch(found->second, pulse.time);
   if (LightHidden(found->second, pulse.sensor)) return;
   if (pulse.width >= 56e-6 && pulse.width <= 140e-6) found->second.lastGoodLight = now_;  // a sync flash
@@ -1399,13 +1414,16 @@ void SessionImpl::OnLightPulse(const DeviceId& id, const LightPulse& pulse) {
 }
 
 void SessionImpl::OnLh2BeamWord(const DeviceId& id, const Lh2BeamWord& word) {
-  if (air_ && !airForward_) { air_->OnBeam(id, word); return; }
+  if (air_ && !airForward_) {
+    if (AttachedForAir(id)) air_->OnBeam(id, word);
+    return;
+  }
   if (warming_) return;
   std::lock_guard lock(mutex_);
-  Tick();
   if (!Enabled(id)) return;
-  auto found = devices_.find(id);
+  auto found = FindAttached(id);
   if (found == devices_.end() || !found->second.tracker) return;
+  Tick();
   Touch(found->second, word.time);
   if (LightHidden(found->second)) return;
   found->second.lastGoodLight = now_;
@@ -1431,13 +1449,16 @@ void SessionImpl::OnLh2BeamWord(const DeviceId& id, const Lh2BeamWord& word) {
 }
 
 void SessionImpl::OnLh2SensorWord(const DeviceId& id, const Lh2SensorWord& word) {
-  if (air_ && !airForward_) { air_->OnSensor(id, word); return; }
+  if (air_ && !airForward_) {
+    if (AttachedForAir(id)) air_->OnSensor(id, word);
+    return;
+  }
   if (warming_) return;
   std::lock_guard lock(mutex_);
-  Tick();
   if (!Enabled(id)) return;
-  auto found = devices_.find(id);
+  auto found = FindAttached(id);
   if (found == devices_.end() || !found->second.tracker) return;
+  Tick();
   Touch(found->second, word.time);
   if (LightHidden(found->second)) return;
   found->second.tracker->OnLh2SensorWord(word);
@@ -1445,20 +1466,20 @@ void SessionImpl::OnLh2SensorWord(const DeviceId& id, const Lh2SensorWord& word)
 
 void SessionImpl::OnInput(const DeviceId& id, const InputReport& report) {
   std::lock_guard lock(mutex_);
-  Tick();
   if (!Enabled(id)) return;
-  auto found = devices_.find(id);
+  auto found = FindAttached(id);
   if (found == devices_.end() || !found->second.input) return;  // no input decoder for this device
+  Tick();
   auto& d = found->second;
   d.input->Apply(report, d.haveClock ? HostTime(d, report.time) : now_);
 }
 
 void SessionImpl::OnBattery(const DeviceId& id, const BatteryReport& b) {
   std::lock_guard lock(mutex_);
-  Tick();
   if (!Enabled(id)) return;
-  auto found = devices_.find(id);
+  auto found = FindAttached(id);
   if (found == devices_.end()) return;
+  Tick();
   const int percent = b.raw & 0x7f;
   const bool charging = b.raw & 0x80;
   if (percent == 0 && !charging) return;
@@ -2048,6 +2069,12 @@ RoomSolveInput SessionImpl::SolveInput() {
 }
 
 #ifdef LH_RUNTIME_TESTS
+std::optional<double> SessionRoomTestAccess::LastData(Session& session, const DeviceId& id) {
+  const auto& devices = static_cast<SessionImpl&>(session).devices_;
+  const auto found = devices.find(id);
+  if (found == devices.end()) return std::nullopt;
+  return found->second.lastData;
+}
 RoomMap& SessionRoomTestAccess::Map(Session& session) { return static_cast<SessionImpl&>(session).room_; }
 KeyframeStore& SessionRoomTestAccess::Store(Session& session) { return static_cast<SessionImpl&>(session).keyframes_; }
 bool SessionRoomTestAccess::Due(Session& session) { return static_cast<SessionImpl&>(session).SolveDue(); }
